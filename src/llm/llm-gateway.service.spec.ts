@@ -1,0 +1,250 @@
+import { makeRoutingStack, SYSTEM_TOKENS, userMsg } from './routing-fixtures.spec.js';
+import { GenerationError, LlmGatewayService } from './llm-gateway.service.js';
+import { OpenRouterError } from './openrouter.client.js';
+import { validateResponse } from './response-validator.js';
+import type { RoutingDecision } from './llm.types.js';
+
+async function setup(prompt = 'Write a Python function to reverse a string', env: Record<string, string> = {}) {
+  const stack = makeRoutingStack({ ROUTER_MAX_RETRIES: '1', ROUTER_MAX_FALLBACKS: '1', ...env });
+  const gateway = new LlmGatewayService(stack.config, stack.client as any, stack.registry, stack.optimizer);
+  (stack.config as any).retryBackoffMs = 0;
+  const decision: RoutingDecision = await stack.router.route({
+    requestId: 'req',
+    messages: [userMsg(prompt)],
+    systemPromptTokens: SYSTEM_TOKENS,
+    userTier: 'pro',
+  });
+  const messages = [{ role: 'user' as const, content: prompt }];
+  // Routing may have used the cheap classifier; only count generation calls from here on
+  stack.client.complete.mockReset();
+  return { ...stack, gateway, decision, messages };
+}
+
+const ok = (content = '```python\ndef r(s): return s[::-1]\n```') => ({
+  content,
+  finishReason: 'stop',
+  servedModel: 'x',
+  usage: { inputTokens: 100, outputTokens: 50, providerCostUsd: 0.00001 },
+});
+
+async function* streamOf(...parts: string[]) {
+  for (const p of parts) yield { type: 'delta' as const, content: p };
+  yield { type: 'done' as const, finishReason: 'stop', servedModel: 'x', usage: { inputTokens: 10, outputTokens: 5 } };
+}
+
+async function* failingStream(err: OpenRouterError, afterParts: string[] = []) {
+  for (const p of afterParts) yield { type: 'delta' as const, content: p };
+  throw err;
+}
+
+async function collect(gen: AsyncGenerator<any>) {
+  const events: any[] = [];
+  for await (const e of gen) events.push(e);
+  return events;
+}
+
+describe('LlmGatewayService.complete', () => {
+  it('normal path: exactly one call, to the selected model', async () => {
+    const { gateway, decision, messages, client } = await setup();
+    client.complete.mockResolvedValue(ok());
+    const result = await gateway.complete(decision, messages);
+    expect(client.complete).toHaveBeenCalledTimes(1);
+    expect(client.complete.mock.calls[0][0].model).toBe(decision.selected.model.id);
+    expect(client.complete.mock.calls[0][0].maxTokens).toBe(decision.maxOutputTokens);
+    expect(result.retryCount).toBe(0);
+    expect(result.fallbackCount).toBe(0);
+  });
+
+  it('keeps estimated and actual cost separate (provider cost preferred)', async () => {
+    const { gateway, decision, messages, client } = await setup();
+    client.complete.mockResolvedValue(ok());
+    const result = await gateway.complete(decision, messages);
+    expect(result.actualCostUsd).toBe(0.00001);
+    expect(result.costSource).toBe('provider');
+    expect(decision.selected.estimatedCostUsd).not.toBe(result.actualCostUsd);
+  });
+
+  it('computes actual cost from usage when the provider does not report it', async () => {
+    const { gateway, decision, messages, client, registry } = await setup();
+    client.complete.mockResolvedValue({ ...ok(), usage: { inputTokens: 1000, outputTokens: 1000 } });
+    const result = await gateway.complete(decision, messages);
+    expect(result.costSource).toBe('computed');
+    expect(result.actualCostUsd).toBeCloseTo(registry.computeCost(decision.selected.model, 1000, 1000), 12);
+  });
+
+  it('skips same-model retries on rate limits and moves to the next candidate', async () => {
+    const { gateway, decision, messages, client } = await setup();
+    client.complete.mockRejectedValueOnce(new OpenRouterError('rate_limited', '429', 429)).mockResolvedValueOnce(ok());
+    const result = await gateway.complete(decision, messages);
+    expect(client.complete).toHaveBeenCalledTimes(2);
+    expect(client.complete.mock.calls[1][0].model).toBe(decision.fallbacks[0].model.id);
+    expect(result.retryCount).toBe(0);
+    expect(result.fallbackCount).toBe(1);
+  });
+
+  it('retries a transient server error once, then succeeds on the same model', async () => {
+    const { gateway, decision, messages, client } = await setup();
+    client.complete.mockRejectedValueOnce(new OpenRouterError('server', '503', 503)).mockResolvedValueOnce(ok());
+    const result = await gateway.complete(decision, messages);
+    expect(client.complete).toHaveBeenCalledTimes(2);
+    expect(client.complete.mock.calls[1][0].model).toBe(decision.selected.model.id);
+    expect(result.retryCount).toBe(1);
+  });
+
+  it('falls back to the next candidate when the model is unavailable (no same-model retry)', async () => {
+    const { gateway, decision, messages, client } = await setup();
+    client.complete.mockRejectedValueOnce(new OpenRouterError('model_unavailable', '404', 404)).mockResolvedValueOnce(ok());
+    const result = await gateway.complete(decision, messages);
+    expect(client.complete).toHaveBeenCalledTimes(2);
+    expect(client.complete.mock.calls[1][0].model).toBe(decision.fallbacks[0].model.id);
+    expect(result.fallbackCount).toBe(1);
+  });
+
+  it('bounds the total number of calls when everything keeps failing', async () => {
+    const { gateway, decision, messages, client, config } = await setup();
+    client.complete.mockRejectedValue(new OpenRouterError('server', '500', 500));
+    await expect(gateway.complete(decision, messages)).rejects.toBeInstanceOf(GenerationError);
+    const maxCalls = (1 + config.maxRetriesSameModel) * (1 + Math.min(config.maxFallbacks, decision.fallbacks.length));
+    expect(client.complete).toHaveBeenCalledTimes(maxCalls);
+    expect(maxCalls).toBeLessThanOrEqual(4);
+  });
+
+  it('stops immediately on auth/billing errors', async () => {
+    const { gateway, decision, messages, client } = await setup();
+    client.complete.mockRejectedValue(new OpenRouterError('auth', '402', 402));
+    await expect(gateway.complete(decision, messages)).rejects.toBeInstanceOf(GenerationError);
+    expect(client.complete).toHaveBeenCalledTimes(1);
+  });
+
+  it('falls back when JSON was required but the answer is not valid JSON', async () => {
+    const { gateway, decision, messages, client } = await setup('List three colors as JSON');
+    expect(decision.classification.responseFormat).toBe('json');
+    client.complete.mockResolvedValueOnce(ok('sure! here you go')).mockResolvedValueOnce(ok('{"colors":["red"]}'));
+    const result = await gateway.complete(decision, messages);
+    expect(client.complete).toHaveBeenCalledTimes(2);
+    expect(result.validation).toBe('passed');
+    expect(client.complete.mock.calls[0][0].jsonMode).toBe(true);
+  });
+});
+
+describe('LlmGatewayService.stream', () => {
+  it('normal path: one stream from the selected model', async () => {
+    const { gateway, decision, messages, client } = await setup();
+    client.stream.mockReturnValueOnce(streamOf('Hello', ' world'));
+    const events = await collect(gateway.stream(decision, messages));
+    expect(client.stream).toHaveBeenCalledTimes(1);
+    expect(events[0]).toMatchObject({ type: 'model' });
+    expect(events.filter((e) => e.type === 'delta').map((e) => e.content).join('')).toBe('Hello world');
+    expect(events.at(-1).result.content).toBe('Hello world');
+  });
+
+  it('falls back before the first token is sent', async () => {
+    const { gateway, decision, messages, client } = await setup();
+    client.stream
+      .mockReturnValueOnce(failingStream(new OpenRouterError('model_unavailable', 'gone', 404)))
+      .mockReturnValueOnce(streamOf('ok'));
+    const events = await collect(gateway.stream(decision, messages));
+    expect(client.stream).toHaveBeenCalledTimes(2);
+    expect(events.at(-1).result.fallbackCount).toBe(1);
+  });
+
+  it('does NOT switch models after text was already streamed to the user', async () => {
+    const { gateway, decision, messages, client } = await setup();
+    client.stream.mockReturnValueOnce(failingStream(new OpenRouterError('server', 'boom', 500), ['partial']));
+    await expect(collect(gateway.stream(decision, messages))).rejects.toBeInstanceOf(GenerationError);
+    expect(client.stream).toHaveBeenCalledTimes(1);
+  });
+
+  it('treats an empty stream as a failure and tries the fallback', async () => {
+    const { gateway, decision, messages, client } = await setup();
+    client.stream.mockReturnValueOnce(streamOf()).mockReturnValueOnce(streamOf('answer'));
+    const events = await collect(gateway.stream(decision, messages));
+    expect(client.stream).toHaveBeenCalledTimes(2);
+    expect(events.at(-1).result.content).toBe('answer');
+  });
+
+  it('reports partial output when the user aborts', async () => {
+    const { gateway, decision, messages, client } = await setup();
+    client.stream.mockReturnValueOnce(failingStream(new OpenRouterError('aborted', 'aborted'), ['half']));
+    const events = await collect(gateway.stream(decision, messages));
+    expect(events.at(-1).result).toMatchObject({ aborted: true, content: 'half' });
+    expect(client.stream).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('validateResponse', () => {
+  const c = (o: any = {}) => ({ taskType: 'general', complexity: 'low', codingRequired: false, responseFormat: 'text', ...o }) as any;
+
+  it('flags empty answers as hard failures', () => {
+    expect(validateResponse('  ', 'stop', c())).toEqual({ outcome: 'empty', hardFailure: true });
+  });
+
+  it('accepts JSON inside a fenced block', () => {
+    expect(validateResponse('```json\n{"a":1}\n```', 'stop', c({ responseFormat: 'json' })).outcome).toBe('passed');
+  });
+
+  it('records truncation and missing code as soft outcomes', () => {
+    expect(validateResponse('text', 'length', c())).toEqual({ outcome: 'truncated', hardFailure: false });
+    expect(
+      validateResponse('just words', 'stop', c({ taskType: 'coding', codingRequired: true, complexity: 'medium' })),
+    ).toEqual({ outcome: 'missing_code', hardFailure: false });
+  });
+});
+
+describe('LlmGatewayService health reporting', () => {
+  it('puts a rate-limited model into cooldown', async () => {
+    const { gateway, decision, messages, client, registry } = await setup();
+    const spy = vi.spyOn(registry, 'markUnhealthy');
+    client.complete.mockRejectedValueOnce(new OpenRouterError('rate_limited', '429', 429)).mockResolvedValueOnce(ok());
+    await gateway.complete(decision, messages);
+    expect(spy).toHaveBeenCalledWith(decision.selected.model.id, 'rate_limited');
+  });
+});
+
+describe('LlmGatewayService thinking + stall handling', () => {
+  async function* thinkingThenAnswer() {
+    yield { type: 'reasoning' as const, content: 'Let me think…' };
+    yield { type: 'delta' as const, content: 'Answer' };
+    yield { type: 'done' as const, finishReason: 'stop', servedModel: 'x', usage: {} };
+  }
+
+  // Never sends anything; ends only when the gateway aborts the request
+  function hangingStream(params: { signal?: AbortSignal }) {
+    return (async function* () {
+      await new Promise((_resolve, reject) =>
+        params.signal?.addEventListener('abort', () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' }))),
+      );
+      yield { type: 'delta' as const, content: 'never' };
+    })();
+  }
+
+  it('forwards thinking to the caller without counting it as answer text', async () => {
+    const { gateway, decision, messages, client } = await setup();
+    client.stream.mockReturnValueOnce(thinkingThenAnswer());
+    const events = await collect(gateway.stream(decision, messages));
+    expect(events.map((e) => e.type)).toEqual(['model', 'reasoning', 'delta', 'done']);
+    expect(events.at(-1).result.content).toBe('Answer');
+  });
+
+  it('abandons a model that stays silent and falls back to the next one', async () => {
+    const { gateway, decision, messages, client, config, registry } = await setup();
+    (config as any).streamIdleTimeoutMs = 30;
+    const cooldown = vi.spyOn(registry, 'markUnhealthy');
+    client.stream.mockImplementationOnce(hangingStream).mockReturnValueOnce(streamOf('fast answer'));
+    const events = await collect(gateway.stream(decision, messages));
+    expect(client.stream).toHaveBeenCalledTimes(2);
+    expect(client.stream.mock.calls[1][0].model).toBe(decision.fallbacks[0].model.id);
+    expect(events.at(-1).result).toMatchObject({ content: 'fast answer', fallbackCount: 1, aborted: false });
+    expect(cooldown).toHaveBeenCalledWith(decision.selected.model.id, 'stalled');
+  });
+
+  it('still treats a real user abort as an abort, not a stall', async () => {
+    const { gateway, decision, messages, client } = await setup();
+    const user = new AbortController();
+    client.stream.mockImplementationOnce(hangingStream);
+    setTimeout(() => user.abort(), 10);
+    const events = await collect(gateway.stream(decision, messages, { signal: user.signal }));
+    expect(events.at(-1).result.aborted).toBe(true);
+    expect(client.stream).toHaveBeenCalledTimes(1);
+  });
+});

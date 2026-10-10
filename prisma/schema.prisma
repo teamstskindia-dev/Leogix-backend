@@ -1,0 +1,93 @@
+// Prisma Schema for Leogix Chat
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+model User {
+  id            String         @id @default(uuid())
+  email         String         @unique
+  password      String?        // null for Google-only accounts
+  googleId      String?        @unique // Google account "sub" claim
+  emailVerified Boolean        @default(false) // true once proven via Google
+  name          String?
+  avatarUrl     String?
+  role          String         @default("user") // "user" | "admin"
+  plan          String         @default("free") // "free" | "pro"
+  conversations Conversation[]
+  createdAt     DateTime       @default(now())
+  updatedAt     DateTime       @updatedAt
+
+  @@map("users")
+}
+
+model Conversation {
+  id        String    @id @default(uuid())
+  title     String    @default("New Chat")
+  model     String    @default("openai/gpt-oss-120b")
+  userId    String?
+  user      User?     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  messages  Message[]
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+
+  @@index([userId, updatedAt])
+  @@map("conversations")
+}
+
+// One row per AI request: routing decision + estimated vs actual cost. No prompt content is stored.
+model LlmRequestLog {
+  id                       String   @id @default(uuid())
+  requestId                String   @unique
+  userId                   String?
+  conversationId           String?
+  userTier                 String
+  taskType                 String
+  complexity               String
+  classificationMethod     String
+  classificationConfidence Float
+  candidateModels          String[]
+  selectedModel            String   // model chosen by the router
+  finalModel               String?  // model that actually answered (differs after a fallback)
+  selectionReason          String   @db.Text
+  withinPolicy             Boolean  @default(true)
+  estInputTokens           Int
+  estOutputTokens          Int
+  estCostUsd               Float
+  pricingSource            String
+  actualInputTokens        Int?
+  actualOutputTokens       Int?
+  actualCostUsd            Float?
+  costSource               String?  // provider | computed | unknown
+  latencyMs                Int?
+  validation               String?
+  retryCount               Int      @default(0)
+  fallbackCount            Int      @default(0)
+  status                   String   // success | aborted | failed | rejected
+  errorKind                String?
+  createdAt                DateTime @default(now())
+
+  @@index([createdAt])
+  @@index([userId, createdAt])
+  @@index([selectedModel])
+  @@map("llm_request_logs")
+}
+
+model Message {
+  id             String       @id @default(uuid())
+  conversationId String
+  conversation   Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  role           String       // "user" | "assistant" | "system"
+  content        String       @db.Text
+  tokens         Int?
+  model          String?
+  createdAt      DateTime     @default(now())
+
+  @@index([conversationId, createdAt])
+  @@map("messages")
+}

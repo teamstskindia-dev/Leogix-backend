@@ -1,0 +1,194 @@
+import { Inject, Injectable, Logger } from '@nestjs/common';
+import OpenAI from 'openai';
+import { OPENROUTER_SETTINGS, type OpenRouterSettings } from './openrouter.settings.js';
+import type { ProviderErrorKind, ReasoningEffort, UsageRecord } from './llm.types.js';
+
+export interface ChatMessageParam {
+  role: 'system' | 'user' | 'assistant';
+  content: string;
+}
+
+export interface ChatParams {
+  requestId: string;
+  model: string;
+  messages: ChatMessageParam[];
+  maxTokens: number;
+  temperature?: number;
+  reasoningEffort?: ReasoningEffort;
+  jsonMode?: boolean;
+  providerPreferences?: { order?: string[]; allow_fallbacks?: boolean };
+  timeoutMs: number;
+  signal?: AbortSignal;
+}
+
+export interface ChatResult {
+  content: string;
+  finishReason: string | null;
+  servedModel: string;
+  usage: UsageRecord;
+}
+
+export type StreamEvent =
+  | { type: 'delta'; content: string }
+  // Model's thinking, streamed so the UI can show a live "Thinking" block (never stored)
+  | { type: 'reasoning'; content: string }
+  | { type: 'done'; finishReason: string | null; servedModel: string; usage: UsageRecord };
+
+export class OpenRouterError extends Error {
+  constructor(
+    readonly kind: ProviderErrorKind,
+    message: string,
+    readonly status?: number,
+  ) {
+    super(message);
+  }
+
+  /**
+   * Worth retrying on the SAME model. Rate limits are not: the provider/model is saturated,
+   * so the gateway moves straight to the next candidate instead of waiting.
+   */
+  get transient() {
+    return this.kind === 'server' || this.kind === 'timeout';
+  }
+}
+
+/**
+ * The only place in the app that talks to an LLM. Everything goes through OpenRouter's
+ * OpenAI-compatible API; retries are disabled here because the router controls them.
+ */
+@Injectable()
+export class OpenRouterClient {
+  private readonly logger = new Logger(OpenRouterClient.name);
+  private client: OpenAI | null = null;
+
+  constructor(@Inject(OPENROUTER_SETTINGS) private readonly settings: OpenRouterSettings) {
+    if (settings.apiKey) {
+      this.client = new OpenAI({
+        apiKey: settings.apiKey,
+        baseURL: settings.baseUrl,
+        maxRetries: 0,
+        defaultHeaders: {
+          'X-Title': settings.appName,
+          ...(settings.appUrl ? { 'HTTP-Referer': settings.appUrl } : {}),
+        },
+      });
+    } else {
+      this.logger.warn('OPENROUTER_API_KEY is not set: AI chat is disabled');
+    }
+  }
+
+  isConfigured() {
+    return !!this.client;
+  }
+
+  private getClient(): OpenAI {
+    if (!this.client) throw new OpenRouterError('auth', 'AI service is not configured');
+    return this.client;
+  }
+
+  private buildBody(params: ChatParams, stream: boolean) {
+    // OpenRouter-specific fields (provider, reasoning, usage) are passed through as-is
+    return {
+      model: params.model,
+      messages: params.messages,
+      max_tokens: params.maxTokens,
+      ...(params.temperature !== undefined ? { temperature: params.temperature } : {}),
+      ...(params.jsonMode ? { response_format: { type: 'json_object' } } : {}),
+      // Streaming requests include the thinking so users see progress instead of a blank wait
+      ...(params.reasoningEffort === 'none'
+        ? { reasoning: { enabled: false } }
+        : params.reasoningEffort
+          ? { reasoning: { effort: params.reasoningEffort, exclude: !stream } }
+          : {}),
+      ...(params.providerPreferences ? { provider: params.providerPreferences } : {}),
+      usage: { include: true },
+      ...(stream ? { stream: true, stream_options: { include_usage: true } } : {}),
+    } as any;
+  }
+
+  private requestOptions(params: ChatParams) {
+    return {
+      timeout: params.timeoutMs,
+      signal: params.signal,
+      headers: { 'X-Request-Id': params.requestId },
+    };
+  }
+
+  private static readUsage(usage: any): UsageRecord {
+    if (!usage) return {};
+    const cost = Number(usage.cost);
+    return {
+      inputTokens: usage.prompt_tokens ?? undefined,
+      outputTokens: usage.completion_tokens ?? undefined,
+      providerCostUsd: Number.isFinite(cost) ? cost : undefined,
+    };
+  }
+
+  static toError(err: any, signal?: AbortSignal): OpenRouterError {
+    if (err instanceof OpenRouterError) return err;
+    if (signal?.aborted || err?.name === 'APIUserAbortError' || err?.name === 'AbortError') {
+      return new OpenRouterError('aborted', 'Request aborted');
+    }
+    if (err?.name === 'APIConnectionTimeoutError') return new OpenRouterError('timeout', 'Request timed out');
+
+    const status: number | undefined = err?.status;
+    const message = String(err?.error?.message ?? err?.message ?? 'Unknown provider error');
+    if (status === 429) return new OpenRouterError('rate_limited', message, status);
+    if (status === 401 || status === 402 || status === 403) return new OpenRouterError('auth', message, status);
+    if (status === 404) return new OpenRouterError('model_unavailable', message, status);
+    if (status === 400 && /context|too long|maximum.*tokens/i.test(message)) {
+      return new OpenRouterError('context_length', message, status);
+    }
+    if (status === 408) return new OpenRouterError('timeout', message, status);
+    if (status && status >= 500) return new OpenRouterError('server', message, status);
+    if (err?.name === 'APIConnectionError') return new OpenRouterError('server', message);
+    return new OpenRouterError('unknown', message, status);
+  }
+
+  async complete(params: ChatParams): Promise<ChatResult> {
+    try {
+      const completion: any = await this.getClient().chat.completions.create(
+        this.buildBody(params, false),
+        this.requestOptions(params),
+      );
+      // OpenRouter can return 200 with an error object when the upstream provider fails
+      if (completion?.error) throw Object.assign(new Error(completion.error.message), { status: completion.error.code });
+      const choice = completion.choices?.[0];
+      return {
+        content: choice?.message?.content ?? '',
+        finishReason: choice?.finish_reason ?? null,
+        servedModel: completion.model ?? params.model,
+        usage: OpenRouterClient.readUsage(completion.usage),
+      };
+    } catch (err) {
+      throw OpenRouterClient.toError(err, params.signal);
+    }
+  }
+
+  async *stream(params: ChatParams): AsyncGenerator<StreamEvent> {
+    let finishReason: string | null = null;
+    let servedModel = params.model;
+    let usage: UsageRecord = {};
+    try {
+      const stream: any = await this.getClient().chat.completions.create(
+        this.buildBody(params, true),
+        this.requestOptions(params),
+      );
+      for await (const chunk of stream) {
+        if (chunk?.error) throw Object.assign(new Error(chunk.error.message), { status: chunk.error.code });
+        if (chunk.model) servedModel = chunk.model;
+        const choice = chunk.choices?.[0];
+        const content = choice?.delta?.content;
+        // OpenRouter streams thinking as delta.reasoning (some providers use reasoning_content)
+        const reasoning = choice?.delta?.reasoning ?? choice?.delta?.reasoning_content;
+        if (typeof reasoning === 'string' && reasoning) yield { type: 'reasoning', content: reasoning };
+        if (content) yield { type: 'delta', content };
+        if (choice?.finish_reason) finishReason = choice.finish_reason;
+        if (chunk.usage) usage = OpenRouterClient.readUsage(chunk.usage);
+      }
+    } catch (err) {
+      throw OpenRouterClient.toError(err, params.signal);
+    }
+    yield { type: 'done', finishReason, servedModel, usage };
+  }
+}

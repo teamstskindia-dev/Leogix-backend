@@ -1,0 +1,152 @@
+import { BadRequestException, HttpException, NotFoundException } from '@nestjs/common';
+import { AiService, userTierOf } from './ai.service.js';
+import { SYSTEM_PROMPT } from './models.js';
+import { RoutingError } from '../llm/layers/cost-optimizer.service.js';
+import { loadRoutingConfig } from '../llm/config/routing.config.js';
+
+const OWNER = { id: 'user-owner', email: 'o@x.com', name: 'O', avatarUrl: null, role: 'user', plan: 'free', createdAt: new Date() };
+const OTHER = 'user-other';
+const CONV_ID = '6f1c1f4e-8a6a-4f4e-9c55-2c1f6c1b8a10';
+
+const fakeDecision = {
+  requestId: 'req-1',
+  classification: { taskType: 'general', complexity: 'low' },
+  selected: { model: { id: 'openai/gpt-oss-20b', displayName: 'GPT-OSS 20B' } },
+  fallbacks: [],
+  candidates: [],
+} as any;
+
+function makePrisma(existingOwner: string = OWNER.id, title = 'New Chat') {
+  return {
+    conversation: {
+      upsert: vi.fn().mockResolvedValue({ id: CONV_ID, userId: existingOwner, title }),
+      update: vi.fn().mockResolvedValue({}),
+    },
+    message: {
+      create: vi.fn().mockResolvedValue({}),
+    },
+  };
+}
+
+function makeService(prisma = makePrisma(), routeImpl?: () => Promise<any>) {
+  const router = { route: vi.fn(routeImpl ?? (async () => fakeDecision)) };
+  const gateway = { isConfigured: () => true, complete: vi.fn(), stream: vi.fn() };
+  const tracker = { record: vi.fn() };
+  const registry = { getModels: () => [] };
+  const client = { isConfigured: () => false, complete: vi.fn() };
+  const service = new AiService(
+    prisma as any,
+    router as any,
+    gateway as any,
+    tracker as any,
+    registry as any,
+    client as any,
+    loadRoutingConfig({}),
+  );
+  vi.spyOn(service, 'generateSmartTitle').mockResolvedValue('Test Title');
+  return { service, router, gateway, tracker, prisma };
+}
+
+describe('AiService.prepareChat', () => {
+  it('always prepends the server system prompt', async () => {
+    const { service } = makeService();
+    const prepared = await service.prepareChat({
+      messages: [
+        { role: 'user', content: 'hi' },
+        { role: 'assistant', content: 'hello' },
+        { role: 'user', content: 'how are you' },
+      ],
+    });
+    expect(prepared.messages[0]).toEqual({ role: 'system', content: SYSTEM_PROMPT });
+    expect(prepared.messages).toHaveLength(4);
+  });
+
+  it('rejects requests whose last message is not from the user', async () => {
+    const { service } = makeService();
+    await expect(service.prepareChat({ messages: [{ role: 'assistant', content: 'x' }] })).rejects.toBeInstanceOf(
+      BadRequestException,
+    );
+    await expect(service.prepareChat({})).rejects.toBeInstanceOf(BadRequestException);
+  });
+
+  it('runs the router with the user tier and treats "auto" as unpinned', async () => {
+    const { service, router } = makeService();
+    await service.prepareChat({ prompt: 'hello', model: 'auto' }, OWNER as any);
+    expect((router.route.mock.calls[0] as any[])[0]).toMatchObject({ userTier: 'free', pinnedModelId: undefined });
+    await service.prepareChat({ prompt: 'hello', model: 'openai/gpt-oss-120b' });
+    expect((router.route.mock.calls[1] as any[])[0]).toMatchObject({ userTier: 'guest', pinnedModelId: 'openai/gpt-oss-120b' });
+  });
+
+  it('routes before persisting: a rejected route stores nothing and is tracked', async () => {
+    const prisma = makePrisma();
+    const { service, tracker } = makeService(prisma, async () => {
+      throw new RoutingError('over_budget', 'too big');
+    });
+    const err = await service.prepareChat({ prompt: 'hello', conversationId: CONV_ID }, OWNER as any).catch((e) => e);
+    expect(err).toBeInstanceOf(HttpException);
+    expect(err.getStatus()).toBe(402);
+    expect(prisma.message.create).not.toHaveBeenCalled();
+    expect(tracker.record.mock.calls[0][2]).toMatchObject({ status: 'rejected', errorKind: 'over_budget' });
+  });
+
+  it('does not persist anything for guests, even with a conversationId', async () => {
+    const prisma = makePrisma();
+    const { service } = makeService(prisma);
+    const prepared = await service.prepareChat({ prompt: 'hello', conversationId: CONV_ID });
+    expect(prepared.conversationId).toBeUndefined();
+    expect(prisma.conversation.upsert).not.toHaveBeenCalled();
+    expect(prisma.message.create).not.toHaveBeenCalled();
+  });
+
+  it('blocks writing into another user conversation', async () => {
+    const prisma = makePrisma(OTHER);
+    const { service } = makeService(prisma);
+    await expect(service.prepareChat({ prompt: 'hello', conversationId: CONV_ID }, OWNER as any)).rejects.toBeInstanceOf(
+      NotFoundException,
+    );
+    expect(prisma.message.create).not.toHaveBeenCalled();
+  });
+
+  it('creates the conversation for its owner and stores the user message', async () => {
+    const prisma = makePrisma(OWNER.id);
+    const { service } = makeService(prisma);
+    const prepared = await service.prepareChat({ prompt: 'hello there', conversationId: CONV_ID }, OWNER as any);
+
+    expect(prisma.conversation.upsert.mock.calls[0][0].create.userId).toBe(OWNER.id);
+    expect(prisma.message.create).toHaveBeenCalledWith({
+      data: { conversationId: CONV_ID, role: 'user', content: 'hello there' },
+    });
+    expect(prepared.conversationId).toBe(CONV_ID);
+    await expect(prepared.titlePromise).resolves.toBe('Test Title');
+  });
+});
+
+describe('AiService.generateChat', () => {
+  it('generates with the routed decision, once, and tracks the result', async () => {
+    const { service, gateway, tracker } = makeService();
+    gateway.complete.mockResolvedValue({
+      content: 'Hi!',
+      candidate: fakeDecision.selected,
+      usage: { inputTokens: 10, outputTokens: 2 },
+      latencyMs: 5,
+      finishReason: 'stop',
+      validation: 'passed',
+      retryCount: 0,
+      fallbackCount: 0,
+      aborted: false,
+    });
+    const res = await service.generateChat({ prompt: 'hello' });
+    expect(gateway.complete).toHaveBeenCalledTimes(1);
+    expect(gateway.complete.mock.calls[0][0]).toBe(fakeDecision);
+    expect(res.model).toBe('openai/gpt-oss-20b');
+    expect(tracker.record.mock.calls[0][2].status).toBe('success');
+  });
+});
+
+describe('userTierOf', () => {
+  it('maps guests, free and pro users', () => {
+    expect(userTierOf(undefined)).toBe('guest');
+    expect(userTierOf({ plan: 'free' })).toBe('free');
+    expect(userTierOf({ plan: 'pro' })).toBe('pro');
+  });
+});

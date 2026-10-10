@@ -1,0 +1,147 @@
+import type { Complexity, ModelTier, ReasoningEffort, TaskType, UserTier } from '../llm.types.js';
+
+/**
+ * All routing knobs live here. Defaults are sensible for a small product; every value
+ * that matters for cost can be overridden from the environment without code changes.
+ */
+export interface RoutingConfig {
+  // Testing without credits: route only between OpenRouter `:free` models
+  freeMode: boolean;
+  // Layer 1
+  classifier: {
+    llmEnabled: boolean;
+    llmModel: string; // cheap model used ONLY for ambiguous prompts
+    confidenceThreshold: number; // below this, rules are considered insufficient
+    timeoutMs: number;
+    maxTokens: number;
+  };
+  // Layer 2: which families may handle each task (order = preference, used for tie-breaks)
+  familyRules: Record<TaskType, string[]>;
+  // Highest model tier a request of this complexity may use
+  complexityTierCeiling: Record<Complexity, ModelTier>;
+  // Layer 3/4
+  minQuality: Record<Complexity, number>;
+  highAccuracyBonus: number;
+  outputTokenEstimates: Record<TaskType, Record<Complexity, number>>;
+  reasoningOverhead: Record<ReasoningEffort, number>; // multiplier on output tokens (cost estimate)
+  // Extra max_tokens headroom for thinking models: reasoning tokens count against max_tokens,
+  // and without this they can use the whole allowance and return an empty/truncated answer
+  reasoningTokenBudget: Record<ReasoningEffort, number>;
+  maxOutputTokensCap: number;
+  contextSafetyFactor: number;
+  // Per user tier: budget per request (USD) and highest tier allowed
+  userTiers: Record<UserTier, { maxRequestCostUsd: number; maxModelTier: ModelTier }>;
+  overBudgetPolicy: 'best_affordable_with_notice' | 'reject';
+  // Pricing freshness
+  pricingTtlMs: number;
+  stalePricingSafetyFactor: number;
+  // Execution
+  requestTimeoutMs: number;
+  // Streaming: max silence (no thinking, no text) before switching to the next candidate
+  streamIdleTimeoutMs: number;
+  maxRetriesSameModel: number; // transient errors only (429 / 5xx / timeout)
+  maxFallbacks: number; // switch to the next candidate
+  retryBackoffMs: number;
+  // How long a rate-limited / unavailable model is skipped by the router (0 = never)
+  unhealthyCooldownMs: number;
+  // Evaluation results override editorial quality scores: { "model/id": { "coding": 9 } }
+  evaluationOverrides: Record<string, Partial<Record<TaskType, number>>>;
+  disabledModels: string[];
+}
+
+export const TIER_RANK: Record<ModelTier, number> = { economy: 0, standard: 1, premium: 2 };
+
+function num(value: string | undefined, fallback: number): number {
+  const n = value === undefined || value === '' ? NaN : Number(value);
+  return Number.isFinite(n) ? n : fallback;
+}
+
+function bool(value: string | undefined, fallback: boolean): boolean {
+  if (value === undefined || value === '') return fallback;
+  return value === 'true' || value === '1';
+}
+
+function json<T>(value: string | undefined, fallback: T): T {
+  if (!value) return fallback;
+  try {
+    return JSON.parse(value) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+export function loadRoutingConfig(env: Record<string, string | undefined> = process.env): RoutingConfig {
+  const freeMode = bool(env.ROUTER_FREE_MODE, false);
+  return {
+    freeMode,
+    classifier: {
+      // Off by default in free mode: every extra call eats the small daily free quota
+      llmEnabled: bool(env.ROUTER_CLASSIFIER_LLM_ENABLED, !freeMode),
+      llmModel: env.ROUTER_CLASSIFIER_MODEL || 'google/gemini-2.5-flash-lite',
+      confidenceThreshold: num(env.ROUTER_CLASSIFIER_CONFIDENCE_THRESHOLD, 0.5),
+      timeoutMs: num(env.ROUTER_CLASSIFIER_TIMEOUT_MS, 3000),
+      maxTokens: 120,
+    },
+    familyRules: {
+      casual: ['gpt-oss', 'qwen', 'gemini', 'claude'],
+      general: ['gpt-oss', 'qwen', 'gemini', 'claude', 'deepseek', 'gpt', 'kimi'],
+      coding: ['qwen', 'deepseek', 'kimi', 'gpt-oss', 'claude', 'gpt'],
+      debugging: ['deepseek', 'qwen', 'kimi', 'claude', 'gpt', 'gpt-oss'],
+      logical: ['gpt-oss', 'deepseek', 'qwen', 'gpt', 'claude', 'kimi'],
+      reasoning: ['gpt-oss', 'deepseek', 'qwen', 'gpt', 'claude', 'kimi'],
+      mathematical: ['gpt-oss', 'deepseek', 'qwen', 'gpt', 'claude'],
+      writing: ['claude', 'gpt', 'gemini', 'gpt-oss', 'kimi', 'deepseek'],
+      summarization: ['gemini', 'claude', 'qwen', 'gpt-oss', 'deepseek'],
+      research: ['gpt', 'claude', 'gemini', 'deepseek', 'kimi', 'gpt-oss'],
+      technical_analysis: ['claude', 'gpt', 'deepseek', 'kimi', 'gpt-oss', 'qwen'],
+    },
+    complexityTierCeiling: { low: 'economy', medium: 'standard', high: 'premium' },
+    minQuality: {
+      low: num(env.ROUTER_MIN_QUALITY_LOW, 6),
+      medium: num(env.ROUTER_MIN_QUALITY_MEDIUM, 7),
+      high: num(env.ROUTER_MIN_QUALITY_HIGH, 8),
+    },
+    highAccuracyBonus: 1,
+    outputTokenEstimates: {
+      casual: { low: 80, medium: 200, high: 400 },
+      general: { low: 300, medium: 700, high: 1400 },
+      coding: { low: 500, medium: 1400, high: 3000 },
+      debugging: { low: 500, medium: 1200, high: 2500 },
+      logical: { low: 300, medium: 800, high: 1600 },
+      reasoning: { low: 400, medium: 1000, high: 2000 },
+      mathematical: { low: 300, medium: 900, high: 1800 },
+      writing: { low: 350, medium: 900, high: 2000 },
+      summarization: { low: 250, medium: 500, high: 1000 },
+      research: { low: 600, medium: 1400, high: 2800 },
+      technical_analysis: { low: 600, medium: 1500, high: 3000 },
+    },
+    reasoningOverhead: { none: 1, low: 1.3, medium: 2, high: 3 },
+    // 'none' keeps a small buffer for models that think anyway
+    reasoningTokenBudget: { none: 512, low: 1536, medium: 4096, high: 8192 },
+    maxOutputTokensCap: num(env.ROUTER_MAX_OUTPUT_TOKENS, 8192),
+    contextSafetyFactor: 1.15,
+    userTiers: {
+      guest: { maxRequestCostUsd: num(env.ROUTER_BUDGET_GUEST_USD, 0.002), maxModelTier: 'economy' },
+      free: { maxRequestCostUsd: num(env.ROUTER_BUDGET_FREE_USD, 0.01), maxModelTier: 'standard' },
+      pro: { maxRequestCostUsd: num(env.ROUTER_BUDGET_PRO_USD, 0.1), maxModelTier: 'premium' },
+    },
+    overBudgetPolicy:
+      env.ROUTER_OVER_BUDGET_POLICY === 'reject' ? 'reject' : 'best_affordable_with_notice',
+    pricingTtlMs: num(env.ROUTER_PRICING_TTL_MS, 6 * 60 * 60 * 1000),
+    stalePricingSafetyFactor: num(env.ROUTER_STALE_PRICING_FACTOR, 1.25),
+    requestTimeoutMs: num(env.ROUTER_REQUEST_TIMEOUT_MS, 90_000),
+    streamIdleTimeoutMs: num(env.ROUTER_STREAM_IDLE_TIMEOUT_MS, 25_000),
+    maxRetriesSameModel: num(env.ROUTER_MAX_RETRIES, 1),
+    // Free models are flaky/rate-limited, so allow one more hop there (they cost nothing)
+    maxFallbacks: num(env.ROUTER_MAX_FALLBACKS, freeMode ? 2 : 1),
+    retryBackoffMs: 600,
+    unhealthyCooldownMs: num(env.ROUTER_UNHEALTHY_COOLDOWN_MS, 60_000),
+    evaluationOverrides: json(env.ROUTER_EVAL_OVERRIDES, {}),
+    disabledModels: (env.ROUTER_DISABLED_MODELS ?? '')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean),
+  };
+}
+
+export const ROUTING_CONFIG = Symbol('ROUTING_CONFIG');

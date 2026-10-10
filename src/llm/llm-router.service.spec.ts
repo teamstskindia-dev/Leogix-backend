@@ -1,0 +1,293 @@
+import { makeRoutingStack, SYSTEM_TOKENS, userMsg } from './routing-fixtures.spec.js';
+import { RoutingError } from './layers/cost-optimizer.service.js';
+import { TIER_RANK } from './config/routing.config.js';
+import { MODEL_CATALOG } from './config/model-catalog.js';
+import type { PromptClassification, UserTier } from './llm.types.js';
+
+const route = (stack: ReturnType<typeof makeRoutingStack>, text: string, userTier: UserTier = 'free', pinnedModelId?: string) =>
+  stack.router.route({ requestId: 'r', messages: [userMsg(text)], systemPromptTokens: SYSTEM_TOKENS, userTier, pinnedModelId });
+
+const RACE_PROMPT =
+  'Find the race conditions in this distributed application and propose a scalable, production-ready solution with a detailed architecture.';
+
+function baseClassification(overrides: Partial<PromptClassification> = {}): PromptClassification {
+  return {
+    taskType: 'general',
+    complexity: 'low',
+    reasoningRequired: false,
+    codingRequired: false,
+    contextRequirement: 'small',
+    accuracyRequirement: 'normal',
+    responseFormat: 'text',
+    multimodalRequired: false,
+    confidence: 0.9,
+    estimatedInputTokens: 600,
+    estimatedOutputTokens: 300,
+    method: 'rules',
+    signals: [],
+    ...overrides,
+  };
+}
+
+describe('Layer 2: FamilySelectorService', () => {
+  it('returns the configured families for the task, in preference order', () => {
+    const { families, registry, config } = makeRoutingStack();
+    const result = families.select(baseClassification({ taskType: 'writing' }), registry.getModels());
+    expect(result.families).toEqual(config.familyRules.writing);
+  });
+
+  it('widens to capable families when no preferred family can do the job', () => {
+    const { families, registry } = makeRoutingStack();
+    const result = families.select(
+      baseClassification({ taskType: 'mathematical', multimodalRequired: true }),
+      registry.getModels(),
+    );
+    // math families gpt-oss/deepseek/qwen have no vision models in the catalog; gpt/claude do
+    expect(result.families.every((f) => registry.getModels().some((m) => m.family === f && m.multimodal))).toBe(true);
+  });
+
+  it('restricts to the pinned model family', () => {
+    const { families, registry } = makeRoutingStack();
+    expect(families.select(baseClassification(), registry.getModels(), 'anthropic/claude-sonnet-5.5').families).toEqual(['claude']);
+  });
+});
+
+describe('Layer 3: VersionSelectorService', () => {
+  it('rejects models whose context window is too small', () => {
+    const { versions, registry } = makeRoutingStack();
+    const c = baseClassification({ estimatedInputTokens: 300_000, contextRequirement: 'large' });
+    const result = versions.select(c, ['gpt-oss', 'qwen', 'gemini'], registry.getModels(), 'pro');
+    expect(result.candidates.every((x) => x.model.contextWindow >= 300_000)).toBe(true);
+    expect(result.rejected.find((r) => r.id === 'openai/gpt-oss-120b')?.reason).toMatch(/context/);
+  });
+
+  it('caps the tier by complexity and by the user plan', () => {
+    const { versions, registry } = makeRoutingStack();
+    const all = ['gpt-oss', 'qwen', 'gemini', 'claude', 'deepseek', 'gpt', 'kimi'];
+    const low = versions.select(baseClassification(), all, registry.getModels(), 'pro');
+    expect(low.candidates.every((x) => x.model.tier === 'economy')).toBe(true);
+
+    const highGuest = versions.select(baseClassification({ complexity: 'high' }), all, registry.getModels(), 'guest');
+    expect(highGuest.candidates.every((x) => x.model.tier === 'economy')).toBe(true);
+
+    const highPro = versions.select(baseClassification({ complexity: 'high' }), all, registry.getModels(), 'pro');
+    expect(highPro.candidates.some((x) => x.model.tier === 'premium')).toBe(true);
+  });
+
+  it('estimates cost from tokens and price, padding reasoning output and non-live prices', () => {
+    const { versions, registry, config } = makeRoutingStack();
+    const model = registry.getModel('openai/gpt-oss-120b')!;
+    const c = baseClassification({ estimatedInputTokens: 1000, estimatedOutputTokens: 1000 });
+    const est = versions.estimate(model, c);
+    const out = Math.round(1000 * config.reasoningOverhead.low); // reasoning model, low effort
+    const expected =
+      ((1000 * model.fallbackPricing.inputPerMTok + out * model.fallbackPricing.outputPerMTok) / 1e6) *
+      config.stalePricingSafetyFactor;
+    expect(est.pricingSource).toBe('fallback');
+    expect(est.estimatedOutputTokens).toBe(out);
+    expect(est.estimatedCostUsd).toBeCloseTo(expected, 12);
+  });
+});
+
+describe('Layer 4: CostOptimizerService', () => {
+  it('picks the cheapest model that meets the quality bar, not just the cheapest model', async () => {
+    const stack = makeRoutingStack();
+    const decision = await route(stack, RACE_PROMPT, 'pro');
+    expect(decision.selected.taskQuality).toBeGreaterThanOrEqual(decision.minQuality);
+    const cheaperButWeak = decision.candidates.length; // ranked list contains only qualified models
+    expect(cheaperButWeak).toBeGreaterThan(0);
+    for (const c of decision.candidates) expect(c.taskQuality).toBeGreaterThanOrEqual(decision.minQuality);
+    // Nothing qualified is cheaper than the selection by more than the near-tie margin
+    const cheapest = Math.min(...decision.candidates.map((c) => c.estimatedCostUsd));
+    expect(decision.selected.estimatedCostUsd).toBeLessThanOrEqual(cheapest * 1.1 + 1e-12);
+  });
+
+  it('routes a simple question to an economy model and a hard one to a stronger model', async () => {
+    const stack = makeRoutingStack();
+    const simple = await route(stack, 'What is JavaScript?', 'pro');
+    const hard = await route(stack, RACE_PROMPT, 'pro');
+    expect(simple.selected.model.tier).toBe('economy');
+    expect(simple.classification.complexity).toBe('low');
+    expect(hard.selected.taskQuality).toBeGreaterThan(simple.minQuality);
+    expect(hard.minQuality).toBeGreaterThan(simple.minQuality);
+  });
+
+  it('never exceeds the budget: falls back to the best affordable model with a notice', async () => {
+    // Cheap economy models fit this budget, but none of the ones good enough for the task do
+    const stack = makeRoutingStack({ ROUTER_BUDGET_FREE_USD: '0.003' });
+    const decision = await route(stack, RACE_PROMPT, 'free');
+    expect(decision.withinPolicy).toBe(false);
+    expect(decision.notice).toBeTruthy();
+    expect(decision.selected.estimatedCostUsd).toBeLessThanOrEqual(0.003);
+    expect(decision.selected.taskQuality).toBeLessThan(decision.minQuality);
+  });
+
+  it('rejects instead when the policy says so', async () => {
+    const stack = makeRoutingStack({ ROUTER_BUDGET_FREE_USD: '0.0004', ROUTER_OVER_BUDGET_POLICY: 'reject' });
+    await expect(route(stack, RACE_PROMPT, 'free')).rejects.toBeInstanceOf(RoutingError);
+  });
+
+  it('rejects when even the cheapest model is over budget', async () => {
+    const stack = makeRoutingStack({ ROUTER_BUDGET_GUEST_USD: '0.0000001' });
+    await expect(route(stack, 'What is JavaScript?', 'guest')).rejects.toMatchObject({ kind: 'over_budget' });
+  });
+
+  it('limits output tokens relative to the estimate', async () => {
+    const stack = makeRoutingStack();
+    const decision = await route(stack, 'hi', 'free');
+    expect(decision.maxOutputTokens).toBeGreaterThanOrEqual(512);
+    expect(decision.maxOutputTokens).toBeLessThanOrEqual(stack.config.maxOutputTokensCap * 2);
+  });
+});
+
+describe('LlmRouterService (all four layers)', () => {
+  it('makes routing decisions for simple prompts with zero LLM calls', async () => {
+    const stack = makeRoutingStack();
+    await route(stack, 'What is JavaScript?', 'guest');
+    await route(stack, 'Write a leave email to my manager', 'free');
+    expect(stack.client.complete).not.toHaveBeenCalled();
+    expect(stack.client.stream).not.toHaveBeenCalled();
+  });
+
+  it('keeps guests on economy models', async () => {
+    const stack = makeRoutingStack();
+    const decision = await route(stack, RACE_PROMPT, 'guest');
+    for (const c of [decision.selected, ...decision.fallbacks]) {
+      expect(TIER_RANK[c.model.tier]).toBe(TIER_RANK.economy);
+    }
+  });
+
+  it('honours a pinned model and refuses one outside the plan', async () => {
+    const stack = makeRoutingStack();
+    const pinned = await route(stack, 'What is JavaScript?', 'pro', 'anthropic/claude-sonnet-5.5');
+    expect(pinned.selected.model.id).toBe('anthropic/claude-sonnet-5.5');
+    await expect(route(stack, 'What is JavaScript?', 'guest', 'anthropic/claude-sonnet-5.5')).rejects.toThrow(/not included in your plan/);
+  });
+
+  it('records a human-readable reason for every decision', async () => {
+    const decision = await route(makeRoutingStack(), 'Write a Python function to reverse a string');
+    expect(decision.reason).toMatch(/coding\/low/);
+    expect(decision.reason).toMatch(/within \$/);
+  });
+});
+
+describe('ModelRegistryService pricing', () => {
+  const liveResponse = (ids: string[]) => ({
+    ok: true,
+    json: async () => ({
+      data: ids.map((id) => ({
+        id,
+        pricing: { prompt: '0.000001', completion: '0.000002' },
+        context_length: 200000,
+        top_provider: { max_completion_tokens: 10000 },
+      })),
+    }),
+  });
+
+  it('uses live prices when fresh, and marks them stale after the TTL', async () => {
+    const stack = makeRoutingStack({ ROUTER_PRICING_TTL_MS: '1000' });
+    let now = 1_000_000;
+    stack.registry.now = () => now;
+    stack.registry.fetchImpl = vi.fn().mockResolvedValue(liveResponse(MODEL_CATALOG.map((m) => m.id))) as any;
+    await stack.registry.refresh();
+
+    const fresh = stack.registry.getModel('openai/gpt-oss-120b')!;
+    expect(fresh.pricing).toMatchObject({ inputPerMTok: 1, outputPerMTok: 2, source: 'live' });
+    expect(stack.registry.effectivePricing(fresh).inputPerMTok).toBe(1);
+
+    now += 5000;
+    const stale = stack.registry.getModel('openai/gpt-oss-120b')!;
+    expect(stale.pricing.source).toBe('stale');
+    expect(stack.registry.effectivePricing(stale).inputPerMTok).toBeCloseTo(1 * stack.config.stalePricingSafetyFactor);
+  });
+
+  it('marks models missing from a fresh live list as unavailable', async () => {
+    const stack = makeRoutingStack();
+    stack.registry.fetchImpl = vi.fn().mockResolvedValue(liveResponse(['openai/gpt-oss-20b'])) as any;
+    await stack.registry.refresh();
+    expect(stack.registry.getModel('openai/gpt-oss-20b')!.available).toBe(true);
+    expect(stack.registry.getModel('openai/gpt-oss-120b')!.available).toBe(false);
+  });
+
+  it('keeps working on fallback prices when OpenRouter is unreachable', async () => {
+    const stack = makeRoutingStack();
+    await stack.registry.refresh();
+    const m = stack.registry.getModel('openai/gpt-oss-120b')!;
+    expect(m.pricing.source).toBe('fallback');
+    expect(m.available).toBe(true);
+  });
+
+  it('applies evaluation overrides and disabled models from config', () => {
+    const stack = makeRoutingStack({
+      ROUTER_EVAL_OVERRIDES: JSON.stringify({ 'openai/gpt-oss-20b': { coding: 9 } }),
+      ROUTER_DISABLED_MODELS: 'moonshotai/kimi-k2.6',
+    });
+    expect(stack.registry.getModel('openai/gpt-oss-20b')!.quality.coding).toBe(9);
+    expect(stack.registry.getModel('moonshotai/kimi-k2.6')!.available).toBe(false);
+  });
+});
+
+describe('Free mode (ROUTER_FREE_MODE=true)', () => {
+  const freeStack = async () => {
+    const { FREE_MODEL_CATALOG } = await import('./config/free-model-catalog.js');
+    return makeRoutingStack({ ROUTER_FREE_MODE: 'true' }, FREE_MODEL_CATALOG);
+  };
+
+  it('turns the LLM classifier off by default to save the free quota', async () => {
+    const stack = await freeStack();
+    expect(stack.config.freeMode).toBe(true);
+    expect(stack.config.classifier.llmEnabled).toBe(false);
+    await route(stack, 'mujhe apne naye business ke liye kuch ideas chahiye', 'guest');
+    expect(stack.client.complete).not.toHaveBeenCalled();
+  });
+
+  it('routes only to :free models at zero estimated cost', async () => {
+    const stack = await freeStack();
+    for (const prompt of ['hi', 'Write a Python function to reverse a linked list', RACE_PROMPT]) {
+      const d = await route(stack, prompt, 'pro');
+      for (const c of [d.selected, ...d.fallbacks]) {
+        expect(c.model.id.endsWith(':free')).toBe(true);
+        expect(c.estimatedCostUsd).toBe(0);
+      }
+    }
+  });
+
+  it('still uses a small model for simple prompts and a bigger one for hard prompts', async () => {
+    const stack = await freeStack();
+    const simple = await route(stack, 'hi', 'pro');
+    const hard = await route(stack, RACE_PROMPT, 'pro');
+    expect(simple.selected.model.tier).toBe('economy');
+    expect(TIER_RANK[hard.selected.model.tier]).toBeGreaterThan(TIER_RANK.economy);
+  });
+});
+
+describe('max_tokens headroom for thinking models', () => {
+  it('adds a reasoning allowance on top of the answer budget', async () => {
+    const stack = makeRoutingStack();
+    const d = await route(stack, 'What is JavaScript?', 'free');
+    const thinking = d.candidates.find((c) => c.model.reasoning)!;
+    const plain = d.candidates.find((c) => !c.model.reasoning);
+    const withThinking = stack.optimizer.maxOutputTokens(thinking, d.classification);
+    expect(withThinking).toBeGreaterThanOrEqual(stack.config.reasoningTokenBudget.low + 512);
+    if (plain) expect(stack.optimizer.maxOutputTokens(plain, d.classification)).toBeLessThan(withThinking);
+  });
+});
+
+describe('Circuit breaker for rate-limited models', () => {
+  it('skips a model during its cooldown and brings it back afterwards', async () => {
+    const stack = makeRoutingStack({ ROUTER_UNHEALTHY_COOLDOWN_MS: '60000' });
+    let now = 1_000;
+    stack.registry.now = () => now;
+    const first = await route(stack, 'hi', 'free');
+    const id = first.selected.model.id;
+
+    stack.registry.markUnhealthy(id, 'rate_limited');
+    const during = await route(stack, 'hi', 'free');
+    expect(during.selected.model.id).not.toBe(id);
+    expect(during.candidates.map((c) => c.model.id)).not.toContain(id);
+
+    now += 61_000;
+    const after = await route(stack, 'hi', 'free');
+    expect(after.selected.model.id).toBe(id);
+  });
+});

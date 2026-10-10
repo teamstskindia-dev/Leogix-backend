@@ -1,0 +1,157 @@
+// Contracts between the four routing layers. Each layer consumes the previous layer's
+// output and never generates an answer itself.
+
+export const TASK_TYPES = [
+  'casual',
+  'general',
+  'coding',
+  'debugging',
+  'logical',
+  'reasoning',
+  'mathematical',
+  'writing',
+  'summarization',
+  'research',
+  'technical_analysis',
+] as const;
+export type TaskType = (typeof TASK_TYPES)[number];
+
+export type Complexity = 'low' | 'medium' | 'high';
+// 'none' = ask thinking models to skip reasoning (greetings / small talk)
+export type ReasoningEffort = 'none' | 'low' | 'medium' | 'high';
+export type ContextRequirement = 'small' | 'medium' | 'large';
+export type AccuracyRequirement = 'normal' | 'high';
+export type ResponseFormat = 'text' | 'code' | 'json' | 'structured';
+export type ClassificationMethod = 'rules' | 'rules+context' | 'llm' | 'fallback';
+
+export type ModelTier = 'economy' | 'standard' | 'premium';
+export type LatencyClass = 'fast' | 'medium' | 'slow';
+export type PricingSource = 'live' | 'stale' | 'fallback';
+
+// ---------- Layer 1 ----------
+
+export interface ClassifierMessage {
+  role: 'user' | 'assistant';
+  content: string;
+}
+
+export interface ClassificationInput {
+  // Full conversation, last item is the current user prompt
+  messages: ClassifierMessage[];
+  systemPromptTokens: number;
+}
+
+export interface PromptClassification {
+  taskType: TaskType;
+  complexity: Complexity;
+  reasoningRequired: boolean;
+  codingRequired: boolean;
+  contextRequirement: ContextRequirement;
+  accuracyRequirement: AccuracyRequirement;
+  responseFormat: ResponseFormat;
+  multimodalRequired: boolean;
+  confidence: number; // 0..1
+  estimatedInputTokens: number;
+  estimatedOutputTokens: number;
+  method: ClassificationMethod;
+  signals: string[]; // which rules fired, for debugging/analytics
+}
+
+// ---------- Model registry ----------
+
+export interface ModelPricing {
+  inputPerMTok: number; // USD per 1M input tokens
+  outputPerMTok: number; // USD per 1M output tokens
+  source: PricingSource;
+  fetchedAt?: number;
+}
+
+export interface ModelSpec {
+  id: string; // exact OpenRouter model id
+  family: string;
+  displayName: string;
+  tier: ModelTier;
+  enabled: boolean;
+  contextWindow: number;
+  maxOutputTokens: number;
+  latency: LatencyClass;
+  reliability: number; // 0..1, from evaluation / incident history
+  reasoning: boolean; // reasoning-capable (thinking) model
+  supportsJson: boolean;
+  multimodal: boolean;
+  // Task-specific quality on a 1..10 scale. Editorial defaults, meant to be replaced
+  // with evaluation results (see evaluationOverrides in routing config).
+  quality: Record<TaskType, number>;
+  fallbackPricing: { inputPerMTok: number; outputPerMTok: number };
+  // Optional OpenRouter provider routing preferences (e.g. prefer Groq for speed)
+  providerPreferences?: { order?: string[]; allow_fallbacks?: boolean };
+}
+
+export interface RegisteredModel extends ModelSpec {
+  pricing: ModelPricing;
+  available: boolean;
+}
+
+// ---------- Layer 2 ----------
+
+export interface FamilySelection {
+  families: string[];
+  reason: string;
+}
+
+// ---------- Layer 3 ----------
+
+export interface CandidateModel {
+  model: RegisteredModel;
+  taskQuality: number;
+  estimatedInputTokens: number;
+  estimatedOutputTokens: number;
+  estimatedCostUsd: number;
+  pricingSource: PricingSource;
+}
+
+export interface VersionSelection {
+  candidates: CandidateModel[];
+  rejected: { id: string; reason: string }[];
+}
+
+// ---------- Layer 4 ----------
+
+export type UserTier = 'guest' | 'free' | 'pro';
+
+export interface RoutingDecision {
+  requestId: string;
+  classification: PromptClassification;
+  families: string[];
+  candidates: CandidateModel[]; // eligible, ranked best-first
+  selected: CandidateModel;
+  fallbacks: CandidateModel[]; // ranked, used only on failure
+  reason: string;
+  budgetUsd: number;
+  minQuality: number;
+  withinPolicy: boolean;
+  notice?: string; // user-facing limitation notice (e.g. budget-limited)
+  maxOutputTokens: number;
+  reasoningEffort?: ReasoningEffort;
+}
+
+export interface RouteRequest {
+  requestId: string;
+  messages: ClassifierMessage[];
+  systemPromptTokens: number;
+  userTier: UserTier;
+  // A specific model the user pinned in the UI; routing still applies budget/capability checks
+  pinnedModelId?: string;
+}
+
+// ---------- Execution / tracking ----------
+
+export type ValidationOutcome = 'passed' | 'empty' | 'invalid_json' | 'truncated' | 'missing_code' | 'skipped';
+
+export interface UsageRecord {
+  inputTokens?: number;
+  outputTokens?: number;
+  providerCostUsd?: number;
+}
+
+export type ProviderErrorKind = 'rate_limited' | 'model_unavailable' | 'context_length' | 'timeout' | 'auth' | 'server' | 'aborted' | 'unknown';

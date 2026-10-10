@@ -1,0 +1,63 @@
+import { Type } from 'class-transformer';
+import {
+  ArrayMaxSize,
+  IsArray,
+  IsIn,
+  IsNotEmpty,
+  IsNumber,
+  IsOptional,
+  IsString,
+  IsUUID,
+  Max,
+  MaxLength,
+  Min,
+  ValidateNested,
+} from 'class-validator';
+import { ALLOWED_MODEL_IDS } from '../models.js';
+
+export const MAX_PROMPT_LENGTH = 32000;
+export const MAX_HISTORY_MESSAGES = 40;
+
+export interface ChatMessage {
+  role: 'system' | 'user' | 'assistant';
+  content: string;
+}
+
+// Clients may only send user/assistant turns; the system prompt is always added server-side.
+export class ChatMessageDto {
+  @IsIn(['user', 'assistant'])
+  role!: 'user' | 'assistant';
+
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(MAX_PROMPT_LENGTH)
+  content!: string;
+}
+
+export class ChatRequestDto {
+  @IsString()
+  @IsOptional()
+  @MaxLength(MAX_PROMPT_LENGTH)
+  prompt?: string;
+
+  @IsArray()
+  @IsOptional()
+  @ArrayMaxSize(MAX_HISTORY_MESSAGES)
+  @ValidateNested({ each: true })
+  @Type(() => ChatMessageDto)
+  messages?: ChatMessageDto[];
+
+  @IsOptional()
+  @IsIn(ALLOWED_MODEL_IDS, { message: 'Unsupported model' })
+  model?: string;
+
+  @IsNumber()
+  @IsOptional()
+  @Min(0)
+  @Max(2)
+  temperature?: number;
+
+  @IsOptional()
+  @IsUUID()
+  conversationId?: string;
+}

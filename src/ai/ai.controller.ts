@@ -1,0 +1,111 @@
+import {
+  Controller,
+  Post,
+  Get,
+  Body,
+  Res,
+  UseGuards,
+  Req,
+  HttpException,
+  ForbiddenException,
+  Query,
+  ParseIntPipe,
+  DefaultValuePipe,
+} from '@nestjs/common';
+import type { Response } from 'express';
+import { AiService } from './ai.service.js';
+import { ChatRequestDto } from './dto/chat.dto.js';
+import { JwtAuthGuard, OptionalJwtAuthGuard } from '../auth/jwt-auth.guard.js';
+import type { AuthenticatedRequest } from '../auth/authenticated-request.js';
+import { UsageTrackerService } from '../llm/usage-tracker.service.js';
+
+@Controller('ai')
+export class AiController {
+  constructor(
+    private readonly aiService: AiService,
+    private readonly tracker: UsageTrackerService,
+  ) {}
+
+  @Get('status')
+  getStatus() {
+    return {
+      status: 'ok',
+      service: 'Leogix AI Engine',
+      timestamp: new Date().toISOString(),
+    };
+  }
+
+  @Get('models')
+  getModels() {
+    return {
+      models: this.aiService.getAvailableModels(),
+    };
+  }
+
+  // Routing / cost analytics. Admins only.
+  @UseGuards(JwtAuthGuard)
+  @Get('routing/stats')
+  async getRoutingStats(
+    @Req() req: AuthenticatedRequest,
+    @Query('days', new DefaultValuePipe(7), ParseIntPipe) days: number,
+  ) {
+    if (req.user?.role !== 'admin') throw new ForbiddenException();
+    return await this.tracker.stats(Math.min(Math.max(days, 1), 90));
+  }
+
+  @UseGuards(OptionalJwtAuthGuard)
+  @Post('chat')
+  async chat(@Body() dto: ChatRequestDto, @Req() req: AuthenticatedRequest) {
+    return await this.aiService.generateChat(dto, req.user ?? undefined);
+  }
+
+  @UseGuards(OptionalJwtAuthGuard)
+  @Post('chat/stream')
+  async streamChat(
+    @Body() dto: ChatRequestDto,
+    @Res() res: Response,
+    @Req() req: AuthenticatedRequest,
+  ) {
+    // Validation, ownership and routing errors are thrown here, before SSE headers, so they keep a real HTTP status
+    const prepared = await this.aiService.prepareChat(dto, req.user ?? undefined);
+
+    // Stop generating (and paying for) tokens once the client goes away
+    const abortController = new AbortController();
+    res.on('close', () => {
+      if (!res.writableFinished) abortController.abort();
+    });
+
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.setHeader('X-Request-Id', prepared.decision.requestId);
+    res.flushHeaders?.();
+
+    const send = (payload: Record<string, unknown>) => {
+      if (!res.writableEnded) res.write(`data: ${JSON.stringify(payload)}\n\n`);
+    };
+
+    try {
+      for await (const event of this.aiService.streamChat(prepared, abortController.signal)) {
+        if (event.type === 'title') {
+          send({ title: event.title });
+        } else if (event.type === 'meta') {
+          const { type: _type, ...meta } = event;
+          send({ meta });
+        } else if (event.type === 'reasoning') {
+          send({ reasoning: event.content });
+        } else {
+          send({ chunk: event.content });
+        }
+      }
+      send({ done: true, conversationId: prepared.conversationId });
+    } catch (error: unknown) {
+      const message =
+        error instanceof HttpException ? error.message : 'Something went wrong. Please try again.';
+      send({ error: message });
+    } finally {
+      res.end();
+    }
+  }
+}
