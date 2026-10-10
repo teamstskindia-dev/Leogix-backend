@@ -23,6 +23,7 @@ import { estimateTokens } from '../llm/layers/prompt-classifier.service.js';
 import { OpenRouterClient } from '../llm/openrouter.client.js';
 import { ROUTING_CONFIG, type RoutingConfig } from '../llm/config/routing.config.js';
 import type { RoutingDecision, UserTier } from '../llm/llm.types.js';
+import { QuotaService, type QuotaSubject } from '../quota/quota.service.js';
 
 const DEFAULT_TITLE = 'New Chat';
 const SYSTEM_PROMPT_TOKENS = estimateTokens(SYSTEM_PROMPT);
@@ -43,9 +44,11 @@ export type StreamEvent =
   | { type: 'reasoning'; content: string }
   | { type: 'title'; title: string };
 
-export function userTierOf(user?: Pick<AuthUser, 'plan'>): UserTier {
+/** Plan of the request: Pro only while the paid plan has not lapsed. */
+export function userTierOf(user?: Pick<AuthUser, 'plan'> & { planExpiresAt?: Date | null }, now = new Date()): UserTier {
   if (!user) return 'guest';
-  return user.plan === 'pro' ? 'pro' : 'free';
+  const proActive = user.plan === 'pro' && (!user.planExpiresAt || new Date(user.planExpiresAt) > now);
+  return proActive ? 'pro' : 'free';
 }
 
 @Injectable()
@@ -60,6 +63,7 @@ export class AiService {
     private readonly registry: ModelRegistryService,
     private readonly client: OpenRouterClient,
     @Inject(ROUTING_CONFIG) private readonly routingConfig: RoutingConfig,
+    private readonly quota: QuotaService,
   ) {}
 
   getAvailableModels() {
@@ -153,7 +157,7 @@ export class AiService {
    * Validates the request, runs the 4-layer router (before anything is generated), and —
    * for logged-in users — verifies conversation ownership and stores the user message.
    */
-  async prepareChat(dto: ChatRequestDto, user?: AuthUser): Promise<PreparedChat> {
+  async prepareChat(dto: ChatRequestDto, user?: AuthUser, clientIp?: string): Promise<PreparedChat> {
     if (!this.gateway.isConfigured()) {
       throw new ServiceUnavailableException('AI service is not configured');
     }
@@ -174,6 +178,10 @@ export class AiService {
     const userTier = userTierOf(user);
     const track: TrackContext = { requestId, userId: user?.id, conversationId: dto.conversationId, userTier };
 
+    // Daily message limit (guests by IP, users by account) and Pro's monthly budget
+    const quotaSubject: QuotaSubject = { tier: userTier, userId: user?.id, ip: clientIp };
+    const quota = await this.quota.check(quotaSubject);
+
     // Layers 1-4: decide which model answers BEFORE generating anything
     let decision: RoutingDecision;
     try {
@@ -181,13 +189,14 @@ export class AiService {
         requestId,
         messages: history.map((m) => ({ role: m.role as 'user' | 'assistant', content: m.content })),
         systemPromptTokens: SYSTEM_PROMPT_TOKENS,
-        userTier,
+        userTier: quota.routingTier,
         pinnedModelId: dto.model && dto.model !== AUTO_MODEL ? dto.model : undefined,
       });
     } catch (err) {
       if (err instanceof RoutingError) this.tracker.record(track, null, { status: 'rejected', errorKind: err.kind });
       throw this.toHttpError(err);
     }
+    if (quota.notice && !decision.notice) decision.notice = quota.notice;
 
     const prepared: PreparedChat = {
       temperature: dto.temperature ?? 0.7,
@@ -197,6 +206,7 @@ export class AiService {
     };
 
     if (!user || !dto.conversationId) {
+      await this.quota.consume(quotaSubject);
       return prepared;
     }
 
@@ -213,9 +223,15 @@ export class AiService {
       throw new NotFoundException('Conversation not found');
     }
 
-    await this.prisma.message.create({
-      data: { conversationId, role: 'user', content: lastMessage.content },
-    });
+    await this.quota.consume(quotaSubject);
+
+    if (dto.regenerate) {
+      await this.prepareRegeneration(conversationId, lastMessage.content);
+    } else {
+      await this.prisma.message.create({
+        data: { conversationId, role: 'user', content: lastMessage.content },
+      });
+    }
 
     prepared.conversationId = conversationId;
 
@@ -238,6 +254,30 @@ export class AiService {
     return prepared;
   }
 
+  /**
+   * Regenerate = answer the same last question again. The previous answer is replaced, and the
+   * user's message is not stored a second time.
+   */
+  private async prepareRegeneration(conversationId: string, prompt: string) {
+    const recent = await this.prisma.message.findMany({
+      where: { conversationId },
+      orderBy: { createdAt: 'desc' },
+      take: 2,
+    });
+    const [last, beforeLast] = recent;
+    if (last?.role === 'assistant' && beforeLast?.role === 'user' && beforeLast.content === prompt) {
+      await this.prisma.message.delete({ where: { id: last.id } });
+      return;
+    }
+    if (last?.role === 'user' && last.content === prompt) return; // previous attempt never got an answer
+    // History doesn't match (e.g. edited client-side): store the prompt like a normal message
+    await this.prisma.message.create({ data: { conversationId, role: 'user', content: prompt } });
+  }
+
+  async usage(user?: AuthUser, clientIp?: string) {
+    return await this.quota.usage({ tier: userTierOf(user), userId: user?.id, ip: clientIp });
+  }
+
   private async saveAssistantMessage(conversationId: string, result: GenerationResult) {
     const model = result.candidate.model.id;
     const tokens =
@@ -257,8 +297,8 @@ export class AiService {
     }
   }
 
-  async generateChat(dto: ChatRequestDto, user?: AuthUser) {
-    const prepared = await this.prepareChat(dto, user);
+  async generateChat(dto: ChatRequestDto, user?: AuthUser, clientIp?: string) {
+    const prepared = await this.prepareChat(dto, user, clientIp);
     const { decision } = prepared;
 
     let result: GenerationResult;

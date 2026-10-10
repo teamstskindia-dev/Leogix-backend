@@ -53,10 +53,17 @@ export class AiController {
     return await this.tracker.stats(Math.min(Math.max(days, 1), 90));
   }
 
+  // Remaining messages today (and Pro monthly budget) for the current guest / user
+  @UseGuards(OptionalJwtAuthGuard)
+  @Get('usage')
+  async getUsage(@Req() req: AuthenticatedRequest) {
+    return await this.aiService.usage(req.user ?? undefined, req.ip);
+  }
+
   @UseGuards(OptionalJwtAuthGuard)
   @Post('chat')
   async chat(@Body() dto: ChatRequestDto, @Req() req: AuthenticatedRequest) {
-    return await this.aiService.generateChat(dto, req.user ?? undefined);
+    return await this.aiService.generateChat(dto, req.user ?? undefined, req.ip);
   }
 
   @UseGuards(OptionalJwtAuthGuard)
@@ -67,7 +74,7 @@ export class AiController {
     @Req() req: AuthenticatedRequest,
   ) {
     // Validation, ownership and routing errors are thrown here, before SSE headers, so they keep a real HTTP status
-    const prepared = await this.aiService.prepareChat(dto, req.user ?? undefined);
+    const prepared = await this.aiService.prepareChat(dto, req.user ?? undefined, req.ip);
 
     // Stop generating (and paying for) tokens once the client goes away
     const abortController = new AbortController();

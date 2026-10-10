@@ -18,9 +18,10 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
     });
   }
 
-  async validate(payload: { sub: string; email: string }) {
+  async validate(payload: { sub: string; email: string; tv?: number }) {
     try {
-      const user = await this.authService.validateUser(payload.sub);
+      // tv = token version; tokens minted before a password reset / logout-everywhere are rejected
+      const user = await this.authService.validateUser(payload.sub, payload.tv ?? 0);
       return user;
     } catch {
       throw new UnauthorizedException('Invalid or expired token');

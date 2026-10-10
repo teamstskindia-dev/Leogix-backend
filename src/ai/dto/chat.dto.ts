@@ -1,6 +1,7 @@
 import { Type } from 'class-transformer';
 import {
   ArrayMaxSize,
+  IsBoolean,
   IsArray,
   IsIn,
   IsNotEmpty,
@@ -60,4 +61,9 @@ export class ChatRequestDto {
   @IsOptional()
   @IsUUID()
   conversationId?: string;
+
+  // Answer the last user message again, replacing the previous reply
+  @IsOptional()
+  @IsBoolean()
+  regenerate?: boolean;
 }

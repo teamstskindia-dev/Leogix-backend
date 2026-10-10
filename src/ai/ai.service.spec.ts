@@ -32,6 +32,10 @@ function makeService(prisma = makePrisma(), routeImpl?: () => Promise<any>) {
   const router = { route: vi.fn(routeImpl ?? (async () => fakeDecision)) };
   const gateway = { isConfigured: () => true, complete: vi.fn(), stream: vi.fn() };
   const tracker = { record: vi.fn() };
+  const quota = {
+    check: vi.fn(async (subject: { tier: string }) => ({ routingTier: subject.tier })),
+    consume: vi.fn().mockResolvedValue(undefined),
+  };
   const registry = { getModels: () => [] };
   const client = { isConfigured: () => false, complete: vi.fn() };
   const service = new AiService(
@@ -42,9 +46,10 @@ function makeService(prisma = makePrisma(), routeImpl?: () => Promise<any>) {
     registry as any,
     client as any,
     loadRoutingConfig({}),
+    quota as any,
   );
   vi.spyOn(service, 'generateSmartTitle').mockResolvedValue('Test Title');
-  return { service, router, gateway, tracker, prisma };
+  return { service, router, gateway, tracker, prisma, quota };
 }
 
 describe('AiService.prepareChat', () => {
@@ -148,5 +153,42 @@ describe('userTierOf', () => {
     expect(userTierOf(undefined)).toBe('guest');
     expect(userTierOf({ plan: 'free' })).toBe('free');
     expect(userTierOf({ plan: 'pro' })).toBe('pro');
+  });
+});
+
+describe('AiService quotas and regenerate', () => {
+  it('stops before routing when the daily quota is used up, and stores nothing', async () => {
+    const prisma = makePrisma();
+    const { service, router, quota } = makeService(prisma);
+    quota.check.mockRejectedValueOnce(new HttpException({ code: 'quota_exceeded' }, 429));
+    await expect(service.prepareChat({ prompt: 'hi', conversationId: CONV_ID }, OWNER as any)).rejects.toBeInstanceOf(HttpException);
+    expect(router.route).not.toHaveBeenCalled();
+    expect(prisma.message.create).not.toHaveBeenCalled();
+    expect(quota.consume).not.toHaveBeenCalled();
+  });
+
+  it('counts a message once the request is routed (guests by IP)', async () => {
+    const { service, quota } = makeService();
+    await service.prepareChat({ prompt: 'hi' }, undefined, '198.51.100.4');
+    expect(quota.check).toHaveBeenCalledWith({ tier: 'guest', userId: undefined, ip: '198.51.100.4' });
+    expect(quota.consume).toHaveBeenCalledTimes(1);
+  });
+
+  it('regenerate replaces the last answer instead of storing the question again', async () => {
+    const prisma: any = makePrisma(OWNER.id, 'Existing title');
+    prisma.message.findMany = vi.fn().mockResolvedValue([
+      { id: 'a1', role: 'assistant', content: 'old answer' },
+      { id: 'q1', role: 'user', content: 'same question' },
+    ]);
+    prisma.message.delete = vi.fn().mockResolvedValue({});
+    const { service } = makeService(prisma);
+    await service.prepareChat({ prompt: 'same question', conversationId: CONV_ID, regenerate: true }, OWNER as any);
+    expect(prisma.message.delete).toHaveBeenCalledWith({ where: { id: 'a1' } });
+    expect(prisma.message.create).not.toHaveBeenCalled();
+  });
+
+  it('treats a lapsed Pro plan as free', () => {
+    expect(userTierOf({ plan: 'pro', planExpiresAt: new Date('2020-01-01') })).toBe('free');
+    expect(userTierOf({ plan: 'pro', planExpiresAt: new Date(Date.now() + 86_400_000) })).toBe('pro');
   });
 });

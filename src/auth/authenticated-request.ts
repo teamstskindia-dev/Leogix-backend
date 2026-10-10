@@ -7,6 +7,8 @@ export interface AuthUser {
   avatarUrl: string | null;
   role: string;
   plan: string;
+  planExpiresAt: Date | null;
+  emailVerified: boolean;
   createdAt: Date;
 }
 

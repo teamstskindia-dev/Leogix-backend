@@ -33,6 +33,11 @@ async function bootstrap() {
   if (!isProduction) {
     allowedOrigins.push('http://localhost:3000', 'http://127.0.0.1:3000');
   }
+  if (isProduction && !process.env.TRUST_PROXY) {
+    logger.warn(
+      'TRUST_PROXY is not set: behind the Next.js proxy every guest shares one IP, so guest quotas and rate limits apply to everyone together',
+    );
+  }
   if (isProduction && allowedOrigins.length === 0) {
     logger.warn('ALLOWED_ORIGIN is not set: browser cross-origin requests will be blocked');
   }

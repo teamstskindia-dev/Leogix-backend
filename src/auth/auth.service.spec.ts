@@ -11,7 +11,10 @@ const baseUser = {
   avatarUrl: null,
   role: 'user',
   plan: 'free',
+  planExpiresAt: null,
+  emailVerified: false,
   createdAt: new Date(),
+  tokenVersion: 0,
 };
 
 function makeService(opts: { clientId?: string; payload?: Record<string, unknown> | Error } = {}) {
@@ -20,18 +23,24 @@ function makeService(opts: { clientId?: string; payload?: Record<string, unknown
       findUnique: vi.fn().mockResolvedValue(null),
       create: vi.fn().mockImplementation(({ data }) => ({ ...baseUser, ...data })),
       update: vi.fn().mockImplementation(({ data }) => ({ ...baseUser, ...data })),
+      delete: vi.fn().mockResolvedValue({}),
     },
+    authToken: { deleteMany: vi.fn().mockResolvedValue({ count: 1 }) },
+    llmRequestLog: { updateMany: vi.fn().mockResolvedValue({ count: 0 }) },
+    $transaction: vi.fn(async (ops: Promise<unknown>[]) => Promise.all(ops)),
   };
   const jwt = { sign: vi.fn().mockReturnValue('signed.jwt') };
   const config = { get: vi.fn((key: string) => (key === 'GOOGLE_CLIENT_ID' ? opts.clientId : undefined)) };
-  const service = new AuthService(prisma as any, jwt as any, config as any);
+  const tokens = { issue: vi.fn().mockResolvedValue('raw-token'), consume: vi.fn() };
+  const mail = { send: vi.fn().mockResolvedValue(true), appUrl: 'https://app.test' };
+  const service = new AuthService(prisma as any, jwt as any, config as any, tokens as any, mail as any);
 
   const verify = vi.fn().mockImplementation(async () => {
     if (opts.payload instanceof Error) throw opts.payload;
     return { getPayload: () => opts.payload };
   });
   (service as any).googleClient = { verifyIdToken: verify };
-  return { service, prisma, verify };
+  return { service, prisma, verify, jwt, tokens, mail };
 }
 
 const googlePayload = {
@@ -115,5 +124,75 @@ describe('AuthService.login', () => {
     prisma.user.findUnique.mockResolvedValue({ ...baseUser, password: await bcrypt.hash('secret123', 4) });
     const result = await service.login({ email: baseUser.email, password: 'secret123' });
     expect(result.user.email).toBe(baseUser.email);
+  });
+});
+
+describe('AuthService sessions and account recovery', () => {
+  it('puts the token version into every JWT and never exposes it to the client', async () => {
+    const { service, prisma, jwt } = makeService();
+    prisma.user.findUnique.mockResolvedValue({ ...baseUser, tokenVersion: 3, password: await bcrypt.hash('secret123', 4) });
+    const result = await service.login({ email: baseUser.email, password: 'secret123' });
+    expect(jwt.sign.mock.calls[0][0]).toMatchObject({ sub: 'u1', tv: 3 });
+    expect(result.user).not.toHaveProperty('tokenVersion');
+    expect(result.user).not.toHaveProperty('password');
+  });
+
+  it('rejects tokens minted before the last token-version bump', async () => {
+    const { service, prisma } = makeService();
+    prisma.user.findUnique.mockResolvedValue({ ...baseUser, tokenVersion: 2 });
+    await expect(service.validateUser('u1', 1)).rejects.toBeInstanceOf(UnauthorizedException);
+    await expect(service.validateUser('u1', 2)).resolves.toMatchObject({ id: 'u1' });
+  });
+
+  it('forgot-password answers the same for unknown emails and sends nothing', async () => {
+    const { service, prisma, mail } = makeService();
+    prisma.user.findUnique.mockResolvedValue(null);
+    await expect(service.forgotPassword('nobody@example.com')).resolves.toEqual({ ok: true });
+    expect(mail.send).not.toHaveBeenCalled();
+  });
+
+  it('forgot-password emails a single-use reset link to existing users', async () => {
+    const { service, prisma, mail, tokens } = makeService();
+    prisma.user.findUnique.mockResolvedValue({ id: 'u1', email: baseUser.email });
+    await expect(service.forgotPassword(baseUser.email)).resolves.toEqual({ ok: true });
+    expect(tokens.issue).toHaveBeenCalledWith('u1', 'password_reset');
+    expect(mail.send.mock.calls[0][0]).toMatchObject({ to: baseUser.email, devLink: 'https://app.test/reset-password?token=raw-token' });
+  });
+
+  it('reset-password sets the new password, verifies the email and signs out other devices', async () => {
+    const { service, prisma, tokens } = makeService();
+    tokens.consume.mockResolvedValue('u1');
+    const result = await service.resetPassword('raw-token', 'newpassword1');
+    const data = prisma.user.update.mock.calls[0][0].data;
+    expect(await bcrypt.compare('newpassword1', data.password)).toBe(true);
+    expect(data).toMatchObject({ emailVerified: true, tokenVersion: { increment: 1 } });
+    expect(result.accessToken).toBe('signed.jwt');
+  });
+
+  it('logout-everywhere bumps the token version', async () => {
+    const { service, prisma } = makeService();
+    await service.logoutEverywhere('u1');
+    expect(prisma.user.update.mock.calls[0][0]).toEqual({ where: { id: 'u1' }, data: { tokenVersion: { increment: 1 } } });
+  });
+
+  it('deletes the account only with the typed confirmation, and unlinks analytics', async () => {
+    const { service, prisma } = makeService();
+    await expect(service.deleteAccount('u1', 'delete')).rejects.toThrow(/DELETE/);
+    expect(prisma.user.delete).not.toHaveBeenCalled();
+    await service.deleteAccount('u1', 'DELETE');
+    expect(prisma.llmRequestLog.updateMany).toHaveBeenCalledWith({ where: { userId: 'u1' }, data: { userId: null, conversationId: null } });
+    expect(prisma.user.delete).toHaveBeenCalledWith({ where: { id: 'u1' } });
+  });
+});
+
+describe('AuthService never leaks secrets', () => {
+  it.each(['login', 'google'])('%s responses contain only public user fields', async (flow) => {
+    const { service, prisma } = makeService({ clientId: CLIENT_ID, payload: googlePayload });
+    const dbRow = { ...baseUser, password: await bcrypt.hash('secret123', 4), googleId: 'google-123', tokenVersion: 0 };
+    prisma.user.findUnique.mockResolvedValue(dbRow);
+    const result = flow === 'login' ? await service.login({ email: baseUser.email, password: 'secret123' }) : await service.googleLogin('tok');
+    expect(Object.keys(result.user).sort()).toEqual(
+      ['avatarUrl', 'createdAt', 'email', 'emailVerified', 'id', 'name', 'plan', 'planExpiresAt', 'role'].sort(),
+    );
   });
 });

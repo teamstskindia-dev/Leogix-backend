@@ -19,7 +19,11 @@ model User {
   avatarUrl     String?
   role          String         @default("user") // "user" | "admin"
   plan          String         @default("free") // "free" | "pro"
+  planExpiresAt DateTime?      // when a paid plan lapses back to free (null = no expiry)
+  // Bumped on password reset / "log out everywhere" / deletion: every older JWT stops working
+  tokenVersion  Int            @default(0)
   conversations Conversation[]
+  authTokens    AuthToken[]
   createdAt     DateTime       @default(now())
   updatedAt     DateTime       @updatedAt
 
@@ -38,6 +42,32 @@ model Conversation {
 
   @@index([userId, updatedAt])
   @@map("conversations")
+}
+
+// Single-use links for password reset and email verification. Only a SHA-256 hash of the
+// token is stored, so a database leak cannot be used to reset anyone's password.
+model AuthToken {
+  id        String    @id @default(uuid())
+  userId    String
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  type      String    // "password_reset" | "email_verify"
+  tokenHash String    @unique
+  expiresAt DateTime
+  usedAt    DateTime?
+  createdAt DateTime  @default(now())
+
+  @@index([userId, type])
+  @@map("auth_tokens")
+}
+
+// Daily message counters for quotas. key = "<scope>:<subject>:<YYYY-MM-DD>", e.g.
+// "guest:<hashed ip>:2026-10-10" or "user:<uuid>:2026-10-10". Old rows can be pruned anytime.
+model UsageCounter {
+  key       String   @id
+  count     Int      @default(0)
+  updatedAt DateTime @updatedAt
+
+  @@map("usage_counters")
 }
 
 // One row per AI request: routing decision + estimated vs actual cost. No prompt content is stored.

@@ -9,6 +9,8 @@ import { PrismaModule } from './prisma/prisma.module.js';
 import { ChatModule } from './chat/chat.module.js';
 import { AuthModule } from './auth/auth.module.js';
 import { LlmModule } from './llm/llm.module.js';
+import { MailModule } from './mail/mail.module.js';
+import { QuotaModule } from './quota/quota.module.js';
 
 @Module({
   imports: [
@@ -36,6 +38,8 @@ import { LlmModule } from './llm/llm.module.js';
     PrismaModule,
     AuthModule,
     LlmModule,
+    MailModule,
+    QuotaModule,
     AiModule,
     ChatModule,
   ],

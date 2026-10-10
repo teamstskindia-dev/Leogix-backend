@@ -4,6 +4,7 @@ import {
   UnauthorizedException,
   NotFoundException,
   ServiceUnavailableException,
+  BadRequestException,
   Logger,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
@@ -13,6 +14,8 @@ import bcrypt from 'bcryptjs';
 import { PrismaService } from '../prisma/prisma.service.js';
 import { RegisterDto } from './dto/register.dto.js';
 import { LoginDto } from './dto/login.dto.js';
+import { AuthTokenService } from './auth-token.service.js';
+import { MailService, actionEmail } from '../mail/mail.service.js';
 
 const SAFE_USER_SELECT = {
   id: true,
@@ -21,7 +24,10 @@ const SAFE_USER_SELECT = {
   avatarUrl: true,
   role: true,
   plan: true,
+  planExpiresAt: true,
+  emailVerified: true,
   createdAt: true,
+  tokenVersion: true,
 } as const;
 
 type SessionUser = {
@@ -31,8 +37,28 @@ type SessionUser = {
   avatarUrl: string | null;
   role: string;
   plan: string;
+  planExpiresAt: Date | null;
+  emailVerified: boolean;
   createdAt: Date;
+  tokenVersion: number;
 };
+
+/** What the client is allowed to see about the signed-in user. */
+export type PublicUser = Omit<SessionUser, 'tokenVersion'>;
+
+// Explicit allow-list: callers may pass a full DB row (with password hash, googleId...), and
+// none of that must ever reach the client.
+const toPublicUser = (user: SessionUser): PublicUser => ({
+  id: user.id,
+  email: user.email,
+  name: user.name,
+  avatarUrl: user.avatarUrl,
+  role: user.role,
+  plan: user.plan,
+  planExpiresAt: user.planExpiresAt,
+  emailVerified: user.emailVerified,
+  createdAt: user.createdAt,
+});
 
 @Injectable()
 export class AuthService {
@@ -43,6 +69,8 @@ export class AuthService {
     private readonly prisma: PrismaService,
     private readonly jwtService: JwtService,
     private readonly config: ConfigService,
+    private readonly tokens: AuthTokenService,
+    private readonly mail: MailService,
   ) {}
 
   private toSession(user: SessionUser) {
@@ -51,17 +79,10 @@ export class AuthService {
       email: user.email,
       role: user.role,
       plan: user.plan,
+      // Token version: bumping it on the user invalidates every JWT issued before
+      tv: user.tokenVersion,
     });
-    const safeUser: SessionUser = {
-      id: user.id,
-      email: user.email,
-      name: user.name,
-      avatarUrl: user.avatarUrl,
-      role: user.role,
-      plan: user.plan,
-      createdAt: user.createdAt,
-    };
-    return { user: safeUser, accessToken, token: accessToken };
+    return { user: toPublicUser(user), accessToken, token: accessToken };
   }
 
   // Powers the email-first "Log in or sign up" screen: decides which next step to show
@@ -107,6 +128,7 @@ export class AuthService {
       throw err;
     }
 
+    void this.sendVerificationEmail(user.id).catch(() => undefined);
     return this.toSession(user);
   }
 
@@ -216,7 +238,8 @@ export class AuthService {
     }
   }
 
-  async validateUser(userId: string) {
+  /** Used by the JWT strategy on every request. Rejects tokens issued before the last version bump. */
+  async validateUser(userId: string, tokenVersion = 0): Promise<PublicUser> {
     const user = await this.prisma.user.findUnique({
       where: { id: userId },
       select: SAFE_USER_SELECT,
@@ -225,7 +248,95 @@ export class AuthService {
     if (!user) {
       throw new NotFoundException('User not found');
     }
+    if (user.tokenVersion !== tokenVersion) {
+      throw new UnauthorizedException('Session expired');
+    }
 
-    return user;
+    return toPublicUser(user);
+  }
+
+  // ---------- Password reset ----------
+
+  /** Always resolves the same way, so it can't be used to find out which emails have accounts. */
+  async forgotPassword(email: string) {
+    const user = await this.prisma.user.findUnique({ where: { email }, select: { id: true, email: true } });
+    if (user) {
+      const raw = await this.tokens.issue(user.id, 'password_reset');
+      const link = `${this.mail.appUrl}/reset-password?token=${encodeURIComponent(raw)}`;
+      const { html, text } = actionEmail({
+        heading: 'Reset your Leogix password',
+        body: 'We received a request to reset your password. This link works once and expires in 30 minutes.',
+        buttonLabel: 'Choose a new password',
+        link,
+        footer: "If you didn't ask for this, you can ignore this email — your password won't change.",
+      });
+      await this.mail.send({ to: user.email, subject: 'Reset your Leogix password', html, text, devLink: link });
+    }
+    return { ok: true };
+  }
+
+  /** Sets a new password, signs out every other device, and logs this one in. */
+  async resetPassword(rawToken: string, newPassword: string) {
+    const userId = await this.tokens.consume(rawToken, 'password_reset');
+    const password = await bcrypt.hash(newPassword, 12);
+    const user = await this.prisma.user.update({
+      where: { id: userId },
+      // Opening the emailed link proves the user owns the address
+      data: { password, emailVerified: true, tokenVersion: { increment: 1 } },
+      select: SAFE_USER_SELECT,
+    });
+    await this.prisma.authToken.deleteMany({ where: { userId, type: 'password_reset' } });
+    return this.toSession(user);
+  }
+
+  // ---------- Email verification ----------
+
+  async sendVerificationEmail(userId: string) {
+    const user = await this.prisma.user.findUnique({
+      where: { id: userId },
+      select: { id: true, email: true, emailVerified: true },
+    });
+    if (!user || user.emailVerified) return { ok: true, alreadyVerified: !!user?.emailVerified };
+
+    const raw = await this.tokens.issue(user.id, 'email_verify');
+    const link = `${this.mail.appUrl}/verify-email?token=${encodeURIComponent(raw)}`;
+    const { html, text } = actionEmail({
+      heading: 'Confirm your email',
+      body: 'Confirm this address so you can recover your Leogix account if you ever forget your password.',
+      buttonLabel: 'Confirm email',
+      link,
+      footer: "If you didn't create a Leogix account, you can ignore this email.",
+    });
+    await this.mail.send({ to: user.email, subject: 'Confirm your Leogix email', html, text, devLink: link });
+    return { ok: true, alreadyVerified: false };
+  }
+
+  async verifyEmail(rawToken: string) {
+    const userId = await this.tokens.consume(rawToken, 'email_verify');
+    await this.prisma.user.update({ where: { id: userId }, data: { emailVerified: true } });
+    return { ok: true };
+  }
+
+  // ---------- Sessions / account ----------
+
+  /** Invalidates every session of this user (all devices). */
+  async logoutEverywhere(userId: string) {
+    await this.prisma.user.update({ where: { id: userId }, data: { tokenVersion: { increment: 1 } } });
+    return { ok: true };
+  }
+
+  /**
+   * Permanently deletes the account. Conversations, messages and auth tokens are removed by
+   * cascade; usage analytics rows are kept for cost accounting but unlinked from the user.
+   */
+  async deleteAccount(userId: string, confirmation: string) {
+    if (confirmation !== 'DELETE') {
+      throw new BadRequestException('Type DELETE to confirm account deletion');
+    }
+    await this.prisma.$transaction([
+      this.prisma.llmRequestLog.updateMany({ where: { userId }, data: { userId: null, conversationId: null } }),
+      this.prisma.user.delete({ where: { id: userId } }),
+    ]);
+    return { ok: true };
   }
 }
