@@ -71,6 +71,7 @@ export class LlmRouterService {
       notice: cost.notice,
       maxOutputTokens: this.costOptimizer.maxOutputTokens(cost.selected, classification),
       reasoningEffort: this.versionSelector.reasoningEffort(classification),
+      showThinking: classification.complexity !== 'low' || classification.reasoningRequired,
     };
   }
 }

@@ -81,7 +81,11 @@ export class LlmGatewayService {
           : this.optimizer.maxOutputTokens(candidate, decision.classification),
       // Reasoning models ignore temperature; only send effort to models that think
       temperature: candidate.model.reasoning ? undefined : temperature,
-      reasoningEffort: candidate.model.reasoning ? decision.reasoningEffort : undefined,
+      reasoningEffort: candidate.model.reasoning
+        ? decision.reasoningEffort === 'none' && candidate.model.reasoningAlwaysOn
+          ? 'low'
+          : decision.reasoningEffort
+        : undefined,
       jsonMode: decision.classification.responseFormat === 'json',
       providerPreferences: candidate.model.providerPreferences,
       timeoutMs: this.config.requestTimeoutMs,
@@ -205,7 +209,8 @@ export class LlmGatewayService {
                 yield { type: 'model', candidate };
               }
               if (ev.type === 'reasoning') {
-                yield { type: 'reasoning', content: ev.content };
+                // Simple requests don't show thinking; the watchdog above still counts it as activity
+                if (decision.showThinking) yield { type: 'reasoning', content: ev.content };
                 continue;
               }
               content += ev.content;

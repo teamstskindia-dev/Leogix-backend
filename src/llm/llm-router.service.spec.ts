@@ -77,9 +77,10 @@ describe('Layer 3: VersionSelectorService', () => {
   it('estimates cost from tokens and price, padding reasoning output and non-live prices', () => {
     const { versions, registry, config } = makeRoutingStack();
     const model = registry.getModel('openai/gpt-oss-120b')!;
-    const c = baseClassification({ estimatedInputTokens: 1000, estimatedOutputTokens: 1000 });
+    // Medium complexity + reasoning => 'medium' thinking effort for a reasoning model
+    const c = baseClassification({ complexity: 'medium', reasoningRequired: true, estimatedInputTokens: 1000, estimatedOutputTokens: 1000 });
     const est = versions.estimate(model, c);
-    const out = Math.round(1000 * config.reasoningOverhead.low); // reasoning model, low effort
+    const out = Math.round(1000 * config.reasoningOverhead.medium);
     const expected =
       ((1000 * model.fallbackPricing.inputPerMTok + out * model.fallbackPricing.outputPerMTok) / 1e6) *
       config.stalePricingSafetyFactor;
@@ -264,11 +265,12 @@ describe('Free mode (ROUTER_FREE_MODE=true)', () => {
 describe('max_tokens headroom for thinking models', () => {
   it('adds a reasoning allowance on top of the answer budget', async () => {
     const stack = makeRoutingStack();
-    const d = await route(stack, 'What is JavaScript?', 'free');
+    const d = await route(stack, 'Solve step by step: why does 0.1 + 0.2 not equal 0.3 in floating point?', 'free');
+    expect(d.reasoningEffort).not.toBe('none');
     const thinking = d.candidates.find((c) => c.model.reasoning)!;
     const plain = d.candidates.find((c) => !c.model.reasoning);
     const withThinking = stack.optimizer.maxOutputTokens(thinking, d.classification);
-    expect(withThinking).toBeGreaterThanOrEqual(stack.config.reasoningTokenBudget.low + 512);
+    expect(withThinking).toBeGreaterThanOrEqual(stack.config.reasoningTokenBudget[d.reasoningEffort!] + 512);
     if (plain) expect(stack.optimizer.maxOutputTokens(plain, d.classification)).toBeLessThan(withThinking);
   });
 });
@@ -289,5 +291,17 @@ describe('Circuit breaker for rate-limited models', () => {
     now += 61_000;
     const after = await route(stack, 'hi', 'free');
     expect(after.selected.model.id).toBe(id);
+  });
+});
+
+describe('Thinking effort by request difficulty', () => {
+  it('answers simple questions directly and thinks on hard ones', async () => {
+    const stack = makeRoutingStack();
+    const simple = await route(stack, 'What is JavaScript?', 'pro');
+    const hard = await route(stack, RACE_PROMPT, 'pro');
+    expect(simple.reasoningEffort).toBe('none');
+    expect(simple.showThinking).toBe(false);
+    expect(hard.reasoningEffort).not.toBe('none');
+    expect(hard.showThinking).toBe(true);
   });
 });

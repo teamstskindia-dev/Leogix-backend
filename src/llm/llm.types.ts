@@ -77,6 +77,8 @@ export interface ModelSpec {
   latency: LatencyClass;
   reliability: number; // 0..1, from evaluation / incident history
   reasoning: boolean; // reasoning-capable (thinking) model
+  // Thinking can't be switched off (e.g. gpt-oss): 'none' is sent as the lowest effort instead
+  reasoningAlwaysOn?: boolean;
   supportsJson: boolean;
   multimodal: boolean;
   // Task-specific quality on a 1..10 scale. Editorial defaults, meant to be replaced
@@ -133,6 +135,9 @@ export interface RoutingDecision {
   notice?: string; // user-facing limitation notice (e.g. budget-limited)
   maxOutputTokens: number;
   reasoningEffort?: ReasoningEffort;
+  // Stream the model's thinking to the UI. Only for complex requests, like Claude: simple
+  // questions just show the answer.
+  showThinking: boolean;
 }
 
 export interface RouteRequest {

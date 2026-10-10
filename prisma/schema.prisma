@@ -24,6 +24,7 @@ model User {
   tokenVersion  Int            @default(0)
   conversations Conversation[]
   authTokens    AuthToken[]
+  payments      Payment[]
   createdAt     DateTime       @default(now())
   updatedAt     DateTime       @updatedAt
 
@@ -58,6 +59,27 @@ model AuthToken {
 
   @@index([userId, type])
   @@map("auth_tokens")
+}
+
+// One row per checkout. A Pro period is granted only when a payment is verified (checkout
+// signature or provider webhook); amounts are in the smallest currency unit (paise for INR).
+model Payment {
+  id         String    @id @default(uuid())
+  userId     String?
+  user       User?     @relation(fields: [userId], references: [id], onDelete: SetNull)
+  provider   String    // "razorpay"
+  orderId    String    @unique
+  paymentId  String?   @unique
+  plan       String    // "pro"
+  periodDays Int
+  amount     Int
+  currency   String
+  status     String    // "created" | "paid"
+  createdAt  DateTime  @default(now())
+  paidAt     DateTime?
+
+  @@index([userId, createdAt])
+  @@map("payments")
 }
 
 // Daily message counters for quotas. key = "<scope>:<subject>:<YYYY-MM-DD>", e.g.

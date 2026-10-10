@@ -14,6 +14,8 @@ import type {
 export function reasoningEffortFor(c: PromptClassification): ReasoningEffort {
   // Greetings / small talk: thinking only adds seconds of delay and tokens
   if (c.taskType === 'casual') return 'none';
+  // Simple, non-reasoning questions: answer directly instead of thinking first (much faster)
+  if (c.complexity === 'low' && !c.reasoningRequired) return 'none';
   if (c.complexity === 'high') return c.reasoningRequired ? 'high' : 'medium';
   if (c.complexity === 'medium' && c.reasoningRequired) return 'medium';
   return 'low';

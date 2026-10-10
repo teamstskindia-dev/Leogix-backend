@@ -218,8 +218,11 @@ describe('LlmGatewayService thinking + stall handling', () => {
     })();
   }
 
-  it('forwards thinking to the caller without counting it as answer text', async () => {
-    const { gateway, decision, messages, client } = await setup();
+  it('forwards thinking for complex requests without counting it as answer text', async () => {
+    const { gateway, decision, messages, client } = await setup(
+      'Find the race conditions in this distributed application and propose a scalable solution',
+    );
+    expect(decision.showThinking).toBe(true);
     client.stream.mockReturnValueOnce(thinkingThenAnswer());
     const events = await collect(gateway.stream(decision, messages));
     expect(events.map((e) => e.type)).toEqual(['model', 'reasoning', 'delta', 'done']);
@@ -246,5 +249,31 @@ describe('LlmGatewayService thinking + stall handling', () => {
     const events = await collect(gateway.stream(decision, messages, { signal: user.signal }));
     expect(events.at(-1).result.aborted).toBe(true);
     expect(client.stream).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('Thinking only for complex requests', () => {
+  async function* thinkingThenAnswer() {
+    yield { type: 'reasoning' as const, content: 'hmm' };
+    yield { type: 'delta' as const, content: 'Hello!' };
+    yield { type: 'done' as const, finishReason: 'stop', servedModel: 'x', usage: {} };
+  }
+
+  it('hides thinking for a simple question and asks the model not to think', async () => {
+    const { gateway, decision, messages, client } = await setup('What is JavaScript?');
+    expect(decision.showThinking).toBe(false);
+    expect(decision.reasoningEffort).toBe('none');
+    client.stream.mockReturnValueOnce(thinkingThenAnswer());
+    const events = await collect(gateway.stream(decision, messages));
+    expect(events.map((e) => e.type)).toEqual(['model', 'delta', 'done']);
+  });
+
+  it('sends the lowest effort to models whose thinking cannot be disabled', async () => {
+    const { gateway, decision, messages, client } = await setup('What is JavaScript?');
+    client.stream.mockReturnValueOnce(thinkingThenAnswer());
+    await collect(gateway.stream(decision, messages));
+    const sent = client.stream.mock.calls[0][0];
+    const model = decision.selected.model;
+    expect(sent.reasoningEffort).toBe(model.reasoning ? (model.reasoningAlwaysOn ? 'low' : 'none') : undefined);
   });
 });

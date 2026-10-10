@@ -11,6 +11,7 @@ import { AuthModule } from './auth/auth.module.js';
 import { LlmModule } from './llm/llm.module.js';
 import { MailModule } from './mail/mail.module.js';
 import { QuotaModule } from './quota/quota.module.js';
+import { BillingModule } from './billing/billing.module.js';
 
 @Module({
   imports: [
@@ -40,6 +41,7 @@ import { QuotaModule } from './quota/quota.module.js';
     LlmModule,
     MailModule,
     QuotaModule,
+    BillingModule,
     AiModule,
     ChatModule,
   ],
