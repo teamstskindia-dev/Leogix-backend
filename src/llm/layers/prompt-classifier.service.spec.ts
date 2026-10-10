@@ -12,6 +12,9 @@ async function classify(text: string, history: { role: 'user' | 'assistant'; con
 describe('Layer 1: PromptClassifierService', () => {
   it.each([
     ['hi', 'casual', 'low'],
+    ['Hello Dude', 'casual', 'low'],
+    ['hi bro!', 'casual', 'low'],
+    ['namaste bhai', 'casual', 'low'],
     ['What is JavaScript?', 'general', 'low'],
     ['JavaScript kya hai? samjhao', 'general', 'low'],
     ['Write a React component for a todo list', 'coding', 'low'],

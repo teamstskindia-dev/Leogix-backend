@@ -27,7 +27,7 @@ interface Rule {
 
 // English + common Hinglish phrasings. Weights: 4 = near-certain, 1 = weak hint.
 const RULES: Rule[] = [
-  { task: 'casual', weight: 5, signal: 'greeting', pattern: /^\s*(hi+|hello+|hey+|yo|hola|namaste|thanks?|thank you|thx|ok(ay)?|cool|nice|great|good (morning|afternoon|evening|night)|bye|kaise ho|kya haal( hai)?|how are you|sup|hii+)\b(?:[\s!.?]|🙂|😊|👍)*$/i },
+  { task: 'casual', weight: 5, signal: 'greeting', pattern: /^\s*(hi+|hello+|hey+|yo|hola|namaste|thanks?|thank you|thx|ok(ay)?|cool|nice|great|good (morning|afternoon|evening|night)|bye|kaise ho|kya haal( hai)?|how are you|sup|hii+)\b(?:[\s,]+(?:there|dude|bro|bhai|buddy|friend|sir|ji|yaar|all|everyone|guys|leogix))?(?:[\s!.?]|🙂|😊|👍)*$/i },
 
   { task: 'coding', weight: 3, signal: 'write-code', pattern: /\b(write|create|build|implement|generate|make|code)\b.{0,50}\b(code|function|class|component|api|script|program|endpoint|query|regex|hook|app|crud|module|cli|bot)\b/i },
   { task: 'coding', weight: 3, signal: 'hinglish-code', pattern: /\bcode\s+(likho|likh do|do|bana(o|do)?|banake do)\b/i },
