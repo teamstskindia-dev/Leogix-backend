@@ -82,6 +82,23 @@ model Payment {
   @@map("payments")
 }
 
+// Password sign-ups waiting for their emailed 6-digit code. The account is only created
+// once the code is confirmed, so nobody can register with an email they don't own.
+// The code is stored as an HMAC (never in plain text) and attempts are limited.
+model PendingSignup {
+  id           String   @id @default(uuid())
+  email        String   @unique
+  name         String?
+  passwordHash String
+  codeHash     String
+  attempts     Int      @default(0)
+  expiresAt    DateTime
+  lastSentAt   DateTime
+  createdAt    DateTime @default(now())
+
+  @@map("pending_signups")
+}
+
 // Daily message counters for quotas. key = "<scope>:<subject>:<YYYY-MM-DD>", e.g.
 // "guest:<hashed ip>:2026-10-10" or "user:<uuid>:2026-10-10". Old rows can be pruned anytime.
 model UsageCounter {

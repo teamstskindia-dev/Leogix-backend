@@ -6,8 +6,9 @@ export interface MailMessage {
   subject: string;
   text: string;
   html: string;
-  // Link included in the message; printed to the console in development when no provider is set
+  // Link / code included in the message; printed to the console in development when no provider is set
   devLink?: string;
+  devCode?: string;
 }
 
 /**
@@ -41,7 +42,8 @@ export class MailService {
       } else {
         this.logger.warn(
           `[DEV] Email provider not configured. "${message.subject}" for ${message.to}` +
-            (message.devLink ? `\n      Link: ${message.devLink}` : ''),
+            (message.devLink ? `\n      Link: ${message.devLink}` : '') +
+            (message.devCode ? `\n      Code: ${message.devCode}` : ''),
         );
       }
       return false;
@@ -79,5 +81,19 @@ export function actionEmail(opts: { heading: string; body: string; buttonLabel: 
 <p style="margin:12px 0 0;font-size:12px;color:#a1a1aa;word-break:break-all">${escapeHtml(opts.link)}</p>
 </td></tr></table></body></html>`;
   const text = `${opts.heading}\n\n${opts.body}\n\n${opts.buttonLabel}: ${opts.link}\n\n${opts.footer}`;
+  return { html, text };
+}
+
+/** Email carrying a one-time code (sign-up verification). */
+export function codeEmail(opts: { heading: string; body: string; code: string; footer: string }) {
+  const html = `<!doctype html><html><body style="margin:0;padding:24px;background:#f4f4f5;font-family:-apple-system,Segoe UI,Roboto,Arial,sans-serif;color:#18181b">
+<table role="presentation" width="100%" style="max-width:480px;margin:0 auto;background:#ffffff;border-radius:12px;padding:32px">
+<tr><td>
+<h1 style="margin:0 0 12px;font-size:20px">${escapeHtml(opts.heading)}</h1>
+<p style="margin:0 0 20px;font-size:15px;line-height:1.6;color:#3f3f46">${escapeHtml(opts.body)}</p>
+<div style="font-size:32px;font-weight:700;letter-spacing:8px;font-family:Menlo,Consolas,monospace;background:#f4f4f5;border-radius:10px;padding:16px;text-align:center">${escapeHtml(opts.code)}</div>
+<p style="margin:20px 0 0;font-size:12px;line-height:1.6;color:#71717a">${escapeHtml(opts.footer)}</p>
+</td></tr></table></body></html>`;
+  const text = `${opts.heading}\n\n${opts.body}\n\n${opts.code}\n\n${opts.footer}`;
   return { html, text };
 }

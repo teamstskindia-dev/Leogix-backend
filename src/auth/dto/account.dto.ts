@@ -1,5 +1,5 @@
 import { Transform } from 'class-transformer';
-import { IsEmail, IsNotEmpty, IsString, MaxLength, MinLength } from 'class-validator';
+import { IsEmail, IsNotEmpty, IsString, Matches, MaxLength, MinLength } from 'class-validator';
 
 const lowerTrim = ({ value }: { value: unknown }) => (typeof value === 'string' ? value.toLowerCase().trim() : value);
 
@@ -34,4 +34,22 @@ export class DeleteAccountDto {
   @IsString()
   @MaxLength(20)
   confirmation!: string;
+}
+
+export class VerifySignupDto {
+  @Transform(lowerTrim)
+  @IsEmail({}, { message: 'Invalid email address' })
+  @MaxLength(254)
+  email!: string;
+
+  @IsString()
+  @Matches(/^\s*\d{6}\s*$/, { message: 'Enter the 6-digit code from your email' })
+  code!: string;
+}
+
+export class ResendSignupDto {
+  @Transform(lowerTrim)
+  @IsEmail({}, { message: 'Invalid email address' })
+  @MaxLength(254)
+  email!: string;
 }

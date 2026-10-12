@@ -5,7 +5,14 @@ import { RegisterDto } from './dto/register.dto.js';
 import { LoginDto } from './dto/login.dto.js';
 import { CheckEmailDto } from './dto/check-email.dto.js';
 import { GoogleLoginDto } from './dto/google-login.dto.js';
-import { DeleteAccountDto, ForgotPasswordDto, ResetPasswordDto, TokenDto } from './dto/account.dto.js';
+import {
+  DeleteAccountDto,
+  ForgotPasswordDto,
+  ResendSignupDto,
+  ResetPasswordDto,
+  TokenDto,
+  VerifySignupDto,
+} from './dto/account.dto.js';
 import { JwtAuthGuard } from './jwt-auth.guard.js';
 import type { AuthenticatedRequest } from './authenticated-request.js';
 
@@ -34,10 +41,27 @@ export class AuthController {
     return await this.authService.checkEmail(dto.email);
   }
 
-  @Throttle(AUTH_THROTTLE)
+  // Step 1 of sign-up: emails a 6-digit code. No account is created yet.
+  @Throttle(EMAIL_THROTTLE)
   @Post('register')
+  @HttpCode(200)
   async register(@Body() dto: RegisterDto) {
-    return await this.authService.register(dto);
+    return await this.authService.startSignup(dto);
+  }
+
+  // Step 2: the correct code creates the (already verified) account and logs the user in
+  @Throttle(AUTH_THROTTLE)
+  @Post('register/verify')
+  @HttpCode(200)
+  async verifySignup(@Body() dto: VerifySignupDto) {
+    return await this.authService.verifySignup(dto.email, dto.code);
+  }
+
+  @Throttle(EMAIL_THROTTLE)
+  @Post('register/resend')
+  @HttpCode(200)
+  async resendSignupCode(@Body() dto: ResendSignupDto) {
+    return await this.authService.resendSignupCode(dto.email);
   }
 
   @Throttle(AUTH_THROTTLE)

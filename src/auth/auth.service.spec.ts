@@ -30,7 +30,11 @@ function makeService(opts: { clientId?: string; payload?: Record<string, unknown
     $transaction: vi.fn(async (ops: Promise<unknown>[]) => Promise.all(ops)),
   };
   const jwt = { sign: vi.fn().mockReturnValue('signed.jwt') };
-  const config = { get: vi.fn((key: string) => (key === 'GOOGLE_CLIENT_ID' ? opts.clientId : undefined)) };
+  const config = {
+    get: vi.fn((key: string) =>
+      key === 'GOOGLE_CLIENT_ID' ? opts.clientId : key === 'JWT_SECRET' ? 'x'.repeat(40) : undefined,
+    ),
+  };
   const tokens = { issue: vi.fn().mockResolvedValue('raw-token'), consume: vi.fn() };
   const mail = { send: vi.fn().mockResolvedValue(true), appUrl: 'https://app.test' };
   const service = new AuthService(prisma as any, jwt as any, config as any, tokens as any, mail as any);
@@ -194,5 +198,95 @@ describe('AuthService never leaks secrets', () => {
     expect(Object.keys(result.user).sort()).toEqual(
       ['avatarUrl', 'createdAt', 'email', 'emailVerified', 'id', 'name', 'plan', 'planExpiresAt', 'role'].sort(),
     );
+  });
+});
+
+describe('AuthService sign-up with email code', () => {
+  // In-memory pending sign-ups table
+  function withPending() {
+    const ctx = makeService();
+    const rows = new Map<string, any>();
+    const p: any = ctx.prisma;
+    p.user.findUnique.mockResolvedValue(null);
+    p.pendingSignup = {
+      upsert: vi.fn(async ({ where, create, update }: any) =>
+        rows.set(where.email, rows.has(where.email) ? { ...rows.get(where.email), ...update } : { ...create }),
+      ),
+      findUnique: vi.fn(async ({ where }: any) => rows.get(where.email) ?? null),
+      update: vi.fn(async ({ where, data }: any) => Object.assign(rows.get(where.email), data)),
+      delete: vi.fn(async ({ where }: any) => rows.delete(where.email)),
+    };
+    p.$transaction = vi.fn(async (fn: any) => fn(p));
+    const sentCode = () => (ctx.mail.send.mock.calls.at(-1)![0] as { devCode: string }).devCode;
+    return { ...ctx, rows, sentCode };
+  }
+  const dto = { email: 'new@example.com', password: 'longpassword1', name: 'New' };
+
+  it('does not create an account on sign-up; it emails a 6-digit code instead', async () => {
+    const { service, prisma, rows, sentCode, mail } = withPending();
+    await expect(service.startSignup(dto)).resolves.toEqual({ pending: true, email: dto.email });
+    expect(prisma.user.create).not.toHaveBeenCalled();
+    expect(sentCode()).toMatch(/^\d{6}$/);
+    expect(mail.send.mock.calls[0][0].to).toBe(dto.email);
+    // Neither the code nor the password is stored in plain text
+    const row = rows.get(dto.email);
+    expect(JSON.stringify(row)).not.toContain(sentCode());
+    expect(row.passwordHash).not.toBe(dto.password);
+  });
+
+  it('refuses to start a sign-up for an existing account', async () => {
+    const { service, prisma } = withPending();
+    prisma.user.findUnique.mockResolvedValue({ id: 'u1' });
+    await expect(service.startSignup(dto)).rejects.toThrow(/already exists/);
+  });
+
+  it('creates a verified account only with the right code, and logs the user in', async () => {
+    const { service, prisma, rows, sentCode } = withPending();
+    await service.startSignup(dto);
+    const wrong = sentCode() === '000000' ? '111111' : '000000';
+    await expect(service.verifySignup(dto.email, wrong)).rejects.toThrow(/incorrect or has expired/);
+    expect(prisma.user.create).not.toHaveBeenCalled();
+
+    const session = await service.verifySignup(dto.email, sentCode());
+    const created = prisma.user.create.mock.calls[0][0].data;
+    expect(created).toMatchObject({ email: dto.email, emailVerified: true });
+    expect(await bcrypt.compare(dto.password, created.password)).toBe(true);
+    expect(session.accessToken).toBe('signed.jwt');
+    expect(rows.has(dto.email)).toBe(false);
+  });
+
+  it('cancels the sign-up after 5 wrong codes', async () => {
+    const { service, rows, sentCode } = withPending();
+    await service.startSignup(dto);
+    const wrong = sentCode() === '000000' ? '111111' : '000000';
+    for (let i = 0; i < 4; i++) await expect(service.verifySignup(dto.email, wrong)).rejects.toThrow(/incorrect/);
+    await expect(service.verifySignup(dto.email, wrong)).rejects.toThrow(/Too many/);
+    expect(rows.has(dto.email)).toBe(false);
+    await expect(service.verifySignup(dto.email, sentCode())).rejects.toThrow(/incorrect or has expired/);
+  });
+
+  it('rejects an expired code', async () => {
+    const { service, rows, sentCode } = withPending();
+    await service.startSignup(dto);
+    rows.get(dto.email).expiresAt = new Date(Date.now() - 1000);
+    await expect(service.verifySignup(dto.email, sentCode())).rejects.toThrow(/expired/);
+  });
+
+  it('resend issues a new code (old one stops working) after a short cooldown', async () => {
+    const { service, rows, sentCode } = withPending();
+    await service.startSignup(dto);
+    const first = sentCode();
+    await expect(service.resendSignupCode(dto.email)).rejects.toThrow(/wait/);
+    rows.get(dto.email).lastSentAt = new Date(Date.now() - 60_000);
+    await service.resendSignupCode(dto.email);
+    const second = sentCode();
+    if (first !== second) await expect(service.verifySignup(dto.email, first)).rejects.toThrow(/incorrect/);
+    await expect(service.verifySignup(dto.email, second)).resolves.toMatchObject({ accessToken: 'signed.jwt' });
+  });
+
+  it('resend gives the same answer when nothing is pending', async () => {
+    const { service, mail } = withPending();
+    await expect(service.resendSignupCode('nobody@example.com')).resolves.toEqual({ ok: true });
+    expect(mail.send).not.toHaveBeenCalled();
   });
 });
