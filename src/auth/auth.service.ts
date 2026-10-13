@@ -130,7 +130,19 @@ export class AuthService {
     return String(randomInt(0, 1_000_000)).padStart(6, '0');
   }
 
+  /** Email sign-up / password reset need a mail provider in production (dev prints codes to the console). */
+  emailAuthAvailable() {
+    return this.mail.isConfigured() || this.config.get<string>('NODE_ENV') !== 'production';
+  }
+
+  private assertEmailAuth() {
+    if (!this.emailAuthAvailable()) {
+      throw new ServiceUnavailableException("Email sign-up isn't available yet. Please continue with Google.");
+    }
+  }
+
   async startSignup(dto: RegisterDto) {
+    this.assertEmailAuth();
     const existing = await this.prisma.user.findUnique({ where: { email: dto.email }, select: { id: true } });
     if (existing) {
       throw new ConflictException('An account with this email already exists');
@@ -157,6 +169,7 @@ export class AuthService {
   }
 
   async resendSignupCode(email: string) {
+    this.assertEmailAuth();
     const pending = await this.prisma.pendingSignup.findUnique({ where: { email } });
     // Same answer whether or not a sign-up is pending
     if (!pending) return { ok: true };
@@ -348,6 +361,7 @@ export class AuthService {
 
   /** Always resolves the same way, so it can't be used to find out which emails have accounts. */
   async forgotPassword(email: string) {
+    this.assertEmailAuth();
     const user = await this.prisma.user.findUnique({ where: { email }, select: { id: true, email: true } });
     if (user) {
       const raw = await this.tokens.issue(user.id, 'password_reset');

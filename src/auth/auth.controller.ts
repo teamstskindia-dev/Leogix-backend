@@ -34,6 +34,12 @@ const EMAIL_THROTTLE = {
 export class AuthController {
   constructor(private readonly authService: AuthService) {}
 
+  // Which sign-in methods the login screen should offer
+  @Get('config')
+  config() {
+    return { emailAuth: this.authService.emailAuthAvailable() };
+  }
+
   @Throttle(AUTH_THROTTLE)
   @Post('check-email')
   @HttpCode(200)

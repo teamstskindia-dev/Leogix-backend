@@ -17,7 +17,9 @@ const baseUser = {
   tokenVersion: 0,
 };
 
-function makeService(opts: { clientId?: string; payload?: Record<string, unknown> | Error } = {}) {
+function makeService(
+  opts: { clientId?: string; payload?: Record<string, unknown> | Error; nodeEnv?: string; mailConfigured?: boolean } = {},
+) {
   const prisma = {
     user: {
       findUnique: vi.fn().mockResolvedValue(null),
@@ -32,11 +34,21 @@ function makeService(opts: { clientId?: string; payload?: Record<string, unknown
   const jwt = { sign: vi.fn().mockReturnValue('signed.jwt') };
   const config = {
     get: vi.fn((key: string) =>
-      key === 'GOOGLE_CLIENT_ID' ? opts.clientId : key === 'JWT_SECRET' ? 'x'.repeat(40) : undefined,
+      key === 'GOOGLE_CLIENT_ID'
+        ? opts.clientId
+        : key === 'JWT_SECRET'
+          ? 'x'.repeat(40)
+          : key === 'NODE_ENV'
+            ? opts.nodeEnv
+            : undefined,
     ),
   };
   const tokens = { issue: vi.fn().mockResolvedValue('raw-token'), consume: vi.fn() };
-  const mail = { send: vi.fn().mockResolvedValue(true), appUrl: 'https://app.test' };
+  const mail = {
+    send: vi.fn().mockResolvedValue(true),
+    appUrl: 'https://app.test',
+    isConfigured: vi.fn().mockReturnValue(opts.mailConfigured ?? false),
+  };
   const service = new AuthService(prisma as any, jwt as any, config as any, tokens as any, mail as any);
 
   const verify = vi.fn().mockImplementation(async () => {
@@ -161,6 +173,16 @@ describe('AuthService sessions and account recovery', () => {
     await expect(service.forgotPassword(baseUser.email)).resolves.toEqual({ ok: true });
     expect(tokens.issue).toHaveBeenCalledWith('u1', 'password_reset');
     expect(mail.send.mock.calls[0][0]).toMatchObject({ to: baseUser.email, devLink: 'https://app.test/reset-password?token=raw-token' });
+  });
+
+  it('turns off email sign-up and password reset in production until a mail provider is set', async () => {
+    const { service, prisma, mail } = makeService({ nodeEnv: 'production' });
+    expect(service.emailAuthAvailable()).toBe(false);
+    await expect(service.startSignup({ email: 'new@example.com', password: 'secret123' } as any)).rejects.toThrow(/Google/);
+    await expect(service.forgotPassword(baseUser.email)).rejects.toThrow(/Google/);
+    expect(prisma.user.findUnique).not.toHaveBeenCalled();
+    expect(mail.send).not.toHaveBeenCalled();
+    expect(makeService({ nodeEnv: 'production', mailConfigured: true }).service.emailAuthAvailable()).toBe(true);
   });
 
   it('reset-password sets the new password, verifies the email and signs out other devices', async () => {
