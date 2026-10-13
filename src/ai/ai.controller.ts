@@ -88,6 +88,7 @@ export class AiController {
     res.setHeader('X-Accel-Buffering', 'no');
     res.setHeader('X-Request-Id', prepared.decision.requestId);
     res.flushHeaders?.();
+    // i want to remove this because here is showing many conflicts in the code.
 
     const send = (payload: Record<string, unknown>) => {
       if (!res.writableEnded) res.write(`data: ${JSON.stringify(payload)}\n\n`);
