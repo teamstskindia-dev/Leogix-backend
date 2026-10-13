@@ -1,5 +1,6 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import nodemailer, { type Transporter } from 'nodemailer';
 
 export interface MailMessage {
   to: string;
@@ -13,13 +14,15 @@ export interface MailMessage {
 
 /**
  * Transactional email (password reset, email verification).
- * Uses Resend's HTTP API when RESEND_API_KEY + MAIL_FROM are set. Without a provider:
+ * Provider, in order: SMTP via Nodemailer (SMTP_HOST, e.g. Gmail with an app password),
+ * then Resend's HTTP API (RESEND_API_KEY). MAIL_FROM is required for both. Without a provider:
  *  - development: the link is printed to the server console so flows can be tested
  *  - production: nothing is sent and an error is logged (links are never written to prod logs)
  */
 @Injectable()
 export class MailService {
   private readonly logger = new Logger(MailService.name);
+  private smtp?: Transporter;
 
   constructor(private readonly config: ConfigService) {}
 
@@ -27,16 +30,39 @@ export class MailService {
     return (this.config.get<string>('APP_URL') || 'http://localhost:3000').replace(/\/$/, '');
   }
 
+  private get provider(): 'smtp' | 'resend' | null {
+    if (!this.config.get<string>('MAIL_FROM')) return null;
+    if (this.config.get<string>('SMTP_HOST')) return 'smtp';
+    if (this.config.get<string>('RESEND_API_KEY')) return 'resend';
+    return null;
+  }
+
   isConfigured() {
-    return !!this.config.get<string>('RESEND_API_KEY') && !!this.config.get<string>('MAIL_FROM');
+    return this.provider !== null;
+  }
+
+  private smtpTransport(): Transporter {
+    if (!this.smtp) {
+      const port = Number(this.config.get<string>('SMTP_PORT')) || 465;
+      this.smtp = nodemailer.createTransport({
+        host: this.config.get<string>('SMTP_HOST'),
+        port,
+        secure: port === 465, // 587 upgrades with STARTTLS
+        auth: { user: this.config.get<string>('SMTP_USER'), pass: this.config.get<string>('SMTP_PASS') },
+        connectionTimeout: 10_000,
+        greetingTimeout: 10_000,
+        socketTimeout: 15_000,
+      });
+    }
+    return this.smtp;
   }
 
   /** Never throws: auth flows must not leak whether sending worked. */
   async send(message: MailMessage): Promise<boolean> {
-    const apiKey = this.config.get<string>('RESEND_API_KEY');
-    const from = this.config.get<string>('MAIL_FROM');
+    const provider = this.provider;
+    const from = this.config.get<string>('MAIL_FROM')!;
 
-    if (!apiKey || !from) {
+    if (!provider) {
       if (this.config.get<string>('NODE_ENV') === 'production') {
         this.logger.error(`Email provider not configured; could not send "${message.subject}"`);
       } else {
@@ -50,6 +76,11 @@ export class MailService {
     }
 
     try {
+      if (provider === 'smtp') {
+        await this.smtpTransport().sendMail({ from, to: message.to, subject: message.subject, text: message.text, html: message.html });
+        return true;
+      }
+      const apiKey = this.config.get<string>('RESEND_API_KEY');
       const res = await fetch('https://api.resend.com/emails', {
         method: 'POST',
         headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
