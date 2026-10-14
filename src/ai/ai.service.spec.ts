@@ -172,8 +172,29 @@ describe('AiService.generateChat', () => {
     const res = await service.generateChat({ prompt: 'hello' });
     expect(gateway.complete).toHaveBeenCalledTimes(1);
     expect(gateway.complete.mock.calls[0][0]).toBe(fakeDecision);
-    expect(res.model).toBe('openai/gpt-oss-20b');
+    expect(res.reply).toBe('Hi!');
     expect(tracker.record.mock.calls[0][2].status).toBe('success');
+  });
+
+  it('never tells the client which model answered', async () => {
+    const { service, gateway } = makeService();
+    gateway.complete.mockResolvedValue({
+      content: 'Hi!', candidate: fakeDecision.selected, usage: {}, latencyMs: 5, finishReason: 'stop',
+      validation: 'passed', retryCount: 0, fallbackCount: 0, aborted: false,
+    });
+    expect(JSON.stringify(await service.generateChat({ prompt: 'hello' }))).not.toMatch(/gpt-oss|GPT-OSS/);
+
+    async function* fakeStream() {
+      yield { type: 'model', candidate: fakeDecision.selected };
+      yield { type: 'delta', content: 'Hi' };
+      yield { type: 'done', result: { content: 'Hi', candidate: fakeDecision.selected, usage: {}, aborted: false } };
+    }
+    gateway.stream.mockImplementation(fakeStream);
+    const prepared = await service.prepareChat({ prompt: 'hello' });
+    const events = [];
+    for await (const ev of service.streamChat(prepared)) events.push(ev);
+    expect(events[0]).toEqual({ type: 'meta', attempt: 1, notice: undefined });
+    expect(JSON.stringify(events)).not.toMatch(/gpt-oss|GPT-OSS/);
   });
 });
 

@@ -43,7 +43,8 @@ export interface PreparedChat {
 }
 
 export type StreamEvent =
-  | { type: 'meta'; model: string; modelName: string; taskType: string; complexity: string; notice?: string; requestId: string }
+  // Sent to the browser as-is, so it never names the model or routing (that stays server-side)
+  | { type: 'meta'; attempt: number; notice?: string }
   | { type: 'chunk'; content: string }
   | { type: 'reasoning'; content: string }
   | { type: 'title'; title: string };
@@ -73,7 +74,7 @@ export class AiService {
 
   getAvailableModels() {
     return [
-      { id: AUTO_MODEL, name: 'Leogix Auto', description: 'Picks the most cost-effective model for each message', tier: 'auto' },
+      { id: AUTO_MODEL, name: 'Auto', description: 'Picks the most cost-effective model for each message', tier: 'auto' },
       ...this.registry
         .getModels()
         .filter((m) => m.available)
@@ -327,28 +328,15 @@ export class AiService {
       await this.saveAssistantMessage(prepared.conversationId, result);
     }
 
+    // The model and routing details stay server-side (llm_request_logs)
     return {
       reply: result.content,
-      model: result.candidate.model.id,
-      modelName: result.candidate.model.displayName,
-      usage: {
-        prompt_tokens: result.usage.inputTokens,
-        completion_tokens: result.usage.outputTokens,
-        total_tokens:
-          result.usage.inputTokens !== undefined && result.usage.outputTokens !== undefined
-            ? result.usage.inputTokens + result.usage.outputTokens
-            : undefined,
-      },
       latencyMs: result.latencyMs,
       finishReason: result.finishReason,
       conversationId: prepared.conversationId,
       title: await prepared.titlePromise,
       notice: decision.notice,
-      routing: {
-        requestId: decision.requestId,
-        taskType: decision.classification.taskType,
-        complexity: decision.classification.complexity,
-      },
+      requestId: decision.requestId,
     };
   }
 
@@ -368,6 +356,7 @@ export class AiService {
     const { decision } = prepared;
     const startedAt = Date.now();
     let titleSent = false;
+    let attempt = 0;
     let resolvedTitle: string | undefined;
     // titlePromise never rejects (errors are caught where it is created)
     void prepared.titlePromise?.then((t) => (resolvedTitle = t));
@@ -380,15 +369,8 @@ export class AiService {
           yield { type: 'title', title: resolvedTitle };
         }
         if (ev.type === 'model') {
-          yield {
-            type: 'meta',
-            model: ev.candidate.model.id,
-            modelName: ev.candidate.model.displayName,
-            taskType: decision.classification.taskType,
-            complexity: decision.classification.complexity,
-            notice: decision.notice,
-            requestId: decision.requestId,
-          };
+          // A new attempt (after a fallback) tells the UI to drop the failed attempt's thinking
+          yield { type: 'meta', attempt: ++attempt, notice: decision.notice };
         } else if (ev.type === 'delta') {
           yield { type: 'chunk', content: ev.content };
         } else if (ev.type === 'reasoning') {

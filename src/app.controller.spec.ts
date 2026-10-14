@@ -25,7 +25,7 @@ describe('AppController', () => {
 
   describe('root', () => {
     it('should return service running message', () => {
-      expect(appController.getHello()).toBe('Leogix Backend API is running!');
+      expect(appController.getHello()).toBe('Ask Leo API is running!');
     });
 
     it('should return health check status', async () => {

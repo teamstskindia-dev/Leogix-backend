@@ -8,7 +8,7 @@ export class AppService {
   constructor(private readonly prisma: PrismaService) {}
 
   getHello(): string {
-    return 'Leogix Backend API is running!';
+    return 'Ask Leo API is running!';
   }
 
   // Public endpoint: report up/down only, never internal error details or user counts

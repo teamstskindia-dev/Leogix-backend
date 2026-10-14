@@ -118,12 +118,12 @@ export class AuthService {
 
   private async sendSignupCode(email: string, code: string) {
     const { html, text } = codeEmail({
-      heading: 'Your Leogix verification code',
-      body: 'Enter this code to finish creating your Leogix account. It expires in 10 minutes.',
+      heading: 'Your Ask Leo verification code',
+      body: 'Enter this code to finish creating your Ask Leo account. It expires in 10 minutes.',
       code,
       footer: "If you didn't try to sign up, you can ignore this email.",
     });
-    await this.mail.send({ to: email, subject: `${code} is your Leogix code`, html, text, devCode: code });
+    await this.mail.send({ to: email, subject: `${code} is your Ask Leo code`, html, text, devCode: code });
   }
 
   private newCode() {
@@ -367,13 +367,13 @@ export class AuthService {
       const raw = await this.tokens.issue(user.id, 'password_reset');
       const link = `${this.mail.appUrl}/reset-password?token=${encodeURIComponent(raw)}`;
       const { html, text } = actionEmail({
-        heading: 'Reset your Leogix password',
+        heading: 'Reset your Ask Leo password',
         body: 'We received a request to reset your password. This link works once and expires in 30 minutes.',
         buttonLabel: 'Choose a new password',
         link,
         footer: "If you didn't ask for this, you can ignore this email — your password won't change.",
       });
-      await this.mail.send({ to: user.email, subject: 'Reset your Leogix password', html, text, devLink: link });
+      await this.mail.send({ to: user.email, subject: 'Reset your Ask Leo password', html, text, devLink: link });
     }
     return { ok: true };
   }
@@ -405,12 +405,12 @@ export class AuthService {
     const link = `${this.mail.appUrl}/verify-email?token=${encodeURIComponent(raw)}`;
     const { html, text } = actionEmail({
       heading: 'Confirm your email',
-      body: 'Confirm this address so you can recover your Leogix account if you ever forget your password.',
+      body: 'Confirm this address so you can recover your Ask Leo account if you ever forget your password.',
       buttonLabel: 'Confirm email',
       link,
-      footer: "If you didn't create a Leogix account, you can ignore this email.",
+      footer: "If you didn't create an Ask Leo account, you can ignore this email.",
     });
-    await this.mail.send({ to: user.email, subject: 'Confirm your Leogix email', html, text, devLink: link });
+    await this.mail.send({ to: user.email, subject: 'Confirm your Ask Leo email', html, text, devLink: link });
     return { ok: true, alreadyVerified: false };
   }
 

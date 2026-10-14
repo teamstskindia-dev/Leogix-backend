@@ -53,6 +53,6 @@ async function bootstrap() {
 
   const port = process.env.PORT ?? 8080;
   await app.listen(port);
-  logger.log(`Leogix Backend is running on port ${port}`);
+  logger.log(`Ask Leo backend is running on port ${port}`);
 }
 void bootstrap();

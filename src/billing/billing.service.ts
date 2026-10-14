@@ -138,8 +138,8 @@ export class BillingService {
       orderId: order.id,
       amount: order.amount,
       currency: order.currency,
-      name: 'Leogix AI',
-      description: `Leogix Pro — ${this.config.proPeriodDays} days`,
+      name: 'Ask Leo',
+      description: `Ask Leo Pro — ${this.config.proPeriodDays} days`,
       prefill: { email: user.email, name: user.name ?? undefined },
     };
   }

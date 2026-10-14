@@ -4,6 +4,8 @@ import { DEFAULT_MODEL } from '../ai/models.js';
 import { CreateConversationDto, UpdateConversationDto } from './dto/conversation.dto.js';
 
 const SEARCH_LIMIT = 30;
+// What the browser may see of a chat: never which model answered, nor the memory summary
+const PUBLIC_CONVERSATION = { id: true, title: true, createdAt: true, updatedAt: true } as const;
 
 /** A short plain-text excerpt of a message around the first matched word. */
 export function snippetAround(content: string, words: string[], before = 40, after = 90) {
@@ -30,7 +32,8 @@ export class ChatService {
       where: { userId },
       orderBy: { updatedAt: 'desc' },
       take: 200,
-      include: {
+      select: {
+        ...PUBLIC_CONVERSATION,
         messages: {
           take: 1,
           orderBy: { createdAt: 'desc' },
@@ -87,10 +90,9 @@ export class ChatService {
   async getConversation(id: string, userId: string) {
     const conversation = await this.prisma.conversation.findFirst({
       where: { id, userId },
-      include: {
-        messages: {
-          orderBy: { createdAt: 'asc' },
-        },
+      select: {
+        ...PUBLIC_CONVERSATION,
+        messages: { orderBy: { createdAt: 'asc' }, select: { id: true, role: true, content: true, createdAt: true } },
       },
     });
 
@@ -108,6 +110,7 @@ export class ChatService {
         model: data.model || DEFAULT_MODEL,
         userId,
       },
+      select: PUBLIC_CONVERSATION,
     });
   }
 
@@ -133,6 +136,6 @@ export class ChatService {
   }
 
   private async getConversationSummary(id: string) {
-    return await this.prisma.conversation.findUnique({ where: { id } });
+    return await this.prisma.conversation.findUnique({ where: { id }, select: PUBLIC_CONVERSATION });
   }
 }

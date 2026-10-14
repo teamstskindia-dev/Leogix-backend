@@ -30,13 +30,16 @@ export class AiController {
   getStatus() {
     return {
       status: 'ok',
-      service: 'Leogix AI Engine',
+      service: 'Ask Leo',
       timestamp: new Date().toISOString(),
     };
   }
 
+  // Which AI models power the app is private: admins only
+  @UseGuards(JwtAuthGuard)
   @Get('models')
-  getModels() {
+  getModels(@Req() req: AuthenticatedRequest) {
+    if (req.user?.role !== 'admin') throw new ForbiddenException();
     return {
       models: this.aiService.getAvailableModels(),
     };
@@ -88,7 +91,6 @@ export class AiController {
     res.setHeader('X-Accel-Buffering', 'no');
     res.setHeader('X-Request-Id', prepared.decision.requestId);
     res.flushHeaders?.();
-    // i want to remove this because here is showing many conflicts in the code.
 
     const send = (payload: Record<string, unknown>) => {
       if (!res.writableEnded) res.write(`data: ${JSON.stringify(payload)}\n\n`);
