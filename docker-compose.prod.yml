@@ -6,7 +6,7 @@
 # 5 minutes and restarts the API. Pending migrations run each time the API starts.
 #
 # One-time setup in /opt/leogix-backend:
-#   .env       production settings (see .env.example; set DIRECT_URL for migrations on Supabase)
+#   .env       production settings (see .env.example; DIRECT_URL only if DATABASE_URL is the pooler)
 #   .docker/   GHCR pull login, kept apart from root's own ~/.docker:
 #              DOCKER_CONFIG=/opt/leogix-backend/.docker docker login ghcr.io -u <github-user>
 # Start / inspect (from /opt/leogix-backend):
@@ -53,3 +53,9 @@ services:
     labels:
       com.centurylinklabs.watchtower.scope: leogix
     logging: *logging
+
+networks:
+  default:
+    # Supabase's direct database host (db.<ref>.supabase.co) is IPv6-only, and Docker networks
+    # are IPv4-only unless asked; without this the API can't reach the database
+    enable_ipv6: true
