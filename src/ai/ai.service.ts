@@ -25,10 +25,12 @@ import { ROUTING_CONFIG, type RoutingConfig } from '../llm/config/routing.config
 import type { RoutingDecision, UserTier } from '../llm/llm.types.js';
 import { QuotaService, type QuotaSubject } from '../quota/quota.service.js';
 import { ConversationMemoryService } from './conversation-memory.service.js';
+import { identityReply, isIdentityQuestion, LeakGuard, sanitizeAnswer } from './identity-guard.js';
 
 const DEFAULT_TITLE = 'New Chat';
 // Title for chats that start with a greeting; replaced once the user asks something real
 const GREETING_TITLE = 'General Discussion';
+const ABOUT_TITLE = 'About Leo';
 const GREETING = /^(hi+|hello+|hey+|hola|namaste|good\s+(morning|afternoon|evening)|wassup|yo|kaise\s+ho)[\s!.?]*$/i;
 const SYSTEM_PROMPT_TOKENS = estimateTokens(SYSTEM_PROMPT);
 
@@ -37,6 +39,10 @@ export interface PreparedChat {
   messages: ChatMessage[];
   decision: RoutingDecision;
   track: TrackContext;
+  // The user's latest message (the fixed identity reply answers in its language)
+  userText: string;
+  // Set when the message asks about the assistant itself: answered with this, no model call
+  fixedReply?: string;
   // Only set when the chat is persisted (logged-in user + conversationId)
   conversationId?: string;
   titlePromise?: Promise<string | undefined>;
@@ -209,6 +215,8 @@ export class AiService {
       messages: [{ role: 'system', content: SYSTEM_PROMPT }, ...history],
       decision,
       track,
+      userText: lastMessage.content,
+      fixedReply: isIdentityQuestion(lastMessage.content) ? identityReply(lastMessage.content) : undefined,
     };
 
     if (!user || !dto.conversationId) {
@@ -250,7 +258,8 @@ export class AiService {
       (conversation.title === GREETING_TITLE && !GREETING.test(lastMessage.content.trim()));
     if (needsTitle && !dto.regenerate) {
       // Runs in parallel with the main completion so the first token is not delayed
-      prepared.titlePromise = this.generateSmartTitle(lastMessage.content, requestId)
+      const titleSource = prepared.fixedReply ? Promise.resolve(ABOUT_TITLE) : this.generateSmartTitle(lastMessage.content, requestId);
+      prepared.titlePromise = titleSource
         .then(async (title) => {
           await this.prisma.conversation.update({
             where: { id: conversationId },
@@ -291,20 +300,18 @@ export class AiService {
     return await this.quota.usage({ tier: userTierOf(user), userId: user?.id, ip: clientIp });
   }
 
-  private async saveAssistantMessage(conversationId: string, result: GenerationResult) {
-    const model = result.candidate.model.id;
+  /** Saves what the user was shown (after the identity guard); `result` is absent for the fixed reply. */
+  private async saveAssistantMessage(conversationId: string, content: string, result?: GenerationResult) {
+    const model = result?.candidate.model.id;
     const tokens =
-      result.usage.inputTokens !== undefined && result.usage.outputTokens !== undefined
+      result?.usage.inputTokens !== undefined && result.usage.outputTokens !== undefined
         ? result.usage.inputTokens + result.usage.outputTokens
         : undefined;
     try {
       await this.prisma.message.create({
-        data: { conversationId, role: 'assistant', content: result.content, tokens, model },
+        data: { conversationId, role: 'assistant', content, tokens, model },
       });
-      await this.prisma.conversation.update({
-        where: { id: conversationId },
-        data: { model },
-      });
+      if (model) await this.prisma.conversation.update({ where: { id: conversationId }, data: { model } });
       this.memory.refreshInBackground(conversationId);
     } catch (dbErr: any) {
       this.logger.warn(`Could not save assistant message: ${dbErr.message}`);
@@ -315,6 +322,16 @@ export class AiService {
     const prepared = await this.prepareChat(dto, user, clientIp);
     const { decision } = prepared;
 
+    if (prepared.fixedReply) {
+      if (prepared.conversationId) await this.saveAssistantMessage(prepared.conversationId, prepared.fixedReply);
+      return {
+        reply: prepared.fixedReply,
+        conversationId: prepared.conversationId,
+        title: await prepared.titlePromise,
+        requestId: decision.requestId,
+      };
+    }
+
     let result: GenerationResult;
     try {
       result = await this.gateway.complete(decision, prepared.messages, { temperature: prepared.temperature });
@@ -323,14 +340,15 @@ export class AiService {
       throw this.toHttpError(err);
     }
     this.tracker.record(prepared.track, decision, { status: 'success', result });
+    const reply = sanitizeAnswer(result.content, prepared.userText).content;
 
     if (prepared.conversationId) {
-      await this.saveAssistantMessage(prepared.conversationId, result);
+      await this.saveAssistantMessage(prepared.conversationId, reply, result);
     }
 
     // The model and routing details stay server-side (llm_request_logs)
     return {
-      reply: result.content,
+      reply,
       latencyMs: result.latencyMs,
       finishReason: result.finishReason,
       conversationId: prepared.conversationId,
@@ -361,9 +379,25 @@ export class AiService {
     // titlePromise never rejects (errors are caught where it is created)
     void prepared.titlePromise?.then((t) => (resolvedTitle = t));
 
+    // Questions about the assistant itself get the fixed reply; no model is called
+    if (prepared.fixedReply) {
+      yield { type: 'meta', attempt: 1, notice: decision.notice };
+      yield { type: 'chunk', content: prepared.fixedReply };
+      if (prepared.conversationId) await this.saveAssistantMessage(prepared.conversationId, prepared.fixedReply);
+      const title = await prepared.titlePromise;
+      if (title && !signal?.aborted) yield { type: 'title', title };
+      return;
+    }
+
+    // Every answer passes through the guard; if the model starts naming what it is, stop it there
+    const answerGuard = new LeakGuard();
+    const thinkingGuard = new LeakGuard();
+    const stopModel = new AbortController();
+    const streamSignal = signal ? AbortSignal.any([signal, stopModel.signal]) : stopModel.signal;
+
     let result: GenerationResult | undefined;
     try {
-      for await (const ev of this.gateway.stream(decision, prepared.messages, { temperature: prepared.temperature, signal })) {
+      for await (const ev of this.gateway.stream(decision, prepared.messages, { temperature: prepared.temperature, signal: streamSignal })) {
         if (!titleSent && resolvedTitle) {
           titleSent = true;
           yield { type: 'title', title: resolvedTitle };
@@ -372,9 +406,12 @@ export class AiService {
           // A new attempt (after a fallback) tells the UI to drop the failed attempt's thinking
           yield { type: 'meta', attempt: ++attempt, notice: decision.notice };
         } else if (ev.type === 'delta') {
-          yield { type: 'chunk', content: ev.content };
+          const safe = answerGuard.push(ev.content);
+          if (safe) yield { type: 'chunk', content: safe };
+          if (answerGuard.tripped && !stopModel.signal.aborted) stopModel.abort();
         } else if (ev.type === 'reasoning') {
-          yield { type: 'reasoning', content: ev.content };
+          const safe = thinkingGuard.push(ev.content);
+          if (safe) yield { type: 'reasoning', content: safe };
         } else {
           result = ev.result;
         }
@@ -384,10 +421,21 @@ export class AiService {
       throw this.toHttpError(err);
     }
 
+    const rest = answerGuard.flush();
+    if (rest) yield { type: 'chunk', content: rest };
+    let shown = answerGuard.text;
+    if (answerGuard.tripped) {
+      this.logger.warn(`[${decision.requestId}] Answer started describing the model; replaced with the fixed reply`);
+      const reply = (shown.trim() ? '\n\n' : '') + identityReply(prepared.userText);
+      yield { type: 'chunk', content: reply };
+      shown += reply;
+    }
+
     if (result) {
-      this.tracker.record(prepared.track, decision, { status: result.aborted ? 'aborted' : 'success', result });
-      if (prepared.conversationId && result.content) {
-        await this.saveAssistantMessage(prepared.conversationId, result);
+      const leaked = answerGuard.tripped;
+      this.tracker.record(prepared.track, decision, { status: result.aborted && !leaked ? 'aborted' : 'success', result });
+      if (prepared.conversationId && shown) {
+        await this.saveAssistantMessage(prepared.conversationId, shown, result);
       }
     }
 

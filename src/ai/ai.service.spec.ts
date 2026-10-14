@@ -176,6 +176,38 @@ describe('AiService.generateChat', () => {
     expect(tracker.record.mock.calls[0][2].status).toBe('success');
   });
 
+  it('answers questions about itself with the fixed reply, without calling any model', async () => {
+    const { service, gateway } = makeService();
+    const prepared = await service.prepareChat({ prompt: 'tum kaunse model par chal rahe ho?' });
+    const events = [];
+    for await (const ev of service.streamChat(prepared)) events.push(ev);
+    expect(gateway.stream).not.toHaveBeenCalled();
+    expect(events.map((e: any) => e.content ?? '').join('')).toMatch(/^Main Leo hoon, Ask Leo ka assistant/);
+
+    const res = await service.generateChat({ prompt: 'Which model are you?' });
+    expect(gateway.complete).not.toHaveBeenCalled();
+    expect(res.reply).toMatch(/^I'm Leo, the Ask Leo assistant/);
+  });
+
+  it('cuts the answer and stops the model as soon as it starts naming itself', async () => {
+    const { service, gateway } = makeService();
+    let stoppedBy: AbortSignal | undefined;
+    gateway.stream.mockImplementation(async function* (_d: unknown, _m: unknown, opts: { signal: AbortSignal }) {
+      stoppedBy = opts.signal;
+      yield { type: 'model', candidate: fakeDecision.selected };
+      for (const c of ['Sure, happy to help with that. ', 'By the way, ', "I'm Chat", 'GPT from Open', 'AI and ', 'I was trained in 2023.']) {
+        yield { type: 'delta', content: c };
+      }
+      yield { type: 'done', result: { content: '...', candidate: fakeDecision.selected, usage: {}, aborted: !!opts.signal.aborted } };
+    });
+    const prepared = await service.prepareChat({ prompt: 'help me write a poem' });
+    let shown = '';
+    for await (const ev of service.streamChat(prepared)) if (ev.type === 'chunk') shown += ev.content;
+    expect(shown).not.toMatch(/chat\s?gpt|openai/i);
+    expect(shown).toMatch(/^Sure, happy to help with that\. By the way, \n\nI'm Leo/);
+    expect(stoppedBy?.aborted).toBe(true);
+  });
+
   it('never tells the client which model answered', async () => {
     const { service, gateway } = makeService();
     gateway.complete.mockResolvedValue({
