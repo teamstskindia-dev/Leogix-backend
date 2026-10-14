@@ -1,5 +1,5 @@
 import { NotFoundException } from '@nestjs/common';
-import { ChatService } from './chat.service.js';
+import { ChatService, snippetAround } from './chat.service.js';
 
 const OWNER = 'user-owner';
 const OTHER = 'user-other';
@@ -15,6 +15,7 @@ function makePrisma() {
       updateMany: vi.fn(),
       deleteMany: vi.fn(),
     },
+    message: { findMany: vi.fn().mockResolvedValue([]) },
   };
 }
 
@@ -58,5 +59,62 @@ describe('ChatService ownership', () => {
     prisma.conversation.deleteMany.mockResolvedValue({ count: 0 });
     await expect(service.deleteConversation(CONV_ID, OTHER)).rejects.toBeInstanceOf(NotFoundException);
     expect(prisma.conversation.deleteMany.mock.calls[0][0].where).toEqual({ id: CONV_ID, userId: OTHER });
+  });
+});
+
+describe('ChatService search', () => {
+  const day = 86_400_000;
+  let prisma: ReturnType<typeof makePrisma>;
+  let service: ChatService;
+
+  beforeEach(() => {
+    prisma = makePrisma();
+    service = new ChatService(prisma as any);
+  });
+
+  it('only searches the requesting user chats, for every word', async () => {
+    await service.searchConversations(OWNER, 'React  Hydration');
+    const titleWhere = prisma.conversation.findMany.mock.calls[0][0].where;
+    expect(titleWhere.userId).toBe(OWNER);
+    expect(titleWhere.AND).toEqual([
+      { title: { contains: 'react', mode: 'insensitive' } },
+      { title: { contains: 'hydration', mode: 'insensitive' } },
+    ]);
+    expect(prisma.message.findMany.mock.calls[0][0].where.conversation).toEqual({ userId: OWNER });
+  });
+
+  it('limits results to chats active in the last N days', async () => {
+    const before = Date.now();
+    await service.searchConversations(OWNER, 'budget', 30);
+    const since: Date = prisma.conversation.findMany.mock.calls[0][0].where.updatedAt.gte;
+    expect(before - since.getTime()).toBeGreaterThanOrEqual(30 * day - 1000);
+    expect(prisma.message.findMany.mock.calls[0][0].where.conversation.updatedAt.gte).toEqual(since);
+  });
+
+  it('lists title matches first, then chats found by their messages, once each', async () => {
+    const at = new Date();
+    prisma.conversation.findMany.mockResolvedValue([{ id: 'a', title: 'Goa Budget', updatedAt: at }]);
+    prisma.message.findMany.mockResolvedValue([
+      { content: 'My budget is 20k', conversation: { id: 'b', title: 'Trip', updatedAt: at } },
+      { content: 'budget again', conversation: { id: 'b', title: 'Trip', updatedAt: at } },
+      { content: 'Total budget 15k', conversation: { id: 'a', title: 'Goa Budget', updatedAt: at } },
+    ]);
+    const results = await service.searchConversations(OWNER, 'budget');
+    expect(results.map((r) => r.id)).toEqual(['a', 'b']);
+    expect(results[0].snippet).toBe('Total budget 15k');
+    expect(results[1].snippet).toBe('My budget is 20k');
+  });
+
+  it('returns nothing for a blank query', async () => {
+    expect(await service.searchConversations(OWNER, '   ')).toEqual([]);
+    expect(prisma.conversation.findMany).not.toHaveBeenCalled();
+  });
+
+  it('cuts a readable excerpt around the match', () => {
+    const long = 'intro '.repeat(30) + 'the **deployment** step uses nginx' + ' tail'.repeat(40);
+    const snip = snippetAround(long, ['nginx']);
+    expect(snip.startsWith('…')).toBe(true);
+    expect(snip.endsWith('…')).toBe(true);
+    expect(snip).toContain('deployment step uses nginx');
   });
 });

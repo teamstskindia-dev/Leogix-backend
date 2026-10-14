@@ -5,6 +5,7 @@ import {
   Patch,
   Delete,
   Param,
+  Query,
   Body,
   UseGuards,
   Req,
@@ -13,7 +14,7 @@ import {
 import { ChatService } from './chat.service.js';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard.js';
 import type { AuthenticatedRequest } from '../auth/authenticated-request.js';
-import { CreateConversationDto, UpdateConversationDto } from './dto/conversation.dto.js';
+import { CreateConversationDto, SearchConversationsDto, UpdateConversationDto } from './dto/conversation.dto.js';
 
 // Saved chat history is an account feature (like ChatGPT): guests can chat, but nothing is stored
 @Controller('chat')
@@ -24,6 +25,12 @@ export class ChatController {
   @Get('conversations')
   async getAllConversations(@Req() req: AuthenticatedRequest) {
     return await this.chatService.getAllConversations(req.user!.id);
+  }
+
+  // Finds chats by title or by anything said in them, newest first
+  @Get('search')
+  async search(@Query() query: SearchConversationsDto, @Req() req: AuthenticatedRequest) {
+    return await this.chatService.searchConversations(req.user!.id, query.q, query.days);
   }
 
   @Post('conversations')

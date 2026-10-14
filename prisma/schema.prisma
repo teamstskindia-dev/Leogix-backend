@@ -35,6 +35,9 @@ model Conversation {
   id        String    @id @default(uuid())
   title     String    @default("New Chat")
   model     String    @default("openai/gpt-oss-120b")
+  // Running summary of messages older than the window the client sends (long-chat memory)
+  summary         String? @db.Text
+  summarizedCount Int     @default(0)
   userId    String?
   user      User?     @relation(fields: [userId], references: [id], onDelete: Cascade)
   messages  Message[]

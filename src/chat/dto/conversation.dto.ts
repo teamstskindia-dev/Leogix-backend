@@ -1,5 +1,5 @@
-import { Transform } from 'class-transformer';
-import { IsIn, IsNotEmpty, IsOptional, IsString, MaxLength } from 'class-validator';
+import { Transform, Type } from 'class-transformer';
+import { IsIn, IsInt, IsNotEmpty, IsOptional, IsString, Max, MaxLength, Min } from 'class-validator';
 import { ALLOWED_MODEL_IDS } from '../../ai/models.js';
 
 const trim = ({ value }: { value: unknown }) => (typeof value === 'string' ? value.trim() : value);
@@ -19,3 +19,19 @@ export class CreateConversationDto {
 
 // Only these fields can ever be changed by the client (never userId / id)
 export class UpdateConversationDto extends CreateConversationDto {}
+
+export class SearchConversationsDto {
+  @Transform(trim)
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(100)
+  q!: string;
+
+  // Only chats active in the last N days
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  @Max(3650)
+  days?: number;
+}

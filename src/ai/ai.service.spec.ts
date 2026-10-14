@@ -3,6 +3,7 @@ import { AiService, userTierOf } from './ai.service.js';
 import { SYSTEM_PROMPT } from './models.js';
 import { RoutingError } from '../llm/layers/cost-optimizer.service.js';
 import { loadRoutingConfig } from '../llm/config/routing.config.js';
+import { ConversationMemoryService } from './conversation-memory.service.js';
 
 const OWNER = { id: 'user-owner', email: 'o@x.com', name: 'O', avatarUrl: null, role: 'user', plan: 'free', createdAt: new Date() };
 const OTHER = 'user-other';
@@ -16,10 +17,10 @@ const fakeDecision = {
   candidates: [],
 } as any;
 
-function makePrisma(existingOwner: string = OWNER.id, title = 'New Chat') {
+function makePrisma(existingOwner: string = OWNER.id, title = 'New Chat', summary: string | null = null) {
   return {
     conversation: {
-      upsert: vi.fn().mockResolvedValue({ id: CONV_ID, userId: existingOwner, title }),
+      upsert: vi.fn().mockResolvedValue({ id: CONV_ID, userId: existingOwner, title, summary }),
       update: vi.fn().mockResolvedValue({}),
     },
     message: {
@@ -47,10 +48,38 @@ function makeService(prisma = makePrisma(), routeImpl?: () => Promise<any>) {
     client as any,
     loadRoutingConfig({}),
     quota as any,
+    new ConversationMemoryService(prisma as any, client as any, loadRoutingConfig({})),
   );
   vi.spyOn(service, 'generateSmartTitle').mockResolvedValue('Test Title');
   return { service, router, gateway, tracker, prisma, quota };
 }
+
+describe('AiService long-chat memory and titles', () => {
+  const ask = (content: string) => ({ conversationId: CONV_ID, messages: [{ role: 'user' as const, content }] });
+
+  it('gives the model the summary of older messages right after the system prompt', async () => {
+    const { service } = makeService(makePrisma(OWNER.id, 'Trip Plan', '- User is planning a Goa trip in May'));
+    const prepared = await service.prepareChat(ask('what was my budget?'), OWNER as any);
+    expect(prepared.messages[0].content).toBe(SYSTEM_PROMPT);
+    expect(prepared.messages[1].role).toBe('system');
+    expect(prepared.messages[1].content).toContain('Goa trip');
+    expect(prepared.messages.at(-1)!.content).toBe('what was my budget?');
+  });
+
+  it('adds nothing when the chat has no summary yet', async () => {
+    const { service } = makeService(makePrisma(OWNER.id, 'Trip Plan'));
+    const prepared = await service.prepareChat(ask('hello again'), OWNER as any);
+    expect(prepared.messages.filter((m) => m.role === 'system')).toHaveLength(1);
+    expect(prepared.titlePromise).toBeUndefined();
+  });
+
+  it('replaces the greeting title once the user asks something real', async () => {
+    const { service } = makeService(makePrisma(OWNER.id, 'General Discussion'));
+    expect((await service.prepareChat(ask('hii'), OWNER as any)).titlePromise).toBeUndefined();
+    const prepared = await service.prepareChat(ask('help me fix a React hydration error'), OWNER as any);
+    await expect(prepared.titlePromise).resolves.toBe('Test Title');
+  });
+});
 
 describe('AiService.prepareChat', () => {
   it('always prepends the server system prompt', async () => {

@@ -24,8 +24,12 @@ import { OpenRouterClient } from '../llm/openrouter.client.js';
 import { ROUTING_CONFIG, type RoutingConfig } from '../llm/config/routing.config.js';
 import type { RoutingDecision, UserTier } from '../llm/llm.types.js';
 import { QuotaService, type QuotaSubject } from '../quota/quota.service.js';
+import { ConversationMemoryService } from './conversation-memory.service.js';
 
 const DEFAULT_TITLE = 'New Chat';
+// Title for chats that start with a greeting; replaced once the user asks something real
+const GREETING_TITLE = 'General Discussion';
+const GREETING = /^(hi+|hello+|hey+|hola|namaste|good\s+(morning|afternoon|evening)|wassup|yo|kaise\s+ho)[\s!.?]*$/i;
 const SYSTEM_PROMPT_TOKENS = estimateTokens(SYSTEM_PROMPT);
 
 export interface PreparedChat {
@@ -64,6 +68,7 @@ export class AiService {
     private readonly client: OpenRouterClient,
     @Inject(ROUTING_CONFIG) private readonly routingConfig: RoutingConfig,
     private readonly quota: QuotaService,
+    private readonly memory: ConversationMemoryService,
   ) {}
 
   getAvailableModels() {
@@ -97,9 +102,7 @@ export class AiService {
     const clean = promptText.trim();
     if (!clean) return DEFAULT_TITLE;
 
-    if (/^(hi|hello|hey|hola|namaste|good\s+(morning|afternoon|evening)|wassup|yo)[\s!.]*$/i.test(clean)) {
-      return 'General Discussion';
-    }
+    if (GREETING.test(clean)) return GREETING_TITLE;
 
     // Free mode keeps the tiny daily free quota for real answers
     const useLlm = process.env.TITLE_STRATEGY !== 'heuristic' && !this.routingConfig.freeMode;
@@ -115,9 +118,11 @@ export class AiService {
             {
               role: 'system',
               content:
-                'Generate a concise, professional 2 to 4 words title summarizing this user message. Do NOT use quotation marks, markdown, punctuation, or phrases like "Title:". Be direct.',
+                'Write a short title (2 to 5 words, Title Case, in English) naming the topic of this chat message, ' +
+                'like a chat-history entry in ChatGPT. The message may be in Hindi or Hinglish; the title is still English. ' +
+                'No quotation marks, markdown, emojis, trailing punctuation, or words like "Title:". Output only the title.',
             },
-            { role: 'user', content: clean.slice(0, 250) },
+            { role: 'user', content: clean.slice(0, 600) },
           ],
         });
         const title = res.content.trim().replace(/^["']|["']$/g, '').replace(/[#*.]/g, '').trim();
@@ -235,7 +240,14 @@ export class AiService {
 
     prepared.conversationId = conversationId;
 
-    if (conversation.title === DEFAULT_TITLE) {
+    // Older parts of a long chat reach the model through its running summary
+    const memory = this.memory.contextMessage(conversation.summary);
+    if (memory) prepared.messages.splice(1, 0, memory);
+
+    const needsTitle =
+      conversation.title === DEFAULT_TITLE ||
+      (conversation.title === GREETING_TITLE && !GREETING.test(lastMessage.content.trim()));
+    if (needsTitle && !dto.regenerate) {
       // Runs in parallel with the main completion so the first token is not delayed
       prepared.titlePromise = this.generateSmartTitle(lastMessage.content, requestId)
         .then(async (title) => {
@@ -292,6 +304,7 @@ export class AiService {
         where: { id: conversationId },
         data: { model },
       });
+      this.memory.refreshInBackground(conversationId);
     } catch (dbErr: any) {
       this.logger.warn(`Could not save assistant message: ${dbErr.message}`);
     }

@@ -3,6 +3,23 @@ import { PrismaService } from '../prisma/prisma.service.js';
 import { DEFAULT_MODEL } from '../ai/models.js';
 import { CreateConversationDto, UpdateConversationDto } from './dto/conversation.dto.js';
 
+const SEARCH_LIMIT = 30;
+
+/** A short plain-text excerpt of a message around the first matched word. */
+export function snippetAround(content: string, words: string[], before = 40, after = 90) {
+  const text = content
+    .replace(/```\w*/g, '') // code fences and their language tag
+    .replace(/[*_#>`|]+/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const lower = text.toLowerCase();
+  const hits = words.map((w) => lower.indexOf(w)).filter((i) => i >= 0);
+  const hit = hits.length ? Math.min(...hits) : 0;
+  const start = Math.max(0, hit - before);
+  const end = Math.min(text.length, hit + after);
+  return (start > 0 ? '…' : '') + text.slice(start, end).trim() + (end < text.length ? '…' : '');
+}
+
 // Every query is scoped by userId, so a user can only ever see or touch their own conversations
 @Injectable()
 export class ChatService {
@@ -24,6 +41,47 @@ export class ChatService {
         },
       },
     });
+  }
+
+  /**
+   * Search the user's chats by title and message text. Every word must appear (in the title, or
+   * together in one message). Title hits come first, then chats by their latest matching message.
+   */
+  async searchConversations(userId: string, query: string, days?: number) {
+    const words = query.toLowerCase().split(/\s+/).filter(Boolean).slice(0, 6);
+    if (words.length === 0) return [];
+    const recent = days ? { updatedAt: { gte: new Date(Date.now() - days * 86_400_000) } } : {};
+    const owned = { userId, ...recent };
+
+    const [byTitle, byMessage] = await Promise.all([
+      this.prisma.conversation.findMany({
+        where: { ...owned, AND: words.map((w) => ({ title: { contains: w, mode: 'insensitive' as const } })) },
+        orderBy: { updatedAt: 'desc' },
+        take: SEARCH_LIMIT,
+        select: { id: true, title: true, updatedAt: true },
+      }),
+      this.prisma.message.findMany({
+        where: {
+          conversation: owned,
+          AND: words.map((w) => ({ content: { contains: w, mode: 'insensitive' as const } })),
+        },
+        orderBy: { createdAt: 'desc' },
+        take: 100,
+        select: { content: true, conversation: { select: { id: true, title: true, updatedAt: true } } },
+      }),
+    ]);
+
+    const results = new Map<string, { id: string; title: string; updatedAt: Date; snippet: string }>();
+    for (const c of byTitle) results.set(c.id, { ...c, snippet: '' });
+    for (const m of byMessage) {
+      const existing = results.get(m.conversation.id);
+      if (existing) {
+        if (!existing.snippet) existing.snippet = snippetAround(m.content, words);
+      } else if (results.size < SEARCH_LIMIT) {
+        results.set(m.conversation.id, { ...m.conversation, snippet: snippetAround(m.content, words) });
+      }
+    }
+    return [...results.values()];
   }
 
   async getConversation(id: string, userId: string) {
