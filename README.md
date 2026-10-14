@@ -57,6 +57,41 @@ $ npm run test:e2e
 $ npm run test:cov
 ```
 
+## Docker
+
+```bash
+# Local stack: its own Postgres + migrations + API on http://localhost:8081 (API_PORT to change)
+$ docker compose up --build -d
+$ docker compose logs -f api
+$ docker compose down          # add -v to wipe the local database
+```
+
+The local stack reads `.env` but always overrides `DATABASE_URL` / `DIRECT_URL` with its own
+Postgres container, so it never touches the hosted database.
+
+## CI/CD
+
+`.github/workflows/ci-cd.yml` runs typecheck, lint, unit tests and build on every push / PR to
+`production-hardening`. A push to `production-hardening` then builds the image and publishes it as
+`ghcr.io/teamstskindia-dev/leogix-backend:production` (plus `:sha-<commit>`).
+
+On the server, `docker-compose.prod.yml` (in `/opt/leogix-backend`) runs the API plus its own
+Watchtower, scoped to this project only. Watchtower pulls the new `:production` image within
+5 minutes and restarts the API; pending migrations run on every start (`DIRECT_URL` if set), and
+the API doesn't start if they fail.
+
+One-time server setup, in `/opt/leogix-backend`:
+
+1. `.env` with the production settings from `.env.example`, including `DIRECT_URL` and
+   `ALLOWED_ORIGIN`. The API listens on `127.0.0.1:8080`.
+2. A GHCR pull login kept apart from root's own Docker login (use a GitHub token with
+   `read:packages`):
+   `DOCKER_CONFIG=/opt/leogix-backend/.docker docker login ghcr.io -u <github-user>`
+3. `DOCKER_CONFIG=$PWD/.docker docker compose -f docker-compose.prod.yml up -d`
+
+The stack only touches its own compose project (`leogix-prod`) and images, so other projects on
+the same server are left alone.
+
 ## Deployment
 
 When you're ready to deploy your NestJS application to production, there are some key steps you can take to ensure it runs as efficiently as possible. Check out the [deployment documentation](https://docs.nestjs.com/deployment) for more information.
@@ -122,3 +157,7 @@ Nest is an MIT-licensed open source project. It can grow thanks to the sponsors 
 ## License
 
 Nest is [MIT licensed](https://github.com/nestjs/nest/blob/master/LICENSE).
+
+
+
+

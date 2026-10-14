@@ -2,6 +2,7 @@ import { NestFactory } from '@nestjs/core';
 import { ValidationPipe, Logger } from '@nestjs/common';
 import type { NestExpressApplication } from '@nestjs/platform-express';
 import { AppModule } from './app.module.js';
+import { printStartupBanner } from './startup-banner.js';
 
 async function bootstrap() {
   // rawBody: payment webhooks are verified against the exact bytes the provider signed
@@ -54,5 +55,6 @@ async function bootstrap() {
   const port = process.env.PORT ?? 8080;
   await app.listen(port);
   logger.log(`Ask Leo backend is running on port ${port}`);
+  printStartupBanner({ port, environment: process.env.NODE_ENV ?? 'development' });
 }
 void bootstrap();

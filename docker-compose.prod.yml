@@ -1,0 +1,55 @@
+# Production stack on the VPS, in /opt/leogix-backend. Fully separate from any other project on the
+# server: own compose project, own Watchtower (scope "leogix"), own registry login in ./.docker.
+#
+# Deploys are automatic: every push to production-hardening makes CI publish
+# ghcr.io/teamstskindia-dev/leogix-backend:production, and the watchtower below pulls it within
+# 5 minutes and restarts the API. Pending migrations run each time the API starts.
+#
+# One-time setup in /opt/leogix-backend:
+#   .env       production settings (see .env.example; set DIRECT_URL for migrations on Supabase)
+#   .docker/   GHCR pull login, kept apart from root's own ~/.docker:
+#              DOCKER_CONFIG=/opt/leogix-backend/.docker docker login ghcr.io -u <github-user>
+# Start / inspect (from /opt/leogix-backend):
+#   DOCKER_CONFIG=$PWD/.docker docker compose -f docker-compose.prod.yml up -d
+#   docker compose -f docker-compose.prod.yml logs -f api
+name: leogix-prod
+
+services:
+  api:
+    image: ${IMAGE:-ghcr.io/teamstskindia-dev/leogix-backend:production}
+    env_file: .env
+    environment:
+      NODE_ENV: production
+      PORT: 8080
+    # Supabase's pooled URL (pgbouncer) can't run migrations, so they use DIRECT_URL when it's set
+    # while the API keeps the pooled DATABASE_URL. If migrations fail, the API doesn't start.
+    command:
+      - sh
+      - -c
+      - DATABASE_URL="$${DIRECT_URL:-$$DATABASE_URL}" node_modules/.bin/prisma migrate deploy && exec node dist/main.js
+    restart: unless-stopped
+    # Loopback only: reachable from this server, not from the internet
+    ports:
+      - "${API_PUBLISH:-127.0.0.1:8080}:8080"
+    labels:
+      com.centurylinklabs.watchtower.scope: leogix
+    logging: &logging
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+  watchtower:
+    image: containrrr/watchtower
+    restart: unless-stopped
+    command: ["--scope", "leogix", "--interval", "300", "--cleanup"]
+    environment:
+      # Docker 29+ rejects the older API version this client asks for by default
+      DOCKER_API_VERSION: "1.44"
+      DOCKER_CONFIG: /docker-config
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ./.docker:/docker-config:ro
+    labels:
+      com.centurylinklabs.watchtower.scope: leogix
+    logging: *logging

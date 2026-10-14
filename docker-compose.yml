@@ -1,0 +1,59 @@
+# Local stack: Postgres + migrations + API, all in Docker.
+#   docker compose up --build -d       -> API on http://localhost:8081 (override with API_PORT)
+#   docker compose logs -f api
+#   docker compose down                 (add -v to also wipe the local database)
+#
+# Runs against its OWN Postgres container. DATABASE_URL / DIRECT_URL from .env (Supabase) are
+# overridden below, so nothing here can migrate or write to the hosted database.
+name: leogix
+
+x-app: &app
+  image: leogix-backend:local
+  build: .
+  env_file:
+    - path: .env
+      required: false
+  environment: &app-env
+    NODE_ENV: development
+    DATABASE_URL: postgresql://leogix:${POSTGRES_PASSWORD:-leogix}@db:5432/leogix
+    DIRECT_URL: postgresql://leogix:${POSTGRES_PASSWORD:-leogix}@db:5432/leogix
+
+services:
+  db:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: leogix
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-leogix}
+      POSTGRES_DB: leogix
+    volumes:
+      - db-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U leogix -d leogix"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+  # One-shot: applies prisma/migrations, then exits. The API only starts if this succeeds.
+  migrate:
+    <<: *app
+    command: ["node_modules/.bin/prisma", "migrate", "deploy"]
+    restart: "no"
+    depends_on:
+      db:
+        condition: service_healthy
+
+  api:
+    <<: *app
+    restart: unless-stopped
+    environment:
+      <<: *app-env
+      PORT: 8080
+    ports:
+      - "${API_PORT:-8081}:8080"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+volumes:
+  db-data:
