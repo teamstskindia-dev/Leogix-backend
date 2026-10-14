@@ -1,17 +1,4 @@
-# Production stack on the VPS, in /opt/leogix-backend. Fully separate from any other project on the
-# server: own compose project, own Watchtower (scope "leogix"), own registry login in ./.docker.
-#
-# Deploys are automatic: every push to production-hardening makes CI publish
-# ghcr.io/teamstskindia-dev/leogix-backend:production, and the watchtower below pulls it within
-# 5 minutes and restarts the API. Pending migrations run each time the API starts.
-#
-# One-time setup in /opt/leogix-backend:
-#   .env       production settings (see .env.example; DIRECT_URL only if DATABASE_URL is the pooler)
-#   .docker/   GHCR pull login, kept apart from root's own ~/.docker:
-#              DOCKER_CONFIG=/opt/leogix-backend/.docker docker login ghcr.io -u <github-user>
-# Start / inspect (from /opt/leogix-backend):
-#   DOCKER_CONFIG=$PWD/.docker docker compose -f docker-compose.prod.yml up -d
-#   docker compose -f docker-compose.prod.yml logs -f api
+
 name: leogix-prod
 
 services:
@@ -53,6 +40,55 @@ services:
     labels:
       com.centurylinklabs.watchtower.scope: leogix
     logging: *logging
+
+  # Public entry point: https://backend.leogix.com:8443. Ports 80/443 on this server belong to
+  # another project, so this has its own port, and Let's Encrypt verifies the domain through a
+  # TXT record created via the Hostinger DNS API (HOSTINGER_API_TOKEN in .env). Renews by itself.
+  proxy:
+    image: traefik:v3.7.13
+    restart: unless-stopped
+    command:
+      - --entrypoints.websecure.address=:8443
+      - --providers.file.filename=/etc/traefik/routes.yml
+      - --certificatesresolvers.le.acme.storage=/data/acme.json
+      - --certificatesresolvers.le.acme.dnschallenge.provider=hostinger
+      - --global.checknewversion=false
+      - --global.sendanonymoususage=false
+    environment:
+      HOSTINGER_API_TOKEN: ${HOSTINGER_API_TOKEN:?set HOSTINGER_API_TOKEN in .env}
+      # Hostinger's DNS can take a few minutes to serve a new TXT record
+      HOSTINGER_PROPAGATION_TIMEOUT: "600"
+    ports:
+      - "${PROXY_PUBLISH:-8443}:8443"
+    configs:
+      - source: proxy-routes
+        target: /etc/traefik/routes.yml
+    volumes:
+      - proxy-data:/data
+    depends_on:
+      - api
+    logging: *logging
+
+configs:
+  proxy-routes:
+    content: |
+      http:
+        routers:
+          api:
+            rule: Host(`${PUBLIC_HOST:-backend.leogix.com}`)
+            entryPoints: [websecure]
+            service: api
+            tls:
+              certResolver: le
+        services:
+          api:
+            loadBalancer:
+              servers:
+                - url: http://api:8080
+
+volumes:
+  # Let's Encrypt account + certificate, kept across restarts so it isn't re-issued each time
+  proxy-data:
 
 networks:
   default:
