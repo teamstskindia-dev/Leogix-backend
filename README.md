@@ -87,9 +87,10 @@ One-time server setup, in `/opt/leogix-backend`:
 2. A GHCR pull login kept apart from root's own Docker login (use a GitHub token with
    `read:packages`):
    `DOCKER_CONFIG=/opt/leogix-backend/.docker docker login ghcr.io -u <github-user>`
-3. `HOSTINGER_API_TOKEN` in `.env` (hPanel -> profile -> API). Ports 80/443 on the server belong to
-   another project, so the API is served at `https://backend.leogix.com:8443` by its own Traefik,
-   which gets and renews the certificate through a DNS TXT record. DNS: `backend` A/AAAA -> the VPS.
+3. HTTPS for `https://backend.leogix.com:8443` (ports 80/443 on the server belong to another
+   project, so the API has its own Traefik on 8443). DNS: `backend` A/AAAA -> the VPS, plus a CNAME
+   `_acme-challenge.backend` -> the acme-dns account's `fulldomain`; that account's credentials are
+   in `/data/acme-dns.json` in the `proxy-data` volume. Let's Encrypt renewals then run by themselves.
 4. `DOCKER_CONFIG=$PWD/.docker docker compose -f docker-compose.prod.yml up -d`
 
 The stack only touches its own compose project (`leogix-prod`), network and images, and its only public

@@ -42,8 +42,9 @@ services:
     logging: *logging
 
   # Public entry point: https://backend.leogix.com:8443. Ports 80/443 on this server belong to
-  # another project, so this has its own port, and Let's Encrypt verifies the domain through a
-  # TXT record created via the Hostinger DNS API (HOSTINGER_API_TOKEN in .env). Renews by itself.
+  # another project, so this has its own port, and Let's Encrypt verifies the domain by DNS:
+  # _acme-challenge.backend.leogix.com is a CNAME to an acme-dns account (auth.acme-dns.io) whose
+  # credentials are in /data/acme-dns.json, so renewals need no DNS-provider access.
   proxy:
     image: traefik:v3.7.13
     restart: unless-stopped
@@ -51,13 +52,12 @@ services:
       - --entrypoints.websecure.address=:8443
       - --providers.file.filename=/etc/traefik/routes.yml
       - --certificatesresolvers.le.acme.storage=/data/acme.json
-      - --certificatesresolvers.le.acme.dnschallenge.provider=hostinger
+      - --certificatesresolvers.le.acme.dnschallenge.provider=acme-dns
       - --global.checknewversion=false
       - --global.sendanonymoususage=false
     environment:
-      HOSTINGER_API_TOKEN: ${HOSTINGER_API_TOKEN:?set HOSTINGER_API_TOKEN in .env}
-      # Hostinger's DNS can take a few minutes to serve a new TXT record
-      HOSTINGER_PROPAGATION_TIMEOUT: "600"
+      ACME_DNS_API_BASE: https://auth.acme-dns.io
+      ACME_DNS_STORAGE_PATH: /data/acme-dns.json
     ports:
       - "${PROXY_PUBLISH:-8443}:8443"
     configs:
