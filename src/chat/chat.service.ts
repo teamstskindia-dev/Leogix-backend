@@ -5,7 +5,7 @@ import { CreateConversationDto, UpdateConversationDto } from './dto/conversation
 
 const SEARCH_LIMIT = 30;
 // What the browser may see of a chat: never which model answered, nor the memory summary
-const PUBLIC_CONVERSATION = { id: true, title: true, createdAt: true, updatedAt: true } as const;
+const PUBLIC_CONVERSATION = { id: true, title: true, pinnedAt: true, createdAt: true, updatedAt: true } as const;
 
 /** A short plain-text excerpt of a message around the first matched word. */
 export function snippetAround(content: string, words: string[], before = 40, after = 90) {
@@ -115,9 +115,19 @@ export class ChatService {
   }
 
   async updateConversation(id: string, userId: string, data: UpdateConversationDto) {
+    const existing = await this.prisma.conversation.findFirst({ where: { id, userId }, select: { updatedAt: true } });
+    if (!existing) {
+      throw new NotFoundException('Conversation not found');
+    }
     const result = await this.prisma.conversation.updateMany({
       where: { id, userId },
-      data: { title: data.title, model: data.model },
+      data: {
+        title: data.title,
+        model: data.model,
+        pinnedAt: data.pinned === undefined ? undefined : data.pinned ? new Date() : null,
+        // Renaming or pinning isn't activity: keep the chat in its date group
+        updatedAt: existing.updatedAt,
+      },
     });
     if (result.count === 0) {
       throw new NotFoundException('Conversation not found');

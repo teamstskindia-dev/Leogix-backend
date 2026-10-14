@@ -1,5 +1,5 @@
 import { Transform, Type } from 'class-transformer';
-import { IsIn, IsInt, IsNotEmpty, IsOptional, IsString, Max, MaxLength, Min } from 'class-validator';
+import { IsBoolean, IsIn, IsInt, IsNotEmpty, IsOptional, IsString, Max, MaxLength, Min } from 'class-validator';
 import { ALLOWED_MODEL_IDS } from '../../ai/models.js';
 
 const trim = ({ value }: { value: unknown }) => (typeof value === 'string' ? value.trim() : value);
@@ -18,7 +18,12 @@ export class CreateConversationDto {
 }
 
 // Only these fields can ever be changed by the client (never userId / id)
-export class UpdateConversationDto extends CreateConversationDto {}
+export class UpdateConversationDto extends CreateConversationDto {
+  // true = pin to the top of the sidebar, false = unpin
+  @IsOptional()
+  @IsBoolean()
+  pinned?: boolean;
+}
 
 export class SearchConversationsDto {
   @Transform(trim)

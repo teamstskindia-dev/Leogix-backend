@@ -47,12 +47,28 @@ describe('ChatService ownership', () => {
   });
 
   it('never lets the client change userId through update', async () => {
+    const lastActive = new Date('2026-10-01T10:00:00Z');
+    prisma.conversation.findFirst.mockResolvedValue({ updatedAt: lastActive });
     prisma.conversation.updateMany.mockResolvedValue({ count: 1 });
     await service.updateConversation(CONV_ID, OWNER, { title: 'Renamed', userId: OTHER } as any);
     expect(prisma.conversation.updateMany.mock.calls[0][0]).toEqual({
       where: { id: CONV_ID, userId: OWNER },
-      data: { title: 'Renamed', model: undefined },
+      data: { title: 'Renamed', model: undefined, pinnedAt: undefined, updatedAt: lastActive },
     });
+  });
+
+  it('pins and unpins without moving the chat to today', async () => {
+    const lastActive = new Date('2026-10-01T10:00:00Z');
+    prisma.conversation.findFirst.mockResolvedValue({ updatedAt: lastActive });
+    prisma.conversation.updateMany.mockResolvedValue({ count: 1 });
+
+    await service.updateConversation(CONV_ID, OWNER, { pinned: true });
+    const pin = prisma.conversation.updateMany.mock.calls[0][0].data;
+    expect(pin.pinnedAt).toBeInstanceOf(Date);
+    expect(pin.updatedAt).toBe(lastActive);
+
+    await service.updateConversation(CONV_ID, OWNER, { pinned: false });
+    expect(prisma.conversation.updateMany.mock.calls[1][0].data.pinnedAt).toBeNull();
   });
 
   it('refuses to delete a conversation the user does not own', async () => {

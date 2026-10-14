@@ -38,6 +38,8 @@ model Conversation {
   // Running summary of messages older than the window the client sends (long-chat memory)
   summary         String? @db.Text
   summarizedCount Int     @default(0)
+  // Set when the user pins the chat to the top of the sidebar
+  pinnedAt        DateTime?
   userId    String?
   user      User?     @relation(fields: [userId], references: [id], onDelete: Cascade)
   messages  Message[]
