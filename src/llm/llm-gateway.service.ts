@@ -4,7 +4,7 @@ import { OpenRouterClient, OpenRouterError, type ChatMessageParam, type ChatPara
 import { ModelRegistryService } from './model-registry.service.js';
 import { CostOptimizerService } from './layers/cost-optimizer.service.js';
 import { validateResponse } from './response-validator.js';
-import type { CandidateModel, RoutingDecision, UsageRecord, ValidationOutcome } from './llm.types.js';
+import type { CandidateModel, RoutingDecision, UsageRecord, ValidationOutcome, WebSource } from './llm.types.js';
 
 export interface GenerationResult {
   content: string;
@@ -25,6 +25,7 @@ export type GatewayEvent =
   | { type: 'model'; candidate: CandidateModel }
   | { type: 'delta'; content: string }
   | { type: 'reasoning'; content: string }
+  | { type: 'sources'; sources: WebSource[] }
   | { type: 'done'; result: GenerationResult };
 
 export class GenerationError extends Error {
@@ -88,6 +89,7 @@ export class LlmGatewayService {
         : undefined,
       jsonMode: decision.classification.responseFormat === 'json',
       providerPreferences: candidate.model.providerPreferences,
+      webSearch: decision.webSearch,
       timeoutMs: this.config.requestTimeoutMs,
       signal,
     };
@@ -203,6 +205,10 @@ export class LlmGatewayService {
         try {
           for await (const ev of this.client.stream(this.params(decision, candidate, messages, opts.temperature, signal))) {
             armWatchdog();
+            if (ev.type === 'sources') {
+              yield ev;
+              continue;
+            }
             if (ev.type === 'delta' || ev.type === 'reasoning') {
               if (!announced) {
                 announced = true;

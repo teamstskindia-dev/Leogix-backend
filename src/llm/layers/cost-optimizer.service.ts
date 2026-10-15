@@ -59,7 +59,9 @@ export class CostOptimizerService {
   maxOutputTokens(candidate: CandidateModel, c: PromptClassification): number {
     // Generous headroom over the answer estimate so replies are not cut off, but bounded for cost.
     // Thinking models also get a reasoning allowance, since their thinking counts against max_tokens.
-    const answer = Math.max(512, Math.ceil(c.estimatedOutputTokens * 2.5));
+    // (It's only a ceiling: billing counts the tokens actually written, so a roomy floor costs
+    // nothing extra but stops plans, lists and news summaries from being cut mid-sentence.)
+    const answer = Math.max(2048, Math.ceil(c.estimatedOutputTokens * 4));
     const thinking = candidate.model.reasoning ? this.config.reasoningTokenBudget[reasoningEffortFor(c)] : 0;
     const cap = this.config.maxOutputTokensCap * (candidate.model.reasoning ? 2 : 1);
     return Math.min(answer + thinking, cap, candidate.model.maxOutputTokens);

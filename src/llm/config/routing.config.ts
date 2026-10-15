@@ -96,9 +96,11 @@ export function loadRoutingConfig(env: Record<string, string | undefined> = proc
       technical_analysis: ['claude', 'gpt', 'deepseek', 'kimi', 'gpt-oss', 'qwen'],
     },
     complexityTierCeiling: { low: 'economy', medium: 'standard', high: 'premium' },
+    // 8 keeps the weakest models out of everyday answers: they were cheap but often missed what
+    // the user meant (especially Hinglish). The cheapest model that clears the bar still wins.
     minQuality: {
-      low: num(env.ROUTER_MIN_QUALITY_LOW, 6),
-      medium: num(env.ROUTER_MIN_QUALITY_MEDIUM, 7),
+      low: num(env.ROUTER_MIN_QUALITY_LOW, 8),
+      medium: num(env.ROUTER_MIN_QUALITY_MEDIUM, 8),
       high: num(env.ROUTER_MIN_QUALITY_HIGH, 8),
     },
     highAccuracyBonus: 1,

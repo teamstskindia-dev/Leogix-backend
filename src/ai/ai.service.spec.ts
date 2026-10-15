@@ -30,12 +30,14 @@ function makePrisma(existingOwner: string = OWNER.id, title = 'New Chat', summar
 }
 
 function makeService(prisma = makePrisma(), routeImpl?: () => Promise<any>) {
-  const router = { route: vi.fn(routeImpl ?? (async () => fakeDecision)) };
+  const router = { route: vi.fn(routeImpl ?? (async () => ({ ...fakeDecision }))) };
   const gateway = { isConfigured: () => true, complete: vi.fn(), stream: vi.fn() };
   const tracker = { record: vi.fn() };
   const quota = {
     check: vi.fn(async (subject: { tier: string }) => ({ routingTier: subject.tier })),
     consume: vi.fn().mockResolvedValue(undefined),
+    canSearch: vi.fn().mockResolvedValue(true),
+    consumeSearch: vi.fn().mockResolvedValue(undefined),
   };
   const registry = { getModels: () => [] };
   const client = { isConfigured: () => false, complete: vi.fn() };
@@ -69,7 +71,8 @@ describe('AiService long-chat memory and titles', () => {
   it('adds nothing when the chat has no summary yet', async () => {
     const { service } = makeService(makePrisma(OWNER.id, 'Trip Plan'));
     const prepared = await service.prepareChat(ask('hello again'), OWNER as any);
-    expect(prepared.messages.filter((m) => m.role === 'system')).toHaveLength(1);
+    // system prompt + today's date, no memory summary
+    expect(prepared.messages.filter((m) => m.role === 'system')).toHaveLength(2);
     expect(prepared.titlePromise).toBeUndefined();
   });
 
@@ -92,7 +95,8 @@ describe('AiService.prepareChat', () => {
       ],
     });
     expect(prepared.messages[0]).toEqual({ role: 'system', content: SYSTEM_PROMPT });
-    expect(prepared.messages).toHaveLength(4);
+    expect(prepared.messages[1].content).toMatch(/^Current date and time for the user: /);
+    expect(prepared.messages).toHaveLength(5);
   });
 
   it('rejects requests whose last message is not from the user', async () => {
@@ -171,9 +175,42 @@ describe('AiService.generateChat', () => {
     });
     const res = await service.generateChat({ prompt: 'hello' });
     expect(gateway.complete).toHaveBeenCalledTimes(1);
-    expect(gateway.complete.mock.calls[0][0]).toBe(fakeDecision);
+    expect(gateway.complete.mock.calls[0][0]).toEqual(fakeDecision);
     expect(res.reply).toBe('Hi!');
     expect(tracker.record.mock.calls[0][2].status).toBe('success');
+  });
+
+  it('searches the web for news, shows "searching", then the sources', async () => {
+    const { service, gateway, quota } = makeService();
+    gateway.stream.mockImplementation(async function* () {
+      yield { type: 'sources', sources: [{ title: 'BBC', url: 'https://bbc.com/x' }] };
+      yield { type: 'model', candidate: fakeDecision.selected };
+      yield { type: 'delta', content: 'Here is the latest news from today, with all the details you need.' };
+      yield { type: 'done', result: { content: '...', candidate: fakeDecision.selected, usage: {}, aborted: false } };
+    });
+    const prepared = await service.prepareChat({ prompt: 'aaj ki taaza khabar batao' });
+    expect(prepared.decision.webSearch).toBe(true);
+    expect(quota.consumeSearch).toHaveBeenCalledTimes(1);
+    const events: any[] = [];
+    for await (const ev of service.streamChat(prepared)) events.push(ev);
+    expect(events[0]).toEqual({ type: 'status', status: 'searching' });
+    expect(events.find((e) => e.type === 'sources')?.sources).toEqual([{ title: 'BBC', url: 'https://bbc.com/x' }]);
+  });
+
+  it('answers without searching once the daily searches are used up', async () => {
+    const { service, quota } = makeService();
+    quota.canSearch.mockResolvedValue(false);
+    const prepared = await service.prepareChat({ prompt: 'gold price today' });
+    expect(prepared.decision.webSearch).toBeFalsy();
+    expect(prepared.decision.notice).toMatch(/live web searches are used up/);
+    expect(quota.consumeSearch).not.toHaveBeenCalled();
+  });
+
+  it('does not search for ordinary questions', async () => {
+    const { service, quota } = makeService();
+    const prepared = await service.prepareChat({ prompt: 'Explain photosynthesis simply' });
+    expect(prepared.decision.webSearch).toBeFalsy();
+    expect(quota.canSearch).not.toHaveBeenCalled();
   });
 
   it('answers questions about itself with the fixed reply, without calling any model', async () => {

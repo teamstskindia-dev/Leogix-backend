@@ -12,6 +12,7 @@ export interface QuotaSubject {
 
 export interface QuotaConfig {
   dailyMessages: Record<UserTier, number>; // 0 = unlimited
+  dailySearches: Record<UserTier, number>; // live web searches per day (each costs ~$0.007); 0 = none
   proMonthlyBudgetUsd: number; // 0 = unlimited
   timeZone: string;
 }
@@ -43,6 +44,11 @@ export function loadQuotaConfig(get: (key: string) => string | undefined): Quota
       guest: num(get('QUOTA_GUEST_DAILY_MESSAGES'), 10),
       free: num(get('QUOTA_FREE_DAILY_MESSAGES'), 30),
       pro: num(get('QUOTA_PRO_DAILY_MESSAGES'), 0),
+    },
+    dailySearches: {
+      guest: num(get('QUOTA_GUEST_DAILY_SEARCHES'), 3),
+      free: num(get('QUOTA_FREE_DAILY_SEARCHES'), 15),
+      pro: num(get('QUOTA_PRO_DAILY_SEARCHES'), 100),
     },
     proMonthlyBudgetUsd: num(get('QUOTA_PRO_MONTHLY_BUDGET_USD'), 5),
     timeZone: get('QUOTA_TIMEZONE') || 'Asia/Kolkata',
@@ -90,11 +96,11 @@ export class QuotaService {
   }
 
   /** Guests are keyed by a salted hash of their IP: raw IPs are never stored. */
-  private counterKey(subject: QuotaSubject) {
+  private counterKey(subject: QuotaSubject, kind: 'message' | 'search' = 'message') {
     const who = subject.userId
       ? `user:${subject.userId}`
       : `guest:${createHash('sha256').update(`${this.ipSalt}:${subject.ip ?? 'unknown'}`).digest('hex').slice(0, 32)}`;
-    return `${who}:${this.dayStamp()}`;
+    return `${kind === 'search' ? 'search:' : ''}${who}:${this.dayStamp()}`;
   }
 
   private dailyLimit(subject: QuotaSubject) {
@@ -136,6 +142,19 @@ export class QuotaService {
       }
     }
     return { routingTier: subject.tier };
+  }
+
+  /** Whether this user may run another live web search today (a search counts once it is used). */
+  async canSearch(subject: QuotaSubject): Promise<boolean> {
+    const limit = this.config.dailySearches[subject.tier];
+    if (limit <= 0) return false;
+    const row = await this.prisma.usageCounter.findUnique({ where: { key: this.counterKey(subject, 'search') } });
+    return (row?.count ?? 0) < limit;
+  }
+
+  async consumeSearch(subject: QuotaSubject): Promise<void> {
+    const key = this.counterKey(subject, 'search');
+    await this.prisma.usageCounter.upsert({ where: { key }, create: { key, count: 1 }, update: { count: { increment: 1 } } });
   }
 
   /** Counts one message. Called after routing succeeded, right before generation. */

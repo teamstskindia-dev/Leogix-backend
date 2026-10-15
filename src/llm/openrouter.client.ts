@@ -1,7 +1,10 @@
 import { Inject, Injectable, Logger } from '@nestjs/common';
 import OpenAI from 'openai';
 import { OPENROUTER_SETTINGS, type OpenRouterSettings } from './openrouter.settings.js';
-import type { ProviderErrorKind, ReasoningEffort, UsageRecord } from './llm.types.js';
+import type { ProviderErrorKind, ReasoningEffort, UsageRecord, WebSource } from './llm.types.js';
+
+// Live web results per search (OpenRouter web plugin, Exa engine: about $0.007 per search)
+const WEB_RESULTS = 5;
 
 export interface ChatMessageParam {
   role: 'system' | 'user' | 'assistant';
@@ -17,6 +20,8 @@ export interface ChatParams {
   reasoningEffort?: ReasoningEffort;
   jsonMode?: boolean;
   providerPreferences?: { order?: string[]; allow_fallbacks?: boolean };
+  // Give the model fresh results from the web before it answers
+  webSearch?: boolean;
   timeoutMs: number;
   signal?: AbortSignal;
 }
@@ -32,6 +37,8 @@ export type StreamEvent =
   | { type: 'delta'; content: string }
   // Model's thinking, streamed so the UI can show a live "Thinking" block (never stored)
   | { type: 'reasoning'; content: string }
+  // Web pages the answer is based on (when web search was used)
+  | { type: 'sources'; sources: WebSource[] }
   | { type: 'done'; finishReason: string | null; servedModel: string; usage: UsageRecord };
 
 export class OpenRouterError extends Error {
@@ -101,6 +108,7 @@ export class OpenRouterClient {
           ? { reasoning: { effort: params.reasoningEffort, exclude: !stream } }
           : {}),
       ...(params.providerPreferences ? { provider: params.providerPreferences } : {}),
+      ...(params.webSearch ? { plugins: [{ id: 'web', engine: 'exa', max_results: WEB_RESULTS }] } : {}),
       usage: { include: true },
       ...(stream ? { stream: true, stream_options: { include_usage: true } } : {}),
     } as any;
@@ -112,6 +120,19 @@ export class OpenRouterClient {
       signal: params.signal,
       headers: { 'X-Request-Id': params.requestId },
     };
+  }
+
+  /** url_citation annotations → { title, url } (the web plugin sends them as the answer starts). */
+  static readSources(annotations: unknown): WebSource[] {
+    if (!Array.isArray(annotations)) return [];
+    const out: WebSource[] = [];
+    for (const a of annotations) {
+      const c = a?.type === 'url_citation' ? a.url_citation : undefined;
+      if (typeof c?.url === 'string' && /^https?:\/\//.test(c.url)) {
+        out.push({ url: c.url, title: typeof c.title === 'string' && c.title.trim() ? c.title.trim().slice(0, 200) : c.url });
+      }
+    }
+    return out;
   }
 
   private static readUsage(usage: any): UsageRecord {
@@ -182,6 +203,8 @@ export class OpenRouterClient {
         // OpenRouter streams thinking as delta.reasoning (some providers use reasoning_content)
         const reasoning = choice?.delta?.reasoning ?? choice?.delta?.reasoning_content;
         if (typeof reasoning === 'string' && reasoning) yield { type: 'reasoning', content: reasoning };
+        const sources = OpenRouterClient.readSources(choice?.delta?.annotations);
+        if (sources.length) yield { type: 'sources', sources };
         if (content) yield { type: 'delta', content };
         if (choice?.finish_reason) finishReason = choice.finish_reason;
         if (chunk.usage) usage = OpenRouterClient.readUsage(chunk.usage);

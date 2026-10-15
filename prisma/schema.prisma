@@ -160,6 +160,8 @@ model Message {
   content        String       @db.Text
   tokens         Int?
   model          String?
+  // Web pages a searched answer was based on: [{ title, url }]
+  sources        Json?
   createdAt      DateTime     @default(now())
 
   @@index([conversationId, createdAt])

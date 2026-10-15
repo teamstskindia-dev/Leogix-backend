@@ -1,0 +1,49 @@
+import { currentDateLine, needsWebSearch } from './web-search.js';
+
+describe('needsWebSearch', () => {
+  it.each([
+    ['What is the latest news about India?', 'general'],
+    ['aaj ki taaza khabar batao', 'general'],
+    ["Who won yesterday's IPL match?", 'general'],
+    ['India vs Australia match ka score kya hai abhi', 'casual'],
+    ['Delhi weather today', 'general'],
+    ['aaj Delhi ka mausam kaisa hai', 'casual'],
+    ['gold price today in Mumbai', 'general'],
+    ['petrol ka rate kitna hai aaj', 'general'],
+    ['Bitcoin price right now', 'research'],
+    ['What is the latest version of Next.js?', 'technical_analysis'],
+    ['search karo iPhone 18 launch date', 'general'],
+    ['Google karke batao Tata Motors share price', 'general'],
+    ['abhi market mein kya chal raha hai', 'general'],
+  ] as const)('searches: %s', (q, task) => {
+    expect(needsWebSearch(q, task)).toBe(true);
+  });
+
+  it.each([
+    ['hi', 'casual'],
+    ['Explain photosynthesis in simple words', 'general'],
+    ['aaj mujhe python sikhao', 'general'],
+    ["Write an email for today's team meeting", 'writing'],
+    ['Draft a leave letter for tomorrow', 'writing'],
+    ['Fix this binary search function', 'coding'],
+    ['What is the capital of France?', 'general'],
+    ['Implement a search bar in React', 'coding'],
+    ['Mujhe ek motivational quote do', 'casual'],
+    ['Kal ka plan banane mein help karo', 'general'],
+  ] as const)('does not search: %s', (q, task) => {
+    expect(needsWebSearch(q, task)).toBe(false);
+  });
+});
+
+describe('currentDateLine', () => {
+  it('gives the date and time in the user time zone', () => {
+    const line = currentDateLine('Asia/Kolkata', new Date('2026-10-15T12:10:00Z'));
+    expect(line).toContain('15 October 2026');
+    expect(line).toMatch(/5:40\s*pm/i);
+    expect(line).toContain('Asia/Kolkata');
+  });
+
+  it('falls back to India time for an unknown time zone', () => {
+    expect(currentDateLine('Not/AZone', new Date('2026-10-15T12:10:00Z'))).toContain('Asia/Kolkata');
+  });
+});

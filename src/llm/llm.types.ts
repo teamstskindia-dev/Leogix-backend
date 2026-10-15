@@ -121,6 +121,11 @@ export interface VersionSelection {
 
 export type UserTier = 'guest' | 'free' | 'pro';
 
+export interface WebSource {
+  title: string;
+  url: string;
+}
+
 export interface RoutingDecision {
   requestId: string;
   classification: PromptClassification;
@@ -138,6 +143,8 @@ export interface RoutingDecision {
   // Stream the model's thinking to the UI. Only for complex requests, like Claude: simple
   // questions just show the answer.
   showThinking: boolean;
+  // Answer with fresh results from the web (set by the chat service, not the router)
+  webSearch?: boolean;
 }
 
 export interface RouteRequest {

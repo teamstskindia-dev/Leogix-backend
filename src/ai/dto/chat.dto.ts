@@ -58,6 +58,12 @@ export class ChatRequestDto {
   @Max(2)
   temperature?: number;
 
+  // The user's IANA time zone (e.g. "Asia/Kolkata"), for "what's the time / date" answers
+  @IsOptional()
+  @IsString()
+  @MaxLength(64)
+  timeZone?: string;
+
   @IsOptional()
   @IsUUID()
   conversationId?: string;
@@ -66,4 +72,11 @@ export class ChatRequestDto {
   @IsOptional()
   @IsBoolean()
   regenerate?: boolean;
+}
+
+export class EnhancePromptDto {
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(4000)
+  prompt!: string;
 }

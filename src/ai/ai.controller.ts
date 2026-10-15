@@ -11,10 +11,12 @@ import {
   Query,
   ParseIntPipe,
   DefaultValuePipe,
+  HttpCode,
 } from '@nestjs/common';
 import type { Response } from 'express';
 import { AiService } from './ai.service.js';
-import { ChatRequestDto } from './dto/chat.dto.js';
+import { ChatRequestDto, EnhancePromptDto } from './dto/chat.dto.js';
+import { Throttle } from '@nestjs/throttler';
 import { JwtAuthGuard, OptionalJwtAuthGuard } from '../auth/jwt-auth.guard.js';
 import type { AuthenticatedRequest } from '../auth/authenticated-request.js';
 import { UsageTrackerService } from '../llm/usage-tracker.service.js';
@@ -63,6 +65,15 @@ export class AiController {
     return await this.aiService.usage(req.user ?? undefined, req.ip);
   }
 
+  // Rewrites the typed prompt to be clearer (the user decides whether to use it)
+  @UseGuards(OptionalJwtAuthGuard)
+  @Throttle({ short: { limit: 2, ttl: 1000 }, medium: { limit: 8, ttl: 60_000 }, long: { limit: 40, ttl: 60 * 60_000 } })
+  @Post('enhance')
+  @HttpCode(200)
+  async enhance(@Body() dto: EnhancePromptDto) {
+    return await this.aiService.enhancePrompt(dto.prompt);
+  }
+
   @UseGuards(OptionalJwtAuthGuard)
   @Post('chat')
   async chat(@Body() dto: ChatRequestDto, @Req() req: AuthenticatedRequest) {
@@ -105,6 +116,10 @@ export class AiController {
           send({ meta });
         } else if (event.type === 'reasoning') {
           send({ reasoning: event.content });
+        } else if (event.type === 'status') {
+          send({ status: event.status });
+        } else if (event.type === 'sources') {
+          send({ sources: event.sources });
         } else {
           send({ chunk: event.content });
         }

@@ -22,10 +22,12 @@ import { RoutingError } from '../llm/layers/cost-optimizer.service.js';
 import { estimateTokens } from '../llm/layers/prompt-classifier.service.js';
 import { OpenRouterClient } from '../llm/openrouter.client.js';
 import { ROUTING_CONFIG, type RoutingConfig } from '../llm/config/routing.config.js';
-import type { RoutingDecision, UserTier } from '../llm/llm.types.js';
+import type { RoutingDecision, UserTier, WebSource } from '../llm/llm.types.js';
+import type { Prisma } from '@prisma/client';
 import { QuotaService, type QuotaSubject } from '../quota/quota.service.js';
 import { ConversationMemoryService } from './conversation-memory.service.js';
-import { identityReply, isIdentityQuestion, LeakGuard, sanitizeAnswer } from './identity-guard.js';
+import { findLeak, identityReply, isIdentityQuestion, LeakGuard, sanitizeAnswer } from './identity-guard.js';
+import { currentDateLine, needsWebSearch, WEB_ANSWER_GUIDE } from './web-search.js';
 
 const DEFAULT_TITLE = 'New Chat';
 // Title for chats that start with a greeting; replaced once the user asks something real
@@ -53,7 +55,12 @@ export type StreamEvent =
   | { type: 'meta'; attempt: number; notice?: string }
   | { type: 'chunk'; content: string }
   | { type: 'reasoning'; content: string }
-  | { type: 'title'; title: string };
+  | { type: 'title'; title: string }
+  // Live web search: shown while results are fetched, then the pages the answer used
+  | { type: 'status'; status: 'searching' }
+  | { type: 'sources'; sources: WebSource[] };
+
+const MAX_SOURCES = 6;
 
 /** Plan of the request: Pro only while the paid plan has not lapsed. */
 export function userTierOf(user?: Pick<AuthUser, 'plan'> & { planExpiresAt?: Date | null }, now = new Date()): UserTier {
@@ -105,6 +112,47 @@ export class AiService {
   }
 
   /** Conversation title. Uses one tiny call to the cheapest model unless TITLE_STRATEGY=heuristic. */
+  /**
+   * "Enhance prompt": rewrites what the user typed into a clearer, more specific request, in the
+   * same language. One small call to a strong, cheap model; nothing is stored.
+   */
+  async enhancePrompt(text: string): Promise<{ prompt: string }> {
+    const original = text.trim();
+    if (!this.client.isConfigured()) throw new ServiceUnavailableException('This is not available right now.');
+    try {
+      const res = await this.client.complete({
+        requestId: `${randomUUID()}:enhance`,
+        model: process.env.ENHANCE_MODEL || (this.routingConfig.freeMode ? this.routingConfig.classifier.llmModel : 'anthropic/claude-haiku-5.5'),
+        maxTokens: 400,
+        temperature: 0.4,
+        timeoutMs: 20_000,
+        messages: [
+          {
+            role: 'system',
+            content:
+              'You improve prompts that a user is about to send to an AI assistant. Rewrite the prompt so the assistant ' +
+              'understands exactly what is wanted and gives a better answer: make the goal clear and specific, and add the ' +
+              'format, length, tone, audience or key details only where the prompt implies them. Keep the user\'s intent and ' +
+              'facts; never invent personal details (use placeholders like [your name] instead). Keep the same language and ' +
+              'script: Hinglish stays Hinglish in English letters, English stays English. Write it as the user speaking ' +
+              '("I", "me"). Do not answer the prompt. Output only the improved prompt, under 120 words, with no quotes or labels.',
+          },
+          { role: 'user', content: original.slice(0, 4000) },
+        ],
+      });
+      const prompt = res.content
+        .trim()
+        .replace(/^(improved|enhanced|rewritten)?\s*prompt\s*:\s*/i, '')
+        .replace(/^["'“”]+|["'“”]+$/g, '')
+        .trim();
+      if (!prompt || findLeak(prompt) !== -1) return { prompt: original };
+      return { prompt };
+    } catch (err) {
+      this.logger.warn(`Could not enhance prompt: ${(err as Error).message}`);
+      throw new ServiceUnavailableException("Couldn't enhance the prompt right now. Please try again.");
+    }
+  }
+
   async generateSmartTitle(promptText: string, requestId = randomUUID()): Promise<string> {
     const clean = promptText.trim();
     if (!clean) return DEFAULT_TITLE;
@@ -212,12 +260,28 @@ export class AiService {
 
     const prepared: PreparedChat = {
       temperature: dto.temperature ?? 0.7,
-      messages: [{ role: 'system', content: SYSTEM_PROMPT }, ...history],
+      // Today's date and time, so "what's the time / date / day" never needs a guess
+      messages: [
+        { role: 'system', content: SYSTEM_PROMPT },
+        { role: 'system', content: currentDateLine(dto.timeZone) },
+        ...history,
+      ],
       decision,
       track,
       userText: lastMessage.content,
       fixedReply: isIdentityQuestion(lastMessage.content) ? identityReply(lastMessage.content) : undefined,
     };
+
+    // News, prices, scores, weather, "latest ...": answer from a live web search (daily allowance)
+    if (!prepared.fixedReply && needsWebSearch(lastMessage.content, decision.classification.taskType)) {
+      if (await this.quota.canSearch(quotaSubject)) {
+        decision.webSearch = true;
+        prepared.messages.push({ role: 'system', content: WEB_ANSWER_GUIDE });
+        await this.quota.consumeSearch(quotaSubject);
+      } else {
+        decision.notice ??= "Today's live web searches are used up, so this answer is from what Leo already knows.";
+      }
+    }
 
     if (!user || !dto.conversationId) {
       await this.quota.consume(quotaSubject);
@@ -301,7 +365,12 @@ export class AiService {
   }
 
   /** Saves what the user was shown (after the identity guard); `result` is absent for the fixed reply. */
-  private async saveAssistantMessage(conversationId: string, content: string, result?: GenerationResult) {
+  private async saveAssistantMessage(
+    conversationId: string,
+    content: string,
+    result?: GenerationResult,
+    sources: WebSource[] = [],
+  ) {
     const model = result?.candidate.model.id;
     const tokens =
       result?.usage.inputTokens !== undefined && result.usage.outputTokens !== undefined
@@ -309,7 +378,14 @@ export class AiService {
         : undefined;
     try {
       await this.prisma.message.create({
-        data: { conversationId, role: 'assistant', content, tokens, model },
+        data: {
+          conversationId,
+          role: 'assistant',
+          content,
+          tokens,
+          model,
+          ...(sources.length ? { sources: sources as unknown as Prisma.InputJsonValue } : {}),
+        },
       });
       if (model) await this.prisma.conversation.update({ where: { id: conversationId }, data: { model } });
       this.memory.refreshInBackground(conversationId);
@@ -395,6 +471,9 @@ export class AiService {
     const stopModel = new AbortController();
     const streamSignal = signal ? AbortSignal.any([signal, stopModel.signal]) : stopModel.signal;
 
+    const sources: WebSource[] = [];
+    if (decision.webSearch) yield { type: 'status', status: 'searching' };
+
     let result: GenerationResult | undefined;
     try {
       for await (const ev of this.gateway.stream(decision, prepared.messages, { temperature: prepared.temperature, signal: streamSignal })) {
@@ -402,7 +481,13 @@ export class AiService {
           titleSent = true;
           yield { type: 'title', title: resolvedTitle };
         }
-        if (ev.type === 'model') {
+        if (ev.type === 'sources') {
+          const fresh = ev.sources.filter((s) => !sources.some((x) => x.url === s.url));
+          if (fresh.length && sources.length < MAX_SOURCES) {
+            sources.push(...fresh.slice(0, MAX_SOURCES - sources.length));
+            yield { type: 'sources', sources: [...sources] };
+          }
+        } else if (ev.type === 'model') {
           // A new attempt (after a fallback) tells the UI to drop the failed attempt's thinking
           yield { type: 'meta', attempt: ++attempt, notice: decision.notice };
         } else if (ev.type === 'delta') {
@@ -435,7 +520,8 @@ export class AiService {
       const leaked = answerGuard.tripped;
       this.tracker.record(prepared.track, decision, { status: result.aborted && !leaked ? 'aborted' : 'success', result });
       if (prepared.conversationId && shown) {
-        await this.saveAssistantMessage(prepared.conversationId, shown, result);
+        // Search answers may carry 【source】 markers; the sources are stored separately
+        await this.saveAssistantMessage(prepared.conversationId, shown.replace(/【[^】]*】/g, ''), result, sources);
       }
     }
 
