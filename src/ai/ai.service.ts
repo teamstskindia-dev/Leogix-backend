@@ -273,7 +273,10 @@ export class AiService {
     };
 
     // News, prices, scores, weather, "latest ...": answer from a live web search (daily allowance)
-    if (!prepared.fixedReply && needsWebSearch(lastMessage.content, decision.classification.taskType)) {
+    // Decided by the keyword rules or by the decider model that read the prompt
+    const wantsSearch =
+      needsWebSearch(lastMessage.content, decision.classification.taskType) || !!decision.classification.needsWebSearch;
+    if (!prepared.fixedReply && wantsSearch) {
       if (await this.quota.canSearch(quotaSubject)) {
         decision.webSearch = true;
         prepared.messages.push({ role: 'system', content: WEB_ANSWER_GUIDE });

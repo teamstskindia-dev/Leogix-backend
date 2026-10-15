@@ -25,7 +25,13 @@ const readEnv = (config: ConfigService) => new Proxy({}, { get: (_t, key: string
     {
       provide: MODEL_CATALOG_TOKEN,
       inject: [ROUTING_CONFIG],
-      useFactory: (config: RoutingConfig) => (config.freeMode ? FREE_MODEL_CATALOG : MODEL_CATALOG),
+      // Paid mode can also use the free models for simple requests (see freeModels in the config)
+      useFactory: (config: RoutingConfig) =>
+        config.freeMode
+          ? FREE_MODEL_CATALOG
+          : config.freeModels.enabled
+            ? [...MODEL_CATALOG, ...FREE_MODEL_CATALOG]
+            : MODEL_CATALOG,
     },
     OpenRouterClient,
     ModelRegistryService,

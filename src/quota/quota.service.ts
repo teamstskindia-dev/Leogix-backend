@@ -12,7 +12,7 @@ export interface QuotaSubject {
 
 export interface QuotaConfig {
   dailyMessages: Record<UserTier, number>; // 0 = unlimited
-  dailySearches: Record<UserTier, number>; // live web searches per day (each costs ~$0.007); 0 = none
+  dailySearches: Record<UserTier, number>; // live web searches per day (about $0.001 each with Parallel fast); 0 = none
   proMonthlyBudgetUsd: number; // 0 = unlimited
   timeZone: string;
 }

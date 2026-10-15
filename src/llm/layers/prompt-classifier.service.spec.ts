@@ -15,8 +15,6 @@ describe('Layer 1: PromptClassifierService', () => {
     ['Hello Dude', 'casual', 'low'],
     ['hi bro!', 'casual', 'low'],
     ['namaste bhai', 'casual', 'low'],
-    ['What is JavaScript?', 'general', 'low'],
-    ['JavaScript kya hai? samjhao', 'general', 'low'],
     ['Write a React component for a todo list', 'coding', 'low'],
     ['Write a leave email to my manager for Friday', 'writing', 'low'],
     ['email likho manager ko leave ke liye', 'writing', 'low'],
@@ -30,6 +28,16 @@ describe('Layer 1: PromptClassifierService', () => {
     expect(result.method).toBe('rules');
     expect(client.complete).not.toHaveBeenCalled();
   });
+
+  it.each(['What is JavaScript?', 'JavaScript kya hai? samjhao'])(
+    'asks the decider model when the rules are only half sure (%s), keeping the rules guess if it is unavailable',
+    async (text) => {
+      const { result } = await classify(text);
+      expect(result.taskType).toBe('general');
+      expect(result.complexity).toBe('low');
+      expect(result.method).not.toBe('rules');
+    },
+  );
 
   it('detects high-complexity technical analysis that needs reasoning', async () => {
     const { result, client } = await classify(
@@ -114,5 +122,19 @@ describe('Layer 1: PromptClassifierService', () => {
     const short = (await classify('Explain closures in JavaScript in one line')).result;
     const long = (await classify('Explain closures in JavaScript in detail')).result;
     expect(short.estimatedOutputTokens).toBeLessThan(long.estimatedOutputTokens);
+  });
+});
+
+describe('Complexity of building a whole thing', () => {
+  it('treats "a full REST API with auth, tests and docs" as a big job', async () => {
+    const stack = makeRoutingStack();
+    const result = stack.classifier.classifyByRules('Build a full REST API with auth, tests and docs in NestJS');
+    expect(result.taskType).toBe('coding');
+    expect(result.complexity).not.toBe('low');
+  });
+
+  it('keeps a small component request simple', async () => {
+    const stack = makeRoutingStack();
+    expect(stack.classifier.classifyByRules('Write a React component for a todo list').complexity).toBe('low');
   });
 });

@@ -89,7 +89,7 @@ export class LlmGatewayService {
         : undefined,
       jsonMode: decision.classification.responseFormat === 'json',
       providerPreferences: candidate.model.providerPreferences,
-      webSearch: decision.webSearch,
+      webSearch: decision.webSearch ? this.config.webSearch : undefined,
       timeoutMs: this.config.requestTimeoutMs,
       signal,
     };

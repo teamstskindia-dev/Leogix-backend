@@ -2,7 +2,7 @@ import type { TaskType } from '../llm/llm.types.js';
 
 /**
  * Decides when an answer needs fresh information from the web (news, prices, scores, weather,
- * "latest" anything). Searches cost money (about $0.007 each), so ordinary questions, writing and
+ * "latest" anything). Each search costs a little (about $0.001 with Parallel fast), so ordinary questions, writing and
  * coding tasks don't search unless the user asks for it.
  */
 

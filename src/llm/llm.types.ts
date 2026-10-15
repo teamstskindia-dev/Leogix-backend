@@ -55,6 +55,8 @@ export interface PromptClassification {
   estimatedOutputTokens: number;
   method: ClassificationMethod;
   signals: string[]; // which rules fired, for debugging/analytics
+  // The decider model judged that the answer needs current information from the web
+  needsWebSearch?: boolean;
 }
 
 // ---------- Model registry ----------

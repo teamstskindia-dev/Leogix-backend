@@ -7,6 +7,11 @@ import type { Complexity, ModelTier, ReasoningEffort, TaskType, UserTier } from 
 export interface RoutingConfig {
   // Testing without credits: route only between OpenRouter `:free` models
   freeMode: boolean;
+  // Paid mode: also route simple requests to OpenRouter's free models (cost $0). Free models are
+  // rate-limited (20/min, 1000/day with purchased credits), so a paid model is always the fallback.
+  freeModels: { enabled: boolean; maxComplexity: Complexity };
+  // Live web search: OpenRouter web plugin engine + mode (parallel/fast = $0.001 per search)
+  webSearch: { engine: string; mode?: string; maxResults: number };
   // Layer 1
   classifier: {
     llmEnabled: boolean;
@@ -50,6 +55,10 @@ export interface RoutingConfig {
 }
 
 export const TIER_RANK: Record<ModelTier, number> = { economy: 0, standard: 1, premium: 2 };
+export const COMPLEXITY_RANK: Record<Complexity, number> = { low: 0, medium: 1, high: 2 };
+
+/** OpenRouter free endpoints: $0, but rate-limited. */
+export const isFreeModel = (id: string) => id.endsWith(':free');
 
 function num(value: string | undefined, fallback: number): number {
   const n = value === undefined || value === '' ? NaN : Number(value);
@@ -74,32 +83,44 @@ export function loadRoutingConfig(env: Record<string, string | undefined> = proc
   const freeMode = bool(env.ROUTER_FREE_MODE, false);
   return {
     freeMode,
+    freeModels: {
+      enabled: !freeMode && bool(env.ROUTER_USE_FREE_MODELS, true),
+      maxComplexity: (['low', 'medium', 'high'] as const).find((c) => c === env.ROUTER_FREE_MODELS_MAX_COMPLEXITY) ?? 'low',
+    },
+    webSearch: {
+      engine: env.ROUTER_WEB_SEARCH_ENGINE || 'parallel',
+      mode: env.ROUTER_WEB_SEARCH_MODE === '' ? undefined : env.ROUTER_WEB_SEARCH_MODE || 'fast',
+      maxResults: num(env.ROUTER_WEB_SEARCH_RESULTS, 5),
+    },
     classifier: {
       // Off by default in free mode: every extra call eats the small daily free quota
       llmEnabled: bool(env.ROUTER_CLASSIFIER_LLM_ENABLED, !freeMode),
       llmModel: env.ROUTER_CLASSIFIER_MODEL || 'google/gemini-2.5-flash-lite',
-      confidenceThreshold: num(env.ROUTER_CLASSIFIER_CONFIDENCE_THRESHOLD, 0.5),
+      // Below this the rules ask the decider model. 0.7 sends every non-obvious prompt to it (about
+      // $0.00003 each), so routing follows what the user means rather than keywords.
+      confidenceThreshold: num(env.ROUTER_CLASSIFIER_CONFIDENCE_THRESHOLD, 0.7),
       timeoutMs: num(env.ROUTER_CLASSIFIER_TIMEOUT_MS, 3000),
       maxTokens: 120,
     },
+    // Free families (gemma, nemotron, cohere) only appear in paid mode when freeModels is on
     familyRules: {
-      casual: ['gpt-oss', 'qwen', 'gemini', 'claude'],
-      general: ['gpt-oss', 'qwen', 'gemini', 'claude', 'deepseek', 'gpt', 'kimi'],
-      coding: ['qwen', 'deepseek', 'kimi', 'gpt-oss', 'claude', 'gpt'],
-      debugging: ['deepseek', 'qwen', 'kimi', 'claude', 'gpt', 'gpt-oss'],
-      logical: ['gpt-oss', 'deepseek', 'qwen', 'gpt', 'claude', 'kimi'],
-      reasoning: ['gpt-oss', 'deepseek', 'qwen', 'gpt', 'claude', 'kimi'],
-      mathematical: ['gpt-oss', 'deepseek', 'qwen', 'gpt', 'claude'],
-      writing: ['claude', 'gpt', 'gemini', 'gpt-oss', 'kimi', 'deepseek'],
-      summarization: ['gemini', 'claude', 'qwen', 'gpt-oss', 'deepseek'],
-      research: ['gpt', 'claude', 'gemini', 'deepseek', 'kimi', 'gpt-oss'],
-      technical_analysis: ['claude', 'gpt', 'deepseek', 'kimi', 'gpt-oss', 'qwen'],
+      casual: ['gpt-oss', 'qwen', 'gemini', 'claude', 'gemma', 'nemotron'],
+      general: ['gpt-oss', 'qwen', 'gemini', 'claude', 'deepseek', 'gpt', 'kimi', 'gemma', 'nemotron'],
+      coding: ['qwen', 'deepseek', 'kimi', 'gpt-oss', 'claude', 'gpt', 'nemotron', 'cohere'],
+      debugging: ['deepseek', 'qwen', 'kimi', 'claude', 'gpt', 'gpt-oss', 'nemotron', 'cohere'],
+      logical: ['gpt-oss', 'deepseek', 'qwen', 'gpt', 'claude', 'kimi', 'nemotron'],
+      reasoning: ['gpt-oss', 'deepseek', 'qwen', 'gpt', 'claude', 'kimi', 'nemotron'],
+      mathematical: ['gpt-oss', 'deepseek', 'qwen', 'gpt', 'claude', 'nemotron'],
+      writing: ['claude', 'gpt', 'gemini', 'gpt-oss', 'kimi', 'deepseek', 'gemma', 'nemotron'],
+      summarization: ['gemini', 'claude', 'qwen', 'gpt-oss', 'deepseek', 'gemma', 'nemotron'],
+      research: ['gpt', 'claude', 'gemini', 'deepseek', 'kimi', 'gpt-oss', 'nemotron'],
+      technical_analysis: ['claude', 'gpt', 'deepseek', 'kimi', 'gpt-oss', 'qwen', 'nemotron'],
     },
     complexityTierCeiling: { low: 'economy', medium: 'standard', high: 'premium' },
-    // 8 keeps the weakest models out of everyday answers: they were cheap but often missed what
-    // the user meant (especially Hinglish). The cheapest model that clears the bar still wins.
+    // Per task quality bar (catalog scores): simple requests accept a good free/cheap model, harder
+    // ones need a strong one. The weakest models (scores 5-6) no longer answer everyday questions.
     minQuality: {
-      low: num(env.ROUTER_MIN_QUALITY_LOW, 8),
+      low: num(env.ROUTER_MIN_QUALITY_LOW, 7),
       medium: num(env.ROUTER_MIN_QUALITY_MEDIUM, 8),
       high: num(env.ROUTER_MIN_QUALITY_HIGH, 8),
     },

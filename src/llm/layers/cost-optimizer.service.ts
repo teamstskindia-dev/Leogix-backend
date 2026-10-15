@@ -1,5 +1,5 @@
 import { Inject, Injectable } from '@nestjs/common';
-import { ROUTING_CONFIG, type RoutingConfig } from '../config/routing.config.js';
+import { isFreeModel, ROUTING_CONFIG, type RoutingConfig } from '../config/routing.config.js';
 import type { CandidateModel, LatencyClass, PromptClassification, UserTier } from '../llm.types.js';
 import { reasoningEffortFor } from './version-selector.service.js';
 
@@ -32,6 +32,17 @@ export interface CostSelection {
  * Layer 4: choose the cheapest candidate that meets the quality bar and the budget.
  * Price alone never wins: a model must clear the task's minimum quality first.
  */
+/**
+ * A free model first is fine (it costs $0), but free endpoints hit rate limits: make sure the
+ * first backup is a paid model so a 429 never leaves the user without an answer.
+ */
+function withPaidBackup(ranked: CandidateModel[]): CandidateModel[] {
+  if (ranked.length < 2 || !isFreeModel(ranked[0].model.id)) return ranked;
+  const paid = ranked.findIndex((c, i) => i > 0 && !isFreeModel(c.model.id));
+  if (paid <= 1) return ranked;
+  return [ranked[0], ranked[paid], ...ranked.slice(1).filter((_, i) => i + 1 !== paid)];
+}
+
 @Injectable()
 export class CostOptimizerService {
   constructor(@Inject(ROUTING_CONFIG) private readonly config: RoutingConfig) {}
@@ -53,7 +64,7 @@ export class CostOptimizerService {
       a.estimatedCostUsd - b.estimatedCostUsd;
     const near = byCost.filter((c) => c.estimatedCostUsd <= cheapest * NEAR_CHEAPEST + 1e-9).sort(better);
     const rest = byCost.filter((c) => !near.includes(c));
-    return [...near, ...rest];
+    return withPaidBackup([...near, ...rest]);
   }
 
   maxOutputTokens(candidate: CandidateModel, c: PromptClassification): number {

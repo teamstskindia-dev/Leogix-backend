@@ -1,3 +1,4 @@
+import { FREE_MODEL_CATALOG } from './config/free-model-catalog.js';
 import { makeRoutingStack, SYSTEM_TOKENS, userMsg } from './routing-fixtures.spec.js';
 import { RoutingError } from './layers/cost-optimizer.service.js';
 import { TIER_RANK } from './config/routing.config.js';
@@ -33,7 +34,9 @@ describe('Layer 2: FamilySelectorService', () => {
   it('returns the configured families for the task, in preference order', () => {
     const { families, registry, config } = makeRoutingStack();
     const result = families.select(baseClassification({ taskType: 'writing' }), registry.getModels());
-    expect(result.families).toEqual(config.familyRules.writing);
+    // Families without a model in this registry (e.g. free ones when they are off) are skipped
+    const present = new Set(registry.getModels().map((m) => m.family));
+    expect(result.families).toEqual(config.familyRules.writing.filter((f) => present.has(f)));
   });
 
   it('widens to capable families when no preferred family can do the job', () => {
@@ -142,9 +145,9 @@ describe('Layer 4: CostOptimizerService', () => {
 });
 
 describe('LlmRouterService (all four layers)', () => {
-  it('makes routing decisions for simple prompts with zero LLM calls', async () => {
+  it('makes routing decisions for clear prompts with zero LLM calls', async () => {
     const stack = makeRoutingStack();
-    await route(stack, 'What is JavaScript?', 'guest');
+    await route(stack, 'hi', 'guest');
     await route(stack, 'Write a leave email to my manager', 'free');
     expect(stack.client.complete).not.toHaveBeenCalled();
     expect(stack.client.stream).not.toHaveBeenCalled();
@@ -303,5 +306,39 @@ describe('Thinking effort by request difficulty', () => {
     expect(simple.showThinking).toBe(false);
     expect(hard.reasoningEffort).not.toBe('none');
     expect(hard.showThinking).toBe(true);
+  });
+});
+
+describe('Free models in paid mode', () => {
+  const both = [...MODEL_CATALOG, ...FREE_MODEL_CATALOG];
+  const isFree = (id: string) => id.endsWith(':free');
+
+  it('answers simple requests with a free model, with a paid model as the first backup', async () => {
+    const stack = makeRoutingStack({}, both);
+    const decision = await route(stack, 'hi', 'guest');
+    expect(isFree(decision.selected.model.id)).toBe(true);
+    expect(decision.selected.estimatedCostUsd).toBe(0);
+    expect(isFree(decision.fallbacks[0].model.id)).toBe(false);
+  });
+
+  it('uses paid models for harder requests', async () => {
+    const stack = makeRoutingStack({}, both);
+    const decision = await route(stack, RACE_PROMPT, 'pro');
+    expect(isFree(decision.selected.model.id)).toBe(false);
+    expect(decision.candidates.some((c) => isFree(c.model.id))).toBe(false);
+  });
+
+  it('picks different models for different kinds of requests', async () => {
+    const stack = makeRoutingStack({ ROUTER_USE_FREE_MODELS: 'false' }, MODEL_CATALOG);
+    const chosen = new Set<string>();
+    for (const text of ['hi', 'Write a leave email to my manager', RACE_PROMPT, 'Write a React component for a todo list']) {
+      chosen.add((await route(stack, text, 'pro')).selected.model.id);
+    }
+    expect(chosen.size).toBeGreaterThan(1);
+  });
+
+  it('can be turned off', async () => {
+    const stack = makeRoutingStack({ ROUTER_USE_FREE_MODELS: 'false' }, both);
+    expect(stack.config.freeModels.enabled).toBe(false);
   });
 });

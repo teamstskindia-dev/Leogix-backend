@@ -64,7 +64,9 @@ const HIGH_COMPLEXITY = /\b(complex|advanced|scalable|production(-ready)?|enterp
 const HIGH_ACCURACY = /\b(accurate|exact(ly)?|precise|correct(ly)?|production|legal|medical|financial|tax|compliance|critical|security)\b/i;
 const SHORT_ANSWER = /\b(short|brief(ly)?|one (line|word)|in a sentence|quick(ly)?|tl;?dr|ek line|chhota)\b/i;
 const LONG_ANSWER = /\b(detailed|in[- ]depth|complete|full|comprehensive|step[- ]by[- ]step|poora|pura|detail mein)\b/i;
-const FOLLOW_UP = /\b(it|this|that|above|same|again|more|also|isko|ise|isme|yeh|ye|wo|usko|aur|phir se)\b/i;
+const WHOLE_THING = /\b(full|complete|entire|whole|poora|pura|saara|end-to-end)\b.{0,30}\b(app|application|api|website|site|project|system|backend|frontend|platform|dashboard|course|plan|book|report)\b/i;
+const FEATURE_PARTS = /\b(auth(?:entication)?|login|signup|sign up|tests?|testing|docs|documentation|database|db|payments?|deploy(?:ment)?|dashboard|admin panel|notifications?|search|crud|api|ui|frontend|backend|caching|logging)\b/gi;
+const FOLLOW_UP =/\b(it|this|that|above|same|again|more|also|isko|ise|isme|yeh|ye|wo|usko|aur|phir se)\b/i;
 
 const RANK: Record<Complexity, number> = { low: 0, medium: 1, high: 2 };
 const maxComplexity = (a: Complexity, b: Complexity): Complexity => (RANK[a] >= RANK[b] ? a : b);
@@ -143,6 +145,14 @@ export class PromptClassifierService {
     else if (requirementLines >= 3) points += 1;
 
     if (taskType === 'technical_analysis') points += 1;
+
+    // Building a whole thing with many parts ("a full REST API with auth, tests and docs") is
+    // bigger than its few words suggest
+    if (WHOLE_THING.test(prompt)) points += 1;
+    const parts = new Set((prompt.toLowerCase().match(FEATURE_PARTS) ?? []).map((p) => p.replace(/\s+/g, ' ')));
+    if (parts.size >= 3) points += 2;
+    else if (parts.size === 2) points += 1;
+
     if (tokens < 15 && points === 0) return 'low';
     return points >= 4 ? 'high' : points >= 2 ? 'medium' : 'low';
   }
@@ -159,7 +169,7 @@ export class PromptClassifierService {
     input: ClassificationInput,
     base: { taskType: TaskType; complexity: Complexity; confidence: number; signals: string[] },
     method: PromptClassification['method'],
-    overrides: Partial<Pick<PromptClassification, 'reasoningRequired' | 'accuracyRequirement'>> = {},
+    overrides: Partial<Pick<PromptClassification, 'reasoningRequired' | 'accuracyRequirement' | 'needsWebSearch'>> = {},
   ): PromptClassification {
     const { taskType, complexity } = base;
     const estimatedInputTokens =
@@ -176,6 +186,7 @@ export class PromptClassifierService {
     return {
       taskType,
       complexity,
+      ...(overrides.needsWebSearch ? { needsWebSearch: true } : {}),
       reasoningRequired:
         overrides.reasoningRequired ??
         (['logical', 'reasoning', 'mathematical', 'technical_analysis'].includes(taskType) ||
@@ -239,7 +250,7 @@ export class PromptClassifierService {
           input,
           { taskType: llm.taskType, complexity: llm.complexity, confidence: 0.75, signals: [...result.signals, 'llm'] },
           'llm',
-          { reasoningRequired: llm.reasoningRequired, accuracyRequirement: llm.accuracyRequirement },
+          { reasoningRequired: llm.reasoningRequired, accuracyRequirement: llm.accuracyRequirement, needsWebSearch: llm.needsWebSearch },
         );
       }
     }
@@ -264,7 +275,11 @@ export class PromptClassifierService {
             content:
               `Classify the user's request for routing. Reply with JSON only: ` +
               `{"task_type": one of ${JSON.stringify(TASK_TYPES)}, "complexity": "low"|"medium"|"high", ` +
-              `"reasoning_required": boolean, "accuracy_requirement": "normal"|"high"}`,
+              `"reasoning_required": boolean, "accuracy_requirement": "normal"|"high", "needs_web_search": boolean}. ` +
+              `The request may be in English, Hinglish or Hindi. complexity: low = quick question or small task, ` +
+              `medium = multi-step explanation, plan or moderate code, high = deep analysis, long or tricky code, hard reasoning. ` +
+              `needs_web_search = true only if a good answer needs current or fast-changing facts (news, prices, scores, ` +
+              `weather, recent events, latest versions); false for general knowledge, writing, coding, advice.`,
           },
           { role: 'user', content: prompt.slice(0, 2000) },
         ],
@@ -278,6 +293,7 @@ export class PromptClassifierService {
         complexity: parsed.complexity as Complexity,
         reasoningRequired: !!parsed.reasoning_required,
         accuracyRequirement: parsed.accuracy_requirement === 'high' ? ('high' as const) : ('normal' as const),
+        needsWebSearch: parsed.needs_web_search === true,
       };
     } catch (err: any) {
       this.logger.warn(`[${requestId}] LLM classifier failed (${err?.message}); using rules fallback`);

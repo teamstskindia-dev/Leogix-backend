@@ -3,8 +3,6 @@ import OpenAI from 'openai';
 import { OPENROUTER_SETTINGS, type OpenRouterSettings } from './openrouter.settings.js';
 import type { ProviderErrorKind, ReasoningEffort, UsageRecord, WebSource } from './llm.types.js';
 
-// Live web results per search (OpenRouter web plugin, Exa engine: about $0.007 per search)
-const WEB_RESULTS = 5;
 
 export interface ChatMessageParam {
   role: 'system' | 'user' | 'assistant';
@@ -20,8 +18,8 @@ export interface ChatParams {
   reasoningEffort?: ReasoningEffort;
   jsonMode?: boolean;
   providerPreferences?: { order?: string[]; allow_fallbacks?: boolean };
-  // Give the model fresh results from the web before it answers
-  webSearch?: boolean;
+  // Give the model fresh results from the web before it answers (OpenRouter web plugin)
+  webSearch?: { engine: string; mode?: string; maxResults: number };
   timeoutMs: number;
   signal?: AbortSignal;
 }
@@ -108,7 +106,18 @@ export class OpenRouterClient {
           ? { reasoning: { effort: params.reasoningEffort, exclude: !stream } }
           : {}),
       ...(params.providerPreferences ? { provider: params.providerPreferences } : {}),
-      ...(params.webSearch ? { plugins: [{ id: 'web', engine: 'exa', max_results: WEB_RESULTS }] } : {}),
+      ...(params.webSearch
+        ? {
+            plugins: [
+              {
+                id: 'web',
+                engine: params.webSearch.engine,
+                ...(params.webSearch.mode ? { mode: params.webSearch.mode } : {}),
+                max_results: params.webSearch.maxResults,
+              },
+            ],
+          }
+        : {}),
       usage: { include: true },
       ...(stream ? { stream: true, stream_options: { include_usage: true } } : {}),
     } as any;

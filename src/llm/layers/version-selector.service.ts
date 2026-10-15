@@ -1,5 +1,5 @@
 import { Inject, Injectable } from '@nestjs/common';
-import { ROUTING_CONFIG, TIER_RANK, type RoutingConfig } from '../config/routing.config.js';
+import { COMPLEXITY_RANK, isFreeModel, ROUTING_CONFIG, TIER_RANK, type RoutingConfig } from '../config/routing.config.js';
 import { ModelRegistryService } from '../model-registry.service.js';
 import type {
   CandidateModel,
@@ -83,6 +83,10 @@ export class VersionSelectorService {
       else if (neededContext > model.contextWindow) reason = `context ${model.contextWindow} < needed ${Math.ceil(neededContext)}`;
       else if (c.responseFormat === 'json' && !model.supportsJson) reason = 'no JSON support';
       else if (c.multimodalRequired && !model.multimodal) reason = 'no multimodal support';
+      else if (isFreeModel(model.id) && this.config.freeModels.enabled && !pinnedModelId && COMPLEXITY_RANK[c.complexity] > COMPLEXITY_RANK[this.config.freeModels.maxComplexity]) {
+        // Free models are slower and rate-limited: used for simple requests, paid models for harder ones
+        reason = `free models only for ${this.config.freeModels.maxComplexity}-complexity requests`;
+      }
 
       if (reason) {
         rejected.push({ id: model.id, reason });
