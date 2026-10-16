@@ -21,11 +21,12 @@ import { ModelRegistryService } from '../llm/model-registry.service.js';
 import { RoutingError } from '../llm/layers/cost-optimizer.service.js';
 import { estimateTokens } from '../llm/layers/prompt-classifier.service.js';
 import { OpenRouterClient } from '../llm/openrouter.client.js';
-import { ROUTING_CONFIG, type RoutingConfig } from '../llm/config/routing.config.js';
+import { isFreeModel, ROUTING_CONFIG, type RoutingConfig } from '../llm/config/routing.config.js';
 import type { RoutingDecision, UserTier, WebSource } from '../llm/llm.types.js';
 import type { Prisma } from '@prisma/client';
 import { QuotaService, type QuotaSubject } from '../quota/quota.service.js';
 import { ConversationMemoryService } from './conversation-memory.service.js';
+import { UserMemoryService } from './user-memory.service.js';
 import { findLeak, identityReply, isIdentityQuestion, LeakGuard, sanitizeAnswer } from './identity-guard.js';
 import { currentDateLine, needsWebSearch, WEB_ANSWER_GUIDE } from './web-search.js';
 
@@ -33,6 +34,23 @@ const DEFAULT_TITLE = 'New Chat';
 // Title for chats that start with a greeting; replaced once the user asks something real
 const GREETING_TITLE = 'General Discussion';
 const ABOUT_TITLE = 'About Leo';
+
+// "Enhance prompt": turns a rough draft into a clear, complete request, the way a prompt expert would
+const ENHANCE_GUIDE = `You are an expert prompt writer. Rewrite the user's draft into the prompt they should send to an AI assistant to get an excellent answer. Write it as the user ("I", "me", "my").
+
+Do this:
+- Keep their goal and every fact they gave. Use the recent conversation to make references like "this", "iska", "ye wala" explicit.
+- Say exactly what is wanted and what a great answer must include: the key points to cover, the format (steps, table, bullet points, code with a short explanation), and the length or tone when it helps.
+- Where a detail is missing, pick a sensible default or ask the assistant to cover the common options. Never leave blanks or placeholders such as [your name], [number], [amount] or "X".
+- Don't invent personal facts (names, dates, budgets) the user didn't give.
+- Keep the user's language and script: Hinglish stays Hinglish in English letters, English stays English.
+- 2 to 6 sentences, under 110 words. Don't answer the prompt.
+
+Example
+Draft: goa trip plan karna hai dosto ke sath
+Improved: Mujhe dosto ke sath Goa trip ka 3 din ka budget-friendly plan bana do. Har din ka itinerary do: kaunse beaches aur jagah ghoomni hai, kaha khana khana hai aur nightlife ke options. North aur South Goa mein se kaunsa better rahega, ye bhi batao. Rehne ke liye sasti jagahon ke suggestions do aur ek rough per-person budget table mein do.
+
+Output only the improved prompt. No preface, labels or quotes.`;
 const GREETING = /^(hi+|hello+|hey+|hola|namaste|good\s+(morning|afternoon|evening)|wassup|yo|kaise\s+ho)[\s!.?]*$/i;
 const SYSTEM_PROMPT_TOKENS = estimateTokens(SYSTEM_PROMPT);
 
@@ -83,6 +101,7 @@ export class AiService {
     @Inject(ROUTING_CONFIG) private readonly routingConfig: RoutingConfig,
     private readonly quota: QuotaService,
     private readonly memory: ConversationMemoryService,
+    private readonly userMemory: UserMemoryService,
   ) {}
 
   getAvailableModels() {
@@ -116,28 +135,29 @@ export class AiService {
    * "Enhance prompt": rewrites what the user typed into a clearer, more specific request, in the
    * same language. One small call to a strong, cheap model; nothing is stored.
    */
-  async enhancePrompt(text: string): Promise<{ prompt: string }> {
+  async enhancePrompt(text: string, history: { role: string; content: string }[] = []): Promise<{ prompt: string }> {
     const original = text.trim();
     if (!this.client.isConfigured()) throw new ServiceUnavailableException('This is not available right now.');
+    // The last few turns let "iska plan do" / "make it shorter" become a complete request
+    const context = history
+      .slice(-6)
+      .map((m) => `${m.role === 'user' ? 'User' : 'Assistant'}: ${m.content.slice(0, 600)}`)
+      .join('\n');
     try {
       const res = await this.client.complete({
         requestId: `${randomUUID()}:enhance`,
         model: process.env.ENHANCE_MODEL || (this.routingConfig.freeMode ? this.routingConfig.classifier.llmModel : 'anthropic/claude-haiku-5.5'),
         maxTokens: 400,
-        temperature: 0.4,
+        temperature: 0.3,
         timeoutMs: 20_000,
         messages: [
+          { role: 'system', content: ENHANCE_GUIDE },
           {
-            role: 'system',
+            role: 'user',
             content:
-              'You improve prompts that a user is about to send to an AI assistant. Rewrite the prompt so the assistant ' +
-              'understands exactly what is wanted and gives a better answer: make the goal clear and specific, and add the ' +
-              'format, length, tone, audience or key details only where the prompt implies them. Keep the user\'s intent and ' +
-              'facts; never invent personal details (use placeholders like [your name] instead). Keep the same language and ' +
-              'script: Hinglish stays Hinglish in English letters, English stays English. Write it as the user speaking ' +
-              '("I", "me"). Do not answer the prompt. Output only the improved prompt, under 120 words, with no quotes or labels.',
+              (context ? `Recent conversation (for context only):\n${context}\n\n` : '') +
+              `Draft prompt to improve:\n${original.slice(0, 4000)}`,
           },
-          { role: 'user', content: original.slice(0, 4000) },
         ],
       });
       const prompt = res.content
@@ -272,6 +292,14 @@ export class AiService {
       fixedReply: isIdentityQuestion(lastMessage.content) ? identityReply(lastMessage.content) : undefined,
     };
 
+    // Long-term memory (all chats): what Leo knows about this user, e.g. the name they want to be called
+    if (user) {
+      const remembered = this.userMemory.contextMessage(await this.userMemory.list(user.id));
+      if (remembered) prepared.messages.splice(2, 0, remembered);
+      // "Call me buddy", "I'm a teacher", "forget that": update the memory in the background
+      this.userMemory.learnInBackground(user.id, lastMessage.content);
+    }
+
     // News, prices, scores, weather, "latest ...": answer from a live web search (daily allowance)
     // Decided by the keyword rules or by the decider model that read the prompt
     const wantsSearch =
@@ -280,6 +308,15 @@ export class AiService {
       if (await this.quota.canSearch(quotaSubject)) {
         decision.webSearch = true;
         prepared.messages.push({ role: 'system', content: WEB_ANSWER_GUIDE });
+        // Search answers read several long pages and must call the search tool: free models often
+        // stall or stop midway there, so a paid model answers (the free one stays out of the plan)
+        if (isFreeModel(decision.selected.model.id)) {
+          const paid = [decision.selected, ...decision.fallbacks].filter((c) => !isFreeModel(c.model.id));
+          if (paid.length) {
+            decision.selected = paid[0];
+            decision.fallbacks = paid.slice(1);
+          }
+        }
         await this.quota.consumeSearch(quotaSubject);
       } else {
         decision.notice ??= "Today's live web searches are used up, so this answer is from what Leo already knows.";

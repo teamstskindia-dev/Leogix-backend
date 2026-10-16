@@ -25,6 +25,7 @@ model User {
   conversations Conversation[]
   authTokens    AuthToken[]
   payments      Payment[]
+  memories      UserMemory[]
   createdAt     DateTime       @default(now())
   updatedAt     DateTime       @updatedAt
 
@@ -166,4 +167,18 @@ model Message {
 
   @@index([conversationId, createdAt])
   @@map("messages")
+}
+
+// Things the assistant remembers about a user across all chats (like ChatGPT memory):
+// name, how to address them, preferences, ongoing projects. The user can view and delete them.
+model UserMemory {
+  id        String   @id @default(uuid())
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  content   String
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([userId, createdAt])
+  @@map("user_memories")
 }

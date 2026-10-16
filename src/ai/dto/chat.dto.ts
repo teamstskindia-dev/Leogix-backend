@@ -79,4 +79,12 @@ export class EnhancePromptDto {
   @IsNotEmpty()
   @MaxLength(4000)
   prompt!: string;
+
+  // Recent turns of the open chat, so follow-ups ("iska plan do") are enhanced in context
+  @IsArray()
+  @IsOptional()
+  @ArrayMaxSize(6)
+  @ValidateNested({ each: true })
+  @Type(() => ChatMessageDto)
+  history?: ChatMessageDto[];
 }

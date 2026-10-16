@@ -63,6 +63,8 @@ export function currentDateLine(timeZone?: string, now = new Date()): string {
 
 /** Extra instructions when the model gets web results. */
 export const WEB_ANSWER_GUIDE =
-  'You have fresh web search results for this message. Base the answer on them, lead with the most recent facts and mention dates where useful. ' +
-  "If the results don't cover the question, say so briefly and answer from general knowledge. " +
+  'This message needs current information: use web search before answering. If it asks about several things ' +
+  '(e.g. the latest versions of two frameworks), search for each one separately and answer every part. ' +
+  'Base the answer on the results, lead with the most recent facts and give dates or version numbers. ' +
+  "If a part isn't covered by the results, say so for that part and give what you know, marked as possibly outdated. " +
   "Don't paste URLs or bracketed source markers into the text: the sources are shown to the user separately.";

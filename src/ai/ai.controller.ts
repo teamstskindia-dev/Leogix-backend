@@ -12,6 +12,9 @@ import {
   ParseIntPipe,
   DefaultValuePipe,
   HttpCode,
+  Delete,
+  Param,
+  ParseUUIDPipe,
 } from '@nestjs/common';
 import type { Response } from 'express';
 import { AiService } from './ai.service.js';
@@ -20,13 +23,34 @@ import { Throttle } from '@nestjs/throttler';
 import { JwtAuthGuard, OptionalJwtAuthGuard } from '../auth/jwt-auth.guard.js';
 import type { AuthenticatedRequest } from '../auth/authenticated-request.js';
 import { UsageTrackerService } from '../llm/usage-tracker.service.js';
+import { UserMemoryService } from './user-memory.service.js';
 
 @Controller('ai')
 export class AiController {
   constructor(
     private readonly aiService: AiService,
     private readonly tracker: UsageTrackerService,
+    private readonly userMemory: UserMemoryService,
   ) {}
+
+  // What Leo remembers about the user across chats (Settings > Memory)
+  @UseGuards(JwtAuthGuard)
+  @Get('memories')
+  async listMemories(@Req() req: AuthenticatedRequest) {
+    return await this.userMemory.list(req.user!.id);
+  }
+
+  @UseGuards(JwtAuthGuard)
+  @Delete('memories/:id')
+  async deleteMemory(@Param('id', ParseUUIDPipe) id: string, @Req() req: AuthenticatedRequest) {
+    return await this.userMemory.remove(req.user!.id, id);
+  }
+
+  @UseGuards(JwtAuthGuard)
+  @Delete('memories')
+  async clearMemories(@Req() req: AuthenticatedRequest) {
+    return await this.userMemory.clear(req.user!.id);
+  }
 
   @Get('status')
   getStatus() {
@@ -71,7 +95,7 @@ export class AiController {
   @Post('enhance')
   @HttpCode(200)
   async enhance(@Body() dto: EnhancePromptDto) {
-    return await this.aiService.enhancePrompt(dto.prompt);
+    return await this.aiService.enhancePrompt(dto.prompt, dto.history);
   }
 
   @UseGuards(OptionalJwtAuthGuard)

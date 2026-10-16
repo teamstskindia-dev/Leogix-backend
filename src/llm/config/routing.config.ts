@@ -11,7 +11,9 @@ export interface RoutingConfig {
   // rate-limited (20/min, 1000/day with purchased credits), so a paid model is always the fallback.
   freeModels: { enabled: boolean; maxComplexity: Complexity };
   // Live web search: OpenRouter web plugin engine + mode (parallel/fast = $0.001 per search)
-  webSearch: { engine: string; mode?: string; maxResults: number };
+  // tool = the model runs its own searches (one per part of the question, up to maxSearches);
+  // plugin = one search with the user's message before the model answers
+  webSearch: { style: 'tool' | 'plugin'; engine: string; mode?: string; maxResults: number; maxSearches: number };
   // Layer 1
   classifier: {
     llmEnabled: boolean;
@@ -88,9 +90,11 @@ export function loadRoutingConfig(env: Record<string, string | undefined> = proc
       maxComplexity: (['low', 'medium', 'high'] as const).find((c) => c === env.ROUTER_FREE_MODELS_MAX_COMPLEXITY) ?? 'low',
     },
     webSearch: {
+      style: env.ROUTER_WEB_SEARCH_STYLE === 'plugin' ? 'plugin' : 'tool',
+      maxSearches: num(env.ROUTER_WEB_SEARCH_MAX, 3),
       engine: env.ROUTER_WEB_SEARCH_ENGINE || 'parallel',
       mode: env.ROUTER_WEB_SEARCH_MODE === '' ? undefined : env.ROUTER_WEB_SEARCH_MODE || 'fast',
-      maxResults: num(env.ROUTER_WEB_SEARCH_RESULTS, 5),
+      maxResults: num(env.ROUTER_WEB_SEARCH_RESULTS, 6),
     },
     classifier: {
       // Off by default in free mode: every extra call eats the small daily free quota

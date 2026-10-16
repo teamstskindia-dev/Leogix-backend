@@ -29,7 +29,7 @@ function makeService(opts: { total: number; summarizedCount?: number; summary?: 
 
 describe('ConversationMemoryService', () => {
   it('does nothing while the chat still fits in the history the client sends', async () => {
-    const { service, client } = makeService({ total: CLIENT_HISTORY_WINDOW + 4 });
+    const { service, client } = makeService({ total: CLIENT_HISTORY_WINDOW + 3 });
     expect(await service.refresh(CONV)).toBe(false);
     expect(client.complete).not.toHaveBeenCalled();
   });

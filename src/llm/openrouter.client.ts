@@ -19,7 +19,7 @@ export interface ChatParams {
   jsonMode?: boolean;
   providerPreferences?: { order?: string[]; allow_fallbacks?: boolean };
   // Give the model fresh results from the web before it answers (OpenRouter web plugin)
-  webSearch?: { engine: string; mode?: string; maxResults: number };
+  webSearch?: { style: 'tool' | 'plugin'; engine: string; mode?: string; maxResults: number; maxSearches: number };
   timeoutMs: number;
   signal?: AbortSignal;
 }
@@ -106,7 +106,23 @@ export class OpenRouterClient {
           ? { reasoning: { effort: params.reasoningEffort, exclude: !stream } }
           : {}),
       ...(params.providerPreferences ? { provider: params.providerPreferences } : {}),
-      ...(params.webSearch
+      ...(params.webSearch?.style === 'tool'
+        ? {
+            // Server tool: OpenRouter runs the searches the model asks for (e.g. one per framework)
+            tools: [
+              {
+                type: 'openrouter:web_search',
+                parameters: {
+                  engine: params.webSearch.engine,
+                  ...(params.webSearch.mode ? { mode: params.webSearch.mode } : {}),
+                  max_results: params.webSearch.maxResults,
+                  max_total_results: params.webSearch.maxResults * params.webSearch.maxSearches,
+                },
+              },
+            ],
+            max_tool_calls: params.webSearch.maxSearches,
+          }
+        : params.webSearch
         ? {
             plugins: [
               {

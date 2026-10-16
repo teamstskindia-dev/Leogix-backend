@@ -4,6 +4,7 @@ import { SYSTEM_PROMPT } from './models.js';
 import { RoutingError } from '../llm/layers/cost-optimizer.service.js';
 import { loadRoutingConfig } from '../llm/config/routing.config.js';
 import { ConversationMemoryService } from './conversation-memory.service.js';
+import { UserMemoryService } from './user-memory.service.js';
 
 const OWNER = { id: 'user-owner', email: 'o@x.com', name: 'O', avatarUrl: null, role: 'user', plan: 'free', createdAt: new Date() };
 const OTHER = 'user-other';
@@ -41,6 +42,13 @@ function makeService(prisma = makePrisma(), routeImpl?: () => Promise<any>) {
   };
   const registry = { getModels: () => [] };
   const client = { isConfigured: () => false, complete: vi.fn() };
+  // Long-term memory: the real formatting, with storage and learning faked
+  const memoryFormatter = new UserMemoryService({} as any, client as any, loadRoutingConfig({}));
+  const userMemory = {
+    list: vi.fn().mockResolvedValue([]),
+    contextMessage: (m: any[]) => memoryFormatter.contextMessage(m),
+    learnInBackground: vi.fn(),
+  };
   const service = new AiService(
     prisma as any,
     router as any,
@@ -51,10 +59,29 @@ function makeService(prisma = makePrisma(), routeImpl?: () => Promise<any>) {
     loadRoutingConfig({}),
     quota as any,
     new ConversationMemoryService(prisma as any, client as any, loadRoutingConfig({})),
+    userMemory as any,
   );
   vi.spyOn(service, 'generateSmartTitle').mockResolvedValue('Test Title');
-  return { service, router, gateway, tracker, prisma, quota };
+  return { service, router, gateway, tracker, prisma, quota, userMemory };
 }
+
+describe('AiService long-term memory (across chats)', () => {
+  it('tells the model what it remembers about a logged-in user, in every new chat', async () => {
+    const { service, userMemory } = makeService();
+    userMemory.list.mockResolvedValue([{ id: 'm1', content: "Wants to be called 'buddy'.", createdAt: new Date() }]);
+    const prepared = await service.prepareChat({ prompt: 'hello' }, OWNER as any);
+    const memory = prepared.messages.find((m) => m.role === 'system' && m.content.includes('buddy'));
+    expect(memory).toBeDefined();
+  });
+
+  it('passes each message to the memory learner, and skips guests', async () => {
+    const { service, userMemory } = makeService();
+    await service.prepareChat({ prompt: 'mujhe buddy bulao' }, OWNER as any);
+    expect(userMemory.learnInBackground).toHaveBeenCalledWith(OWNER.id, 'mujhe buddy bulao');
+    await service.prepareChat({ prompt: 'call me buddy' });
+    expect(userMemory.learnInBackground).toHaveBeenCalledTimes(1);
+  });
+});
 
 describe('AiService long-chat memory and titles', () => {
   const ask = (content: string) => ({ conversationId: CONV_ID, messages: [{ role: 'user' as const, content }] });

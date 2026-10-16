@@ -7,9 +7,9 @@ import { ROUTING_CONFIG, type RoutingConfig } from '../llm/config/routing.config
  * How many earlier turns the web client sends with each message (leogix-chat chat-payload MAX_HISTORY).
  * Anything older is only "remembered" through the conversation summary.
  */
-export const CLIENT_HISTORY_WINDOW = 10;
+export const CLIENT_HISTORY_WINDOW = 20;
 /** Fold older messages into the summary in batches, so it's one cheap call every few turns. */
-const SUMMARY_BATCH = 6;
+const SUMMARY_BATCH = 4;
 const MAX_SUMMARY_CHARS = 2000;
 const MAX_CHARS_PER_MESSAGE = 1500;
 
