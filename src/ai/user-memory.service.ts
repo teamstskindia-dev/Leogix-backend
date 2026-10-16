@@ -6,11 +6,7 @@ import { ROUTING_CONFIG, type RoutingConfig } from '../llm/config/routing.config
 const MAX_MEMORIES = 40;
 const MAX_LENGTH = 200;
 
-/**
- * Messages that may contain something worth remembering about the user (their name, how to address
- * them, preferences, work, people in their life, "remember / forget this"). Only these trigger the
- * small extraction call, so ordinary messages cost nothing extra.
- */
+/** Clear "remember / forget / call me / my name is" messages: always checked, even when short. */
 const WORTH_REMEMBERING = new RegExp(
   [
     String.raw`\b(remember|don'?t forget|keep in mind|note that|from now on|going forward|always|never|forget (that|it|this|what)|stop calling)\b`,
@@ -42,8 +38,17 @@ export class UserMemoryService {
     @Inject(ROUTING_CONFIG) private readonly routingConfig: RoutingConfig,
   ) {}
 
+  /**
+   * People introduce themselves in endless ways ("this side Amit", "Amit here", "main Amit"), so every
+   * real message is checked (one tiny background call). Only bare greetings and one-word replies are
+   * skipped, unless they clearly ask to remember something.
+   */
   static isWorthChecking(text: string) {
-    return WORTH_REMEMBERING.test(text);
+    const t = text.trim();
+    if (WORTH_REMEMBERING.test(t)) return true;
+    const words = t.split(/\s+/).filter(Boolean).length;
+    if (words < 3) return false;
+    return !/^(hi+|hello+|hey+|ok(ay)?|thanks?|thank you|good (morning|night|evening)|bye)[\s!.?]*$/i.test(t);
   }
 
   async list(userId: string): Promise<MemoryItem[]> {

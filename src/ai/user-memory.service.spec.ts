@@ -29,8 +29,15 @@ describe('UserMemoryService', () => {
     expect(UserMemoryService.isWorthChecking(text)).toBe(true);
   });
 
-  it.each(['What is JavaScript?', 'Write a leave email', 'aaj ki news batao', 'hi'])(
-    'skips ordinary messages (no extra cost): %s',
+  it.each(['Hey hello this side Amit do you now about me', 'Amit here, from Pune', 'main Amit hu'])(
+    'checks however people introduce themselves: %s',
+    (text) => {
+      expect(UserMemoryService.isWorthChecking(text)).toBe(true);
+    },
+  );
+
+  it.each(['hi', 'ok thanks', 'Hello!', 'yes'])(
+    'skips bare greetings and one-word replies: %s',
     (text) => {
       expect(UserMemoryService.isWorthChecking(text)).toBe(false);
     },
