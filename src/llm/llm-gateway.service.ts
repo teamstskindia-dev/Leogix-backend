@@ -1,5 +1,5 @@
 import { Inject, Injectable, Logger } from '@nestjs/common';
-import { ROUTING_CONFIG, type RoutingConfig } from './config/routing.config.js';
+import { isFreeModel, ROUTING_CONFIG, type RoutingConfig } from './config/routing.config.js';
 import { OpenRouterClient, OpenRouterError, type ChatMessageParam, type ChatParams } from './openrouter.client.js';
 import { ModelRegistryService } from './model-registry.service.js';
 import { CostOptimizerService } from './layers/cost-optimizer.service.js';
@@ -197,13 +197,19 @@ export class LlmGatewayService {
         const idle = new AbortController();
         const signal = opts.signal ? AbortSignal.any([opts.signal, idle.signal]) : idle.signal;
         let idleTimer: ReturnType<typeof setTimeout> | undefined;
+        // Free endpoints are often queued or rate-limited: if one hasn't started within a few
+        // seconds, move on to the paid backup instead of keeping the user waiting
+        let started = false;
+        const free = isFreeModel(candidate.model.id);
         const armWatchdog = () => {
           clearTimeout(idleTimer);
-          idleTimer = setTimeout(() => idle.abort(), this.config.streamIdleTimeoutMs);
+          const wait = free && !started ? this.config.freeFirstTokenTimeoutMs : this.config.streamIdleTimeoutMs;
+          idleTimer = setTimeout(() => idle.abort(), wait);
         };
         armWatchdog();
         try {
           for await (const ev of this.client.stream(this.params(decision, candidate, messages, opts.temperature, signal))) {
+            if (ev.type === 'delta' || ev.type === 'reasoning') started = true;
             armWatchdog();
             if (ev.type === 'sources') {
               yield ev;

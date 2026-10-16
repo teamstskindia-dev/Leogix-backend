@@ -1,4 +1,4 @@
-import { UserMemoryService } from './user-memory.service.js';
+import { explicitFacts, UserMemoryService } from './user-memory.service.js';
 import { loadRoutingConfig } from '../llm/config/routing.config.js';
 
 const USER = 'user-1';
@@ -77,5 +77,31 @@ describe('UserMemoryService', () => {
     const { service, prisma } = makeService();
     await service.remove(USER, 'a');
     expect(prisma.userMemory.deleteMany).toHaveBeenCalledWith({ where: { id: 'a', userId: USER } });
+  });
+});
+
+describe('explicitFacts (name safety net)', () => {
+  it.each([
+    ['Hey my name is akshay u can call me dude', ["User's name is Akshay.", "Wants to be called 'dude'."]],
+    ['Hey hello this side Amit do you now about me', ["User's name is Amit."]],
+    ['mera naam Rahul hai', ["User's name is Rahul."]],
+    ['mujhe buddy naam se bulao', ["Wants to be called 'buddy'."]],
+    ['Amit here, from Pune', ["User's name is Amit."]],
+  ])('%s', (text, facts) => {
+    expect(explicitFacts(text)).toEqual(facts);
+  });
+
+  it.each(['hi dost how r u', 'I am a software engineer', 'my name is not important', 'what is here?'])('nothing from: %s', (text) => {
+    expect(explicitFacts(text)).toEqual([]);
+  });
+
+  it('adds the name even if the model forgets it, without duplicating what it found', async () => {
+    const { service, prisma } = makeService([], '{"add": ["Is a software engineer."], "remove": []}');
+    await service.learn(USER, 'Hey my name is akshay u can call me dude, i am a software engineer');
+    expect(prisma.userMemory.createMany.mock.calls[0][0].data.map((d: any) => d.content)).toEqual([
+      'Is a software engineer.',
+      "User's name is Akshay.",
+      "Wants to be called 'dude'.",
+    ]);
   });
 });

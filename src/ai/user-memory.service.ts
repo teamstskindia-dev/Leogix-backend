@@ -17,6 +17,51 @@ const WORTH_REMEMBERING = new RegExp(
   'i',
 );
 
+const MEMORY_GUIDE = `You maintain the long-term memory an AI assistant (named Leo) keeps about its user across chats. Read the user's new message and decide what to add or remove.
+
+Remember lasting facts and preferences that matter in future chats:
+- the user's name, and the name or nickname they want Leo to call them
+- how they like answers (language, tone, length, format)
+- profession, experience, studies, location, company, projects, goals, important people
+
+Rules:
+- A word the user uses to address Leo ("hi dost", "hey bro", "thanks buddy") is NOT a request to be called that. Only "call me X", "mujhe X bulao", "you can call me X" and similar mean the user wants to be called X.
+- Don't store questions, one-off tasks, small talk, opinions about the current answer, passwords, OTPs, card or bank numbers, or health details unless the user explicitly asks to remember them.
+- If a new fact replaces an old one (a new nickname, a new city), remove the old item's id and add the new one. If the user asks to forget something, remove it.
+- Write each new item as one short English sentence in the third person, under 20 words.
+
+Examples
+Message: "Hey my name is Akshay, u can call me dude. I am a software engineer with 3 years experience"
+→ {"add": ["User's name is Akshay.", "Wants to be called 'dude'.", "Is a software engineer with 3 years of experience."], "remove": []}
+Message: "this side Amit" → {"add": ["User's name is Amit."], "remove": []}
+Message: "hi dost how r u" → {"add": [], "remove": []}
+Message: "u can call me buddy" (memory has [m1] Wants to be called 'dude'.) → {"add": ["Wants to be called 'buddy'."], "remove": ["m1"]}
+
+Reply with JSON only: {"add": [string], "remove": [id]}.`;
+
+const NAME = String.raw`([A-Za-z][A-Za-z.'-]{1,29})`;
+const NOT_A_NAME = /^(a|an|the|not|so|very|here|fine|good|ok|okay|going|from|in|at|on|also|just|really|software|developer|engineer|student|working|trying|new|back|tired|busy|sorry|hungry|happy)$/i;
+
+/** "my name is X", "this side X", "mera naam X", "call me X", "mujhe X bulao": captured without a model. */
+export function explicitFacts(text: string): string[] {
+  const facts: string[] = [];
+  const name =
+    text.match(new RegExp(String.raw`\b(?:my name is|my name's|myself|this side|mera naam|mera name)\s+${NAME}`, 'i'))?.[1] ??
+    text.match(new RegExp(String.raw`\b${NAME}\s+(?:this side|here)\b(?![\s\S]*\?)`, 'i'))?.[1];
+  if (name && !NOT_A_NAME.test(name)) facts.push(`User's name is ${name[0].toUpperCase()}${name.slice(1)}.`);
+  const nick =
+    text.match(new RegExp(String.raw`\b(?:call me|address me as|you can call me|u can call me)\s+${NAME}`, 'i'))?.[1] ??
+    text.match(new RegExp(String.raw`\bmujhe\s+${NAME}\s+(?:naam se\s+)?(?:bulao|bulana|bolo|bolna|kaho)\b`, 'i'))?.[1];
+  if (nick && !NOT_A_NAME.test(nick)) facts.push(`Wants to be called '${nick.toLowerCase()}'.`);
+  return facts;
+}
+
+/** Whether one of these memory sentences already covers the fact (same name / nickname). */
+function mentions(items: string[], fact: string) {
+  const key = fact.match(/(?:name is |called ')([^'.]+)/i)?.[1]?.toLowerCase();
+  return !!key && items.some((s) => s.toLowerCase().includes(key));
+}
+
 export interface MemoryItem {
   id: string;
   content: string;
@@ -97,25 +142,13 @@ export class UserMemoryService {
 
     const res = await this.client.complete({
       requestId: `memory:${userId}`,
-      model: process.env.MEMORY_MODEL || this.routingConfig.classifier.llmModel,
+      // A capable model: a cheap one missed names and confused "hi dost" with a nickname request
+      model: process.env.MEMORY_MODEL || (this.routingConfig.freeMode ? this.routingConfig.classifier.llmModel : 'anthropic/claude-haiku-5.5'),
       maxTokens: 300,
       temperature: 0,
-      jsonMode: true,
       timeoutMs: 15_000,
       messages: [
-        {
-          role: 'system',
-          content:
-            'You maintain the long-term memory an AI assistant keeps about its user across chats. Read the user\'s new ' +
-            'message and decide what to change. Remember only lasting facts and preferences that will matter in future ' +
-            'chats: the name or nickname they want to be called, how they like answers (language, tone, length), their ' +
-            'profession, studies, location, projects, goals, and important people. Do not store one-off task details, ' +
-            'questions, opinions about the current answer, passwords, OTPs, card or bank numbers, or health details ' +
-            'unless the user explicitly asks you to remember them. If the user asks to forget something, or a new fact ' +
-            'replaces an old one, remove the old item. Write each new item as one short sentence in English, third ' +
-            'person, under 20 words (e.g. "Wants to be called \'buddy\'."). Reply with JSON only: ' +
-            '{"add": [string], "remove": [id]}. Use empty arrays when nothing should change.',
-        },
+        { role: 'system', content: MEMORY_GUIDE },
         {
           role: 'user',
           content:
@@ -125,16 +158,19 @@ export class UserMemoryService {
       ],
     });
 
-    const parsed = JSON.parse(res.content.replace(/^```(json)?|```$/g, '').trim());
+    const json = res.content.slice(res.content.indexOf('{'), res.content.lastIndexOf('}') + 1);
+    const parsed = JSON.parse(json || '{}');
     const remove: string[] = Array.isArray(parsed.remove)
       ? parsed.remove.filter((id: unknown) => typeof id === 'string' && existing.some((m) => m.id === id))
       : [];
-    const add: string[] = Array.isArray(parsed.add)
-      ? parsed.add
-          .filter((s: unknown): s is string => typeof s === 'string' && s.trim().length > 2)
-          .map((s: string) => s.trim().slice(0, MAX_LENGTH))
-          .filter((s: string) => !existing.some((m) => m.content.toLowerCase() === s.toLowerCase()))
+    const fromModel: string[] = Array.isArray(parsed.add)
+      ? parsed.add.filter((s: unknown): s is string => typeof s === 'string' && s.trim().length > 2)
       : [];
+    // Safety net: an explicit "my name is X" / "this side X" / "call me X" is never lost
+    const add = [...fromModel, ...explicitFacts(userText).filter((f) => !mentions([...fromModel, ...existing.map((m) => m.content)], f))]
+      .map((s: string) => s.trim().slice(0, MAX_LENGTH))
+      .filter((s: string, i, all) => all.findIndex((x) => x.toLowerCase() === s.toLowerCase()) === i)
+      .filter((s: string) => !existing.some((m) => m.content.toLowerCase() === s.toLowerCase()));
 
     if (remove.length) await this.prisma.userMemory.deleteMany({ where: { userId, id: { in: remove } } });
     const room = MAX_MEMORIES - (existing.length - remove.length);

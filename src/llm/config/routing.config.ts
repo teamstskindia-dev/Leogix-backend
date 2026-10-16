@@ -46,6 +46,8 @@ export interface RoutingConfig {
   requestTimeoutMs: number;
   // Streaming: max silence (no thinking, no text) before switching to the next candidate
   streamIdleTimeoutMs: number;
+  // A free model that hasn't sent its first token by then is skipped for the paid backup
+  freeFirstTokenTimeoutMs: number;
   maxRetriesSameModel: number; // transient errors only (429 / 5xx / timeout)
   maxFallbacks: number; // switch to the next candidate
   retryBackoffMs: number;
@@ -158,6 +160,7 @@ export function loadRoutingConfig(env: Record<string, string | undefined> = proc
     stalePricingSafetyFactor: num(env.ROUTER_STALE_PRICING_FACTOR, 1.25),
     requestTimeoutMs: num(env.ROUTER_REQUEST_TIMEOUT_MS, 90_000),
     streamIdleTimeoutMs: num(env.ROUTER_STREAM_IDLE_TIMEOUT_MS, 25_000),
+    freeFirstTokenTimeoutMs: num(env.ROUTER_FREE_FIRST_TOKEN_TIMEOUT_MS, 6_000),
     maxRetriesSameModel: num(env.ROUTER_MAX_RETRIES, 1),
     // Free models are flaky/rate-limited, so allow one more hop there (they cost nothing)
     maxFallbacks: num(env.ROUTER_MAX_FALLBACKS, freeMode ? 2 : 1),

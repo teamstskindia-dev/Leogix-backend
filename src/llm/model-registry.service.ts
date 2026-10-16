@@ -126,7 +126,8 @@ export class ModelRegistryService implements OnModuleInit {
 
   /** Temporarily take a model out of routing after it was rate-limited or unavailable. */
   markUnhealthy(id: string, reason: string) {
-    const ms = this.config.unhealthyCooldownMs;
+    // Free endpoints that are busy usually stay busy for a while: rest them longer
+    const ms = this.config.unhealthyCooldownMs * (id.endsWith(':free') ? 5 : 1);
     if (ms <= 0) return;
     this.cooldownUntil.set(id, this.now() + ms);
     this.logger.warn(`Cooling down ${id} for ${Math.round(ms / 1000)}s (${reason})`);
