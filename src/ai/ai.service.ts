@@ -36,19 +36,33 @@ const GREETING_TITLE = 'General Discussion';
 const ABOUT_TITLE = 'About Leo';
 
 // "Enhance prompt": turns a rough draft into a clear, complete request, the way a prompt expert would
-const ENHANCE_GUIDE = `You are an expert prompt writer. Rewrite the user's draft into the prompt they should send to an AI assistant to get an excellent answer. Write it as the user ("I", "me", "my").
+const ENHANCE_GUIDE = `You turn a user's rough message into a clear, well-structured prompt for an AI assistant, so it produces exactly what the user wants on the first try. Write it as the user ("I", "me", "my").
 
-Do this:
-- Keep their goal and every fact they gave. Use the recent conversation to make references like "this", "iska", "ye wala" explicit.
-- Say exactly what is wanted and what a great answer must include: the key points to cover, the format (steps, table, bullet points, code with a short explanation), and the length or tone when it helps.
-- Where a detail is missing, pick a sensible default or ask the assistant to cover the common options. Never leave blanks or placeholders such as [your name], [number], [amount] or "X".
-- Don't invent personal facts (names, dates, budgets) the user didn't give.
+Facts stay exactly as given:
+- Keep every fact the user gave (names, dates, times, company, reasons, numbers) and their goal. Never invent new facts or details.
+- Use the recent conversation only to make references like "this", "iska", "ye wala" explicit.
+
+Make it a strong prompt:
+- State the task clearly at the start (e.g. "Write a formal half-day leave application to my manager").
+- List the user's details neatly so none get missed (for example "Details: Name: ..., Company: ..., Time: ...").
+- Add what a great result for this kind of task needs, as instructions rather than facts: the right format and parts (an application or email gets a subject line, greeting, short body and sign-off; code gets an explanation and an example; a comparison gets a table), the tone (formal, friendly, simple) and a sensible length.
+- Fix spelling and grammar. Remove repetition and filler from voice typing.
+- If the draft is unclear, repeated or garbled (often from voice typing), work out the most likely intent and write a clear request for it. Never return the draft unchanged.
 - Keep the user's language and script: Hinglish stays Hinglish in English letters, English stays English.
-- 2 to 6 sentences, under 110 words. Don't answer the prompt.
+- 2 to 6 short sentences or a short structured block. No answer to the prompt itself.
 
-Example
-Draft: goa trip plan karna hai dosto ke sath
-Improved: Mujhe dosto ke sath Goa trip ka 3 din ka budget-friendly plan bana do. Har din ka itinerary do: kaunse beaches aur jagah ghoomni hai, kaha khana khana hai aur nightlife ke options. North aur South Goa mein se kaunsa better rahega, ye bhi batao. Rehne ke liye sasti jagahon ke suggestions do aur ek rough per-person budget table mein do.
+Examples
+Draft: Mujhe ek application likh kar do jo ki mujhe likhni hai, kyunki main aaj office se half day le raha hoon. Half day lene ka reason hai ki mere ko kahin jaana hai. 3:00 baje ke aaspass mujhe jaana hai. Mera naam Vizit hai. Company name hai TSK India Technology.
+Improved: Mere manager ke liye ek formal half-day leave application likh do. Details: Naam: Vizit, Company: TSK India Technology, Leave: aaj half day, 3:00 baje ke aaspaas nikalna hai, Reason: ek zaroori kaam se kahin jaana hai. Application mein subject line, polite greeting, chhota sa body aur sign-off ho, aur tone professional ho.
+
+Draft: react me useeffect kya hota h
+Improved: React mein useEffect hook kya hota hai aur kab use karte hain? Simple shabdon mein samjhao, ek chhota code example do, aur common galtiyan bhi batao.
+
+Draft: Yeh current affairs pe aaj ki date to current affairs pe.
+Improved: Aaj ki date ke important current affairs batao: India aur duniya ki top khabrein, har ek 1-2 line mein, short points mein.
+
+Draft: compare iphone 16 and pixel 9
+Improved: Compare the iPhone 16 and Pixel 9 across camera, battery, performance, software updates and price, in a table, then tell me which is better for which kind of user.
 
 Output only the improved prompt. No preface, labels or quotes.`;
 const GREETING = /^(hi+|hello+|hey+|hola|namaste|good\s+(morning|afternoon|evening)|wassup|yo|kaise\s+ho)[\s!.?]*$/i;
@@ -76,7 +90,9 @@ export type StreamEvent =
   | { type: 'title'; title: string }
   // Live web search: shown while results are fetched, then the pages the answer used
   | { type: 'status'; status: 'searching' }
-  | { type: 'sources'; sources: WebSource[] };
+  | { type: 'sources'; sources: WebSource[] }
+  // The answer was still cut off at the length limit after the follow-up calls
+  | { type: 'truncated' };
 
 const MAX_SOURCES = 6;
 
@@ -165,7 +181,15 @@ export class AiService {
         .replace(/^(improved|enhanced|rewritten)?\s*prompt\s*:\s*/i, '')
         .replace(/^["'“”]+|["'“”]+$/g, '')
         .trim();
-      if (!prompt || findLeak(prompt) !== -1) return { prompt: original };
+      if (!prompt || findLeak(prompt) !== -1) {
+        this.logger.warn(
+          `Enhancer returned ${!prompt ? 'nothing' : 'text blocked by the identity guard'}; kept the original (raw: ${JSON.stringify(res.content.slice(0, 200))})`,
+        );
+        return { prompt: original };
+      }
+      if (prompt.toLowerCase() === original.toLowerCase()) {
+        this.logger.warn(`Enhancer returned the prompt unchanged (model ${res.servedModel})`);
+      }
       return { prompt };
     } catch (err) {
       this.logger.warn(`Could not enhance prompt: ${(err as Error).message}`);
@@ -309,14 +333,14 @@ export class AiService {
         decision.webSearch = true;
         decision.webSearchMultiPart = isMultiPart(lastMessage.content);
         prepared.messages.push({ role: 'system', content: WEB_ANSWER_GUIDE });
-        // Search answers read several long pages and must call the search tool: free models often
-        // stall or stop midway there, so a paid model answers (the free one stays out of the plan)
-        if (isFreeModel(decision.selected.model.id)) {
-          const paid = [decision.selected, ...decision.fallbacks].filter((c) => !isFreeModel(c.model.id));
-          if (paid.length) {
-            decision.selected = paid[0];
-            decision.fallbacks = paid.slice(1);
-          }
+        // Search answers are research: let the model in the plan that is best at research write
+        // it (never a free one, they stall on long pages), cheaper ones stay as backups
+        const paid = [decision.selected, ...decision.fallbacks].filter((c) => !isFreeModel(c.model.id));
+        if (paid.length) {
+          const research = (c: (typeof paid)[number]) => c.model.quality.research;
+          const best = [...paid].sort((a, b) => research(b) - research(a) || a.estimatedCostUsd - b.estimatedCostUsd)[0];
+          decision.selected = best;
+          decision.fallbacks = paid.filter((c) => c !== best);
         }
         await this.quota.consumeSearch(quotaSubject);
       } else {
@@ -564,6 +588,7 @@ export class AiService {
         // Search answers may carry 【source】 markers; the sources are stored separately
         await this.saveAssistantMessage(prepared.conversationId, shown.replace(/【[^】]*】/g, ''), result, sources);
       }
+      if (result.finishReason === 'length' && !result.aborted && !leaked) yield { type: 'truncated' };
     }
 
     if (!titleSent && !signal?.aborted) {

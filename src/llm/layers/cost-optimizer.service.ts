@@ -1,5 +1,8 @@
 import { Inject, Injectable } from '@nestjs/common';
-import { isFreeModel, ROUTING_CONFIG, type RoutingConfig } from '../config/routing.config.js';
+import { isFreeModel, ROUTING_CONFIG, type RoutingConfig, type RoutingStrategy } from '../config/routing.config.js';
+
+// balanced strategy: how much more than the cheapest good-enough model a better one may cost
+const BALANCED_FACTOR = 3;
 import type { CandidateModel, LatencyClass, PromptClassification, UserTier } from '../llm.types.js';
 import { reasoningEffortFor } from './version-selector.service.js';
 
@@ -53,17 +56,23 @@ export class CostOptimizerService {
   }
 
   /** Cheapest first; near-ties broken by quality, then reliability, then latency. */
-  private rank(pool: CandidateModel[], preferQuality = false): CandidateModel[] {
+  private rank(pool: CandidateModel[], strategy: RoutingStrategy = 'cheapest'): CandidateModel[] {
     const better = (a: CandidateModel, b: CandidateModel) =>
       b.taskQuality - a.taskQuality ||
       b.model.reliability - a.model.reliability ||
       LATENCY_RANK[a.model.latency] - LATENCY_RANK[b.model.latency] ||
       a.estimatedCostUsd - b.estimatedCostUsd;
-    // Pro: the best model the budget allows (ties go to the cheaper one)
-    if (preferQuality) return withPaidBackup([...pool].sort(better));
+    // best: the strongest model the budget allows (ties go to the cheaper one)
+    if (strategy === 'best') return withPaidBackup([...pool].sort(better));
     const byCost = [...pool].sort((a, b) => a.estimatedCostUsd - b.estimatedCostUsd);
     if (byCost.length === 0) return byCost;
     const cheapest = byCost[0].estimatedCostUsd;
+    // balanced: the strongest model costing at most BALANCED_FACTOR x the cheapest good-enough one
+    if (strategy === 'balanced') {
+      const ceiling = Math.max(cheapest * BALANCED_FACTOR, cheapest + 0.0002);
+      const near = byCost.filter((c) => c.estimatedCostUsd <= ceiling + 1e-12).sort(better);
+      return withPaidBackup([...near, ...byCost.filter((c) => !near.includes(c))]);
+    }
     const near = byCost.filter((c) => c.estimatedCostUsd <= cheapest * NEAR_CHEAPEST + 1e-9).sort(better);
     const rest = byCost.filter((c) => !near.includes(c));
     return withPaidBackup([...near, ...rest]);
@@ -74,7 +83,8 @@ export class CostOptimizerService {
     // Thinking models also get a reasoning allowance, since their thinking counts against max_tokens.
     // (It's only a ceiling: billing counts the tokens actually written, so a roomy floor costs
     // nothing extra but stops plans, lists and news summaries from being cut mid-sentence.)
-    const answer = Math.max(2048, Math.ceil(c.estimatedOutputTokens * 4));
+    // (4096: long Hinglish/Hindi answers with tables use far more tokens than the estimate suggests)
+    const answer = Math.max(4096, Math.ceil(c.estimatedOutputTokens * 4));
     const thinking = candidate.model.reasoning ? this.config.reasoningTokenBudget[reasoningEffortFor(c)] : 0;
     const cap = this.config.maxOutputTokensCap * (candidate.model.reasoning ? 2 : 1);
     return Math.min(answer + thinking, cap, candidate.model.maxOutputTokens);
@@ -91,7 +101,7 @@ export class CostOptimizerService {
     const qualified = candidates.filter((x) => x.taskQuality >= minQuality);
     const affordableQualified = this.rank(
       qualified.filter((x) => x.estimatedCostUsd <= budgetUsd),
-      this.config.userTiers[userTier].preferQuality && !pinned,
+      pinned ? 'cheapest' : this.config.userTiers[userTier].strategy,
     );
 
     if (affordableQualified.length > 0) {
@@ -131,10 +141,8 @@ export class CostOptimizerService {
       budgetUsd,
       minQuality,
       withinPolicy: false,
-      notice:
-        qualified.length > 0
-          ? 'This request would benefit from a more capable model than your plan includes, so it was answered with the best model available to you.'
-          : 'Answered with the best available model; results may be less accurate for this kind of request.',
+      // No user-facing notice: the answer simply comes from the best model available. Why it was
+      // chosen stays in the logs (selectionReason / withinPolicy=false).
       reason: `${c.taskType}/${c.complexity}: no candidate met quality ${minQuality} within $${budgetUsd}; policy best_affordable_with_notice chose quality ${selected.taskQuality}`,
     };
   }

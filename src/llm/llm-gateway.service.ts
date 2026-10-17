@@ -41,6 +41,25 @@ export class GenerationError extends Error {
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
+const sum = (a?: number, b?: number) => (a === undefined ? b : b === undefined ? a : a + b);
+const addUsage = (a: UsageRecord, b: UsageRecord): UsageRecord => ({
+  inputTokens: sum(a.inputTokens, b.inputTokens),
+  outputTokens: sum(a.outputTokens, b.outputTokens),
+  providerCostUsd: sum(a.providerCostUsd, b.providerCostUsd),
+});
+
+const CONTINUE_PROMPT =
+  'Your previous reply was cut off by the length limit. Continue it from the exact point where it stopped: ' +
+  'no greeting, no recap, and do not repeat anything already written. If it stopped mid-sentence, mid-list ' +
+  'or mid-table, finish that first, in the same language and format.';
+
+interface Continuation {
+  content: string;
+  finishReason: string | null;
+  usage: UsageRecord;
+  aborted: boolean;
+}
+
 /**
  * Executes a routing decision. Normal path = one call to the selected model.
  * Extra calls happen only on provider errors or hard validation failures, bounded by
@@ -238,7 +257,23 @@ export class LlmGatewayService {
               content += ev.content;
               yield { type: 'delta', content: ev.content };
             } else {
-              const validation = validateResponse(content, ev.finishReason, decision.classification);
+              let { finishReason, usage } = ev;
+              let aborted = false;
+              // Hit max_tokens mid-answer: the same model carries on, streamed into the same reply
+              clearTimeout(idleTimer);
+              for (let n = 0; finishReason === 'length' && content && !aborted && n < this.config.maxContinuations; n++) {
+                this.logger.warn(`[${decision.requestId}] ${candidate.model.id} hit max_tokens; continuing (${n + 1}/${this.config.maxContinuations})`);
+                const more = yield* this.continueAnswer(decision, candidate, messages, content, opts);
+                content += more.content;
+                usage = addUsage(usage, more.usage);
+                finishReason = more.finishReason;
+                aborted = more.aborted;
+                if (!more.content) break; // the follow-up failed or added nothing: don't keep asking
+              }
+              if (finishReason === 'length' && !aborted) {
+                this.logger.warn(`[${decision.requestId}] ${candidate.model.id} answer still cut off at max_tokens`);
+              }
+              const validation = validateResponse(content, finishReason, decision.classification);
               if (validation.outcome === 'empty') {
                 lastError = new OpenRouterError('unknown', 'Model returned an empty response');
                 break;
@@ -249,14 +284,14 @@ export class LlmGatewayService {
                   content,
                   candidate,
                   servedModel: ev.servedModel,
-                  finishReason: ev.finishReason,
-                  usage: ev.usage,
-                  ...this.actualCost(candidate, ev.usage),
+                  finishReason,
+                  usage,
+                  ...this.actualCost(candidate, usage),
                   latencyMs: Date.now() - startedAt,
-                  validation: validation.outcome,
+                  validation: aborted ? 'skipped' : validation.outcome,
                   retryCount,
                   fallbackCount: i,
-                  aborted: false,
+                  aborted,
                 },
               };
               return;
@@ -303,5 +338,59 @@ export class LlmGatewayService {
       }
     }
     throw new GenerationError(lastError, retryCount, plan.length - 1, plan[plan.length - 1].model.id);
+  }
+
+  /**
+   * One follow-up call after a reply was cut off at max_tokens: streams the rest as deltas.
+   * Never throws: the user already has part of the answer, so on failure we keep what we have.
+   */
+  private async *continueAnswer(
+    decision: RoutingDecision,
+    candidate: CandidateModel,
+    messages: ChatMessageParam[],
+    sofar: string,
+    opts: { temperature?: number; signal?: AbortSignal },
+  ): AsyncGenerator<GatewayEvent, Continuation> {
+    const idle = new AbortController();
+    const signal = opts.signal ? AbortSignal.any([opts.signal, idle.signal]) : idle.signal;
+    let idleTimer: ReturnType<typeof setTimeout> | undefined;
+    const armWatchdog = () => {
+      clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => idle.abort(), this.config.streamIdleTimeoutMs);
+    };
+    const base = this.params(
+      decision,
+      candidate,
+      [...messages, { role: 'assistant', content: sofar }, { role: 'user', content: CONTINUE_PROMPT }],
+      opts.temperature,
+      signal,
+    );
+    // The answer is already planned and researched: think briefly and don't search again
+    const params: ChatParams = {
+      ...base,
+      webSearch: undefined,
+      reasoningEffort: base.reasoningEffort && base.reasoningEffort !== 'none' ? 'low' : base.reasoningEffort,
+    };
+
+    let content = '';
+    armWatchdog();
+    try {
+      for await (const ev of this.client.stream(params)) {
+        armWatchdog();
+        if (ev.type === 'delta') {
+          content += ev.content;
+          yield { type: 'delta', content: ev.content };
+        } else if (ev.type === 'done') {
+          return { content, finishReason: ev.finishReason, usage: ev.usage, aborted: false };
+        }
+      }
+    } catch (e) {
+      const err = OpenRouterClient.toError(e, opts.signal);
+      if (err.kind === 'aborted' && opts.signal?.aborted) return { content, finishReason: null, usage: {}, aborted: true };
+      this.logger.warn(`[${decision.requestId}] continuation failed: ${err.kind} ${err.message}`);
+    } finally {
+      clearTimeout(idleTimer);
+    }
+    return { content, finishReason: 'length', usage: {}, aborted: false };
   }
 }

@@ -67,9 +67,13 @@ export function isMultiPart(text: string): boolean {
 }
 
 /** Extra instructions when the model gets web results. */
-export const WEB_ANSWER_GUIDE =
-  'This message needs current information: use web search before answering. If it asks about several things ' +
-  '(e.g. the latest versions of two frameworks), search for each one separately and answer every part. ' +
-  'Base the answer on the results, lead with the most recent facts and give dates or version numbers. ' +
-  "If a part isn't covered by the results, say so for that part and give what you know, marked as possibly outdated. " +
-  "Don't paste URLs or bracketed source markers into the text: the sources are shown to the user separately.";
+export const WEB_ANSWER_GUIDE = `This message needs current information, so use the web search results.
+- If it asks about several things (e.g. the latest versions of two frameworks), search for each one and answer every part.
+- Read the results carefully and write a well-analysed answer, like a good research assistant:
+  1. Start with the direct answer in one or two sentences.
+  2. Then the key facts, each with its date, number or version, newest first. Group related points under short headings when there is a lot.
+  3. When comparing things, add a small table.
+  4. End with a short "what this means" line when it helps the user decide or understand.
+- Prefer official and reputable sources; if sources disagree, say so briefly.
+- If a part isn't covered by the results, say so for that part and give what you know, marked as possibly outdated.
+- Don't paste URLs or bracketed source markers into the text: the sources are shown to the user separately.`;

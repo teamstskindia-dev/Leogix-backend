@@ -88,3 +88,14 @@ export class EnhancePromptDto {
   @Type(() => ChatMessageDto)
   history?: ChatMessageDto[];
 }
+
+export class TranscribeDto {
+  // Base64 audio clip recorded in the browser
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(3_400_000)
+  audio!: string;
+
+  @IsIn(['wav', 'mp3', 'ogg', 'flac', 'm4a'])
+  format!: string;
+}

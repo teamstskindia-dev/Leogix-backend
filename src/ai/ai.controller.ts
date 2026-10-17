@@ -18,7 +18,8 @@ import {
 } from '@nestjs/common';
 import type { Response } from 'express';
 import { AiService } from './ai.service.js';
-import { ChatRequestDto, EnhancePromptDto } from './dto/chat.dto.js';
+import { ChatRequestDto, EnhancePromptDto, TranscribeDto } from './dto/chat.dto.js';
+import { TranscribeService } from './transcribe.service.js';
 import { Throttle } from '@nestjs/throttler';
 import { JwtAuthGuard, OptionalJwtAuthGuard } from '../auth/jwt-auth.guard.js';
 import type { AuthenticatedRequest } from '../auth/authenticated-request.js';
@@ -31,7 +32,17 @@ export class AiController {
     private readonly aiService: AiService,
     private readonly tracker: UsageTrackerService,
     private readonly userMemory: UserMemoryService,
+    private readonly transcriber: TranscribeService,
   ) {}
+
+  // Voice typing: a recorded clip comes back as text for the input box
+  @UseGuards(OptionalJwtAuthGuard)
+  @Throttle({ short: { limit: 2, ttl: 1000 }, medium: { limit: 12, ttl: 60_000 }, long: { limit: 120, ttl: 60 * 60_000 } })
+  @Post('transcribe')
+  @HttpCode(200)
+  async transcribe(@Body() dto: TranscribeDto) {
+    return await this.transcriber.transcribe(dto.audio, dto.format);
+  }
 
   // What Leo remembers about the user across chats (Settings > Memory)
   @UseGuards(JwtAuthGuard)
@@ -144,6 +155,8 @@ export class AiController {
           send({ status: event.status });
         } else if (event.type === 'sources') {
           send({ sources: event.sources });
+        } else if (event.type === 'truncated') {
+          send({ truncated: true });
         } else {
           send({ chunk: event.content });
         }

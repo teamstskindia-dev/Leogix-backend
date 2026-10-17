@@ -74,8 +74,9 @@ describe('Layer 3: VersionSelectorService', () => {
     expect(lowPro.candidates.some((x) => x.model.tier === 'standard')).toBe(true);
     expect(lowPro.candidates.some((x) => x.model.tier === 'premium')).toBe(false);
 
+    // Testing phase: guests may use standard models, never premium
     const highGuest = versions.select(baseClassification({ complexity: 'high' }), all, registry.getModels(), 'guest');
-    expect(highGuest.candidates.every((x) => x.model.tier === 'economy')).toBe(true);
+    expect(highGuest.candidates.some((x) => x.model.tier === 'premium')).toBe(false);
 
     const highPro = versions.select(baseClassification({ complexity: 'high' }), all, registry.getModels(), 'pro');
     expect(highPro.candidates.some((x) => x.model.tier === 'premium')).toBe(true);
@@ -99,7 +100,7 @@ describe('Layer 3: VersionSelectorService', () => {
 
 describe('Layer 4: CostOptimizerService', () => {
   it('picks the cheapest model that meets the quality bar, not just the cheapest model', async () => {
-    const stack = makeRoutingStack({ ROUTER_PRO_PREFER_QUALITY: 'false' });
+    const stack = makeRoutingStack({ ROUTER_STRATEGY_PRO: 'cheapest' });
     const decision = await route(stack, RACE_PROMPT, 'pro');
     expect(decision.selected.taskQuality).toBeGreaterThanOrEqual(decision.minQuality);
     const cheaperButWeak = decision.candidates.length; // ranked list contains only qualified models
@@ -120,12 +121,14 @@ describe('Layer 4: CostOptimizerService', () => {
     expect(hard.minQuality).toBeGreaterThan(simple.minQuality);
   });
 
-  it('never exceeds the budget: falls back to the best affordable model with a notice', async () => {
+  it('never exceeds the budget: falls back to the best affordable model, quietly', async () => {
     // Cheap economy models fit this budget, but none of the ones good enough for the task do
     const stack = makeRoutingStack({ ROUTER_BUDGET_FREE_USD: '0.003' });
     const decision = await route(stack, RACE_PROMPT, 'free');
     expect(decision.withinPolicy).toBe(false);
-    expect(decision.notice).toBeTruthy();
+    // Users don't see a "less accurate" warning; the reason is only logged
+    expect(decision.notice).toBeUndefined();
+    expect(decision.reason).toMatch(/best_affordable/);
     expect(decision.selected.estimatedCostUsd).toBeLessThanOrEqual(0.003);
     expect(decision.selected.taskQuality).toBeLessThan(decision.minQuality);
   });
@@ -318,7 +321,7 @@ describe('Free models in paid mode', () => {
   const isFree = (id: string) => id.endsWith(':free');
 
   it('answers simple requests with a free model, with a paid model as the first backup', async () => {
-    const stack = makeRoutingStack({ ROUTER_USE_FREE_MODELS: 'true' }, both);
+    const stack = makeRoutingStack({ ROUTER_USE_FREE_MODELS: 'true', ROUTER_STRATEGY_GUEST: 'cheapest' }, both);
     const decision = await route(stack, 'hi', 'guest');
     expect(isFree(decision.selected.model.id)).toBe(true);
     expect(decision.selected.estimatedCostUsd).toBe(0);
