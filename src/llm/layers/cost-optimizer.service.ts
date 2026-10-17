@@ -140,10 +140,8 @@ export class CostOptimizerService {
       budgetUsd,
       minQuality,
       withinPolicy: false,
-      notice:
-        qualified.length > 0
-          ? 'This request would benefit from a more capable model than your plan includes, so it was answered with the best model available to you.'
-          : 'Answered with the best available model; results may be less accurate for this kind of request.',
+      // No user-facing notice: the answer simply comes from the best model available. Why it was
+      // chosen stays in the logs (selectionReason / withinPolicy=false).
       reason: `${c.taskType}/${c.complexity}: no candidate met quality ${minQuality} within $${budgetUsd}; policy best_affordable_with_notice chose quality ${selected.taskQuality}`,
     };
   }

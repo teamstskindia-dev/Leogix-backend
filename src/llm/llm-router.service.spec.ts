@@ -121,12 +121,14 @@ describe('Layer 4: CostOptimizerService', () => {
     expect(hard.minQuality).toBeGreaterThan(simple.minQuality);
   });
 
-  it('never exceeds the budget: falls back to the best affordable model with a notice', async () => {
+  it('never exceeds the budget: falls back to the best affordable model, quietly', async () => {
     // Cheap economy models fit this budget, but none of the ones good enough for the task do
     const stack = makeRoutingStack({ ROUTER_BUDGET_FREE_USD: '0.003' });
     const decision = await route(stack, RACE_PROMPT, 'free');
     expect(decision.withinPolicy).toBe(false);
-    expect(decision.notice).toBeTruthy();
+    // Users don't see a "less accurate" warning; the reason is only logged
+    expect(decision.notice).toBeUndefined();
+    expect(decision.reason).toMatch(/best_affordable/);
     expect(decision.selected.estimatedCostUsd).toBeLessThanOrEqual(0.003);
     expect(decision.selected.taskQuality).toBeLessThan(decision.minQuality);
   });
