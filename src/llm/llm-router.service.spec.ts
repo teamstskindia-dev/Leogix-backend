@@ -67,8 +67,12 @@ describe('Layer 3: VersionSelectorService', () => {
   it('caps the tier by complexity and by the user plan', () => {
     const { versions, registry } = makeRoutingStack();
     const all = ['gpt-oss', 'qwen', 'gemini', 'claude', 'deepseek', 'gpt', 'kimi'];
-    const low = versions.select(baseClassification(), all, registry.getModels(), 'pro');
+    const low = versions.select(baseClassification(), all, registry.getModels(), 'free');
     expect(low.candidates.every((x) => x.model.tier === 'economy')).toBe(true);
+    // Pro gets one level up: simple requests may use standard models, never premium
+    const lowPro = versions.select(baseClassification(), all, registry.getModels(), 'pro');
+    expect(lowPro.candidates.some((x) => x.model.tier === 'standard')).toBe(true);
+    expect(lowPro.candidates.some((x) => x.model.tier === 'premium')).toBe(false);
 
     const highGuest = versions.select(baseClassification({ complexity: 'high' }), all, registry.getModels(), 'guest');
     expect(highGuest.candidates.every((x) => x.model.tier === 'economy')).toBe(true);
@@ -95,7 +99,7 @@ describe('Layer 3: VersionSelectorService', () => {
 
 describe('Layer 4: CostOptimizerService', () => {
   it('picks the cheapest model that meets the quality bar, not just the cheapest model', async () => {
-    const stack = makeRoutingStack();
+    const stack = makeRoutingStack({ ROUTER_PRO_PREFER_QUALITY: 'false' });
     const decision = await route(stack, RACE_PROMPT, 'pro');
     expect(decision.selected.taskQuality).toBeGreaterThanOrEqual(decision.minQuality);
     const cheaperButWeak = decision.candidates.length; // ranked list contains only qualified models
@@ -314,7 +318,7 @@ describe('Free models in paid mode', () => {
   const isFree = (id: string) => id.endsWith(':free');
 
   it('answers simple requests with a free model, with a paid model as the first backup', async () => {
-    const stack = makeRoutingStack({}, both);
+    const stack = makeRoutingStack({ ROUTER_USE_FREE_MODELS: 'true' }, both);
     const decision = await route(stack, 'hi', 'guest');
     expect(isFree(decision.selected.model.id)).toBe(true);
     expect(decision.selected.estimatedCostUsd).toBe(0);
@@ -322,7 +326,7 @@ describe('Free models in paid mode', () => {
   });
 
   it('uses paid models for harder requests', async () => {
-    const stack = makeRoutingStack({}, both);
+    const stack = makeRoutingStack({ ROUTER_USE_FREE_MODELS: 'true' }, both);
     const decision = await route(stack, RACE_PROMPT, 'pro');
     expect(isFree(decision.selected.model.id)).toBe(false);
     expect(decision.candidates.some((c) => isFree(c.model.id))).toBe(false);
@@ -337,8 +341,19 @@ describe('Free models in paid mode', () => {
     expect(chosen.size).toBeGreaterThan(1);
   });
 
-  it('can be turned off', async () => {
-    const stack = makeRoutingStack({ ROUTER_USE_FREE_MODELS: 'false' }, both);
+  it('is off by default, and then free models are never chosen', async () => {
+    const stack = makeRoutingStack({}, both);
     expect(stack.config.freeModels.enabled).toBe(false);
+    const decision = await route(stack, 'hi', 'guest');
+    expect(decision.candidates.some((c) => isFree(c.model.id))).toBe(false);
+  });
+
+  it('gives Pro users the best model within budget, not the cheapest', async () => {
+    const stack = makeRoutingStack({}, MODEL_CATALOG);
+    const pro = await route(stack, RACE_PROMPT, 'pro');
+    const free = await route(stack, RACE_PROMPT, 'free');
+    expect(pro.selected.taskQuality).toBeGreaterThanOrEqual(free.selected.taskQuality);
+    expect(pro.selected.model.tier).toBe('premium');
+    expect(pro.withinPolicy).toBe(true);
   });
 });

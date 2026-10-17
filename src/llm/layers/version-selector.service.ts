@@ -16,8 +16,9 @@ export function reasoningEffortFor(c: PromptClassification): ReasoningEffort {
   if (c.taskType === 'casual') return 'none';
   // Simple, non-reasoning questions: answer directly instead of thinking first (much faster)
   if (c.complexity === 'low' && !c.reasoningRequired) return 'none';
-  if (c.complexity === 'high') return c.reasoningRequired ? 'high' : 'medium';
-  if (c.complexity === 'medium' && c.reasoningRequired) return 'medium';
+  // Harder requests get real thinking time, like Claude / ChatGPT
+  if (c.complexity === 'high') return 'high';
+  if (c.complexity === 'medium') return 'medium';
   return 'low';
 }
 
@@ -42,6 +43,8 @@ export class VersionSelectorService {
     if (pinned) return planMax;
     let rank = TIER_RANK[this.config.complexityTierCeiling[c.complexity]];
     if (c.accuracyRequirement === 'high') rank = Math.min(rank + 1, TIER_RANK.premium);
+    // Pro: one level up (simple requests may use standard models, harder ones premium)
+    if (userTier === 'pro') rank = Math.min(rank + 1, TIER_RANK.premium);
     rank = Math.min(rank, TIER_RANK[planMax]);
     return (Object.keys(TIER_RANK) as ModelTier[]).find((t) => TIER_RANK[t] === rank)!;
   }
@@ -83,7 +86,9 @@ export class VersionSelectorService {
       else if (neededContext > model.contextWindow) reason = `context ${model.contextWindow} < needed ${Math.ceil(neededContext)}`;
       else if (c.responseFormat === 'json' && !model.supportsJson) reason = 'no JSON support';
       else if (c.multimodalRequired && !model.multimodal) reason = 'no multimodal support';
-      else if (isFreeModel(model.id) && this.config.freeModels.enabled && !pinnedModelId && COMPLEXITY_RANK[c.complexity] > COMPLEXITY_RANK[this.config.freeModels.maxComplexity]) {
+      else if (isFreeModel(model.id) && !this.config.freeMode && !this.config.freeModels.enabled) {
+        reason = 'free models are turned off (ROUTER_USE_FREE_MODELS)';
+      } else if (isFreeModel(model.id) && this.config.freeModels.enabled && !pinnedModelId && COMPLEXITY_RANK[c.complexity] > COMPLEXITY_RANK[this.config.freeModels.maxComplexity]) {
         // Free models are slower and rate-limited: used for simple requests, paid models for harder ones
         reason = `free models only for ${this.config.freeModels.maxComplexity}-complexity requests`;
       }

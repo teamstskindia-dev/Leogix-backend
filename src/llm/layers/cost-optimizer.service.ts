@@ -53,15 +53,17 @@ export class CostOptimizerService {
   }
 
   /** Cheapest first; near-ties broken by quality, then reliability, then latency. */
-  private rank(pool: CandidateModel[]): CandidateModel[] {
-    const byCost = [...pool].sort((a, b) => a.estimatedCostUsd - b.estimatedCostUsd);
-    if (byCost.length === 0) return byCost;
-    const cheapest = byCost[0].estimatedCostUsd;
+  private rank(pool: CandidateModel[], preferQuality = false): CandidateModel[] {
     const better = (a: CandidateModel, b: CandidateModel) =>
       b.taskQuality - a.taskQuality ||
       b.model.reliability - a.model.reliability ||
       LATENCY_RANK[a.model.latency] - LATENCY_RANK[b.model.latency] ||
       a.estimatedCostUsd - b.estimatedCostUsd;
+    // Pro: the best model the budget allows (ties go to the cheaper one)
+    if (preferQuality) return withPaidBackup([...pool].sort(better));
+    const byCost = [...pool].sort((a, b) => a.estimatedCostUsd - b.estimatedCostUsd);
+    if (byCost.length === 0) return byCost;
+    const cheapest = byCost[0].estimatedCostUsd;
     const near = byCost.filter((c) => c.estimatedCostUsd <= cheapest * NEAR_CHEAPEST + 1e-9).sort(better);
     const rest = byCost.filter((c) => !near.includes(c));
     return withPaidBackup([...near, ...rest]);
@@ -87,7 +89,10 @@ export class CostOptimizerService {
     }
 
     const qualified = candidates.filter((x) => x.taskQuality >= minQuality);
-    const affordableQualified = this.rank(qualified.filter((x) => x.estimatedCostUsd <= budgetUsd));
+    const affordableQualified = this.rank(
+      qualified.filter((x) => x.estimatedCostUsd <= budgetUsd),
+      this.config.userTiers[userTier].preferQuality && !pinned,
+    );
 
     if (affordableQualified.length > 0) {
       const [selected, ...fallbacks] = affordableQualified;
