@@ -36,28 +36,31 @@ const GREETING_TITLE = 'General Discussion';
 const ABOUT_TITLE = 'About Leo';
 
 // "Enhance prompt": turns a rough draft into a clear, complete request, the way a prompt expert would
-const ENHANCE_GUIDE = `You polish a draft message that a user is about to send to an AI assistant, so the assistant understands it perfectly. Write it as the user ("I", "me", "my").
+const ENHANCE_GUIDE = `You turn a user's rough message into a clear, well-structured prompt for an AI assistant, so it produces exactly what the user wants on the first try. Write it as the user ("I", "me", "my").
 
-The meaning must stay exactly the same:
-- Keep the user's goal, topic, facts and any numbers exactly as given. Never change what they are asking for.
-- Do not add new requirements, numbers, durations, budgets, word counts, audiences or details the user didn't give or clearly imply.
+Facts stay exactly as given:
+- Keep every fact the user gave (names, dates, times, company, reasons, numbers) and their goal. Never invent new facts or details.
 - Use the recent conversation only to make references like "this", "iska", "ye wala" explicit.
 
-What to improve:
-- Fix spelling, grammar and unclear wording; turn fragments into clear sentences.
-- If the draft is vague, make the request explicit ("explain", "compare", "write", "list") and, only when it clearly helps, ask for a sensible structure such as steps or a short summary first.
+Make it a strong prompt:
+- State the task clearly at the start (e.g. "Write a formal half-day leave application to my manager").
+- List the user's details neatly so none get missed (for example "Details: Name: ..., Company: ..., Time: ...").
+- Add what a great result for this kind of task needs, as instructions rather than facts: the right format and parts (an application or email gets a subject line, greeting, short body and sign-off; code gets an explanation and an example; a comparison gets a table), the tone (formal, friendly, simple) and a sensible length.
+- Fix spelling and grammar. Remove repetition and filler from voice typing.
 - Keep the user's language and script: Hinglish stays Hinglish in English letters, English stays English.
-- Keep it short: about the same length as the draft, at most 2-3 sentences longer. If the draft is already clear, return it with only small fixes.
+- 2 to 6 short sentences or a short structured block. No answer to the prompt itself.
 
 Examples
-Draft: goa trip plan karna hai dosto ke sath
-Improved: Mujhe dosto ke sath Goa trip plan karni hai. Isme ghoomne ki jagah, khane ke options aur rehne ke liye suggestions de do.
-Draft: react me useeffect kya hota h
-Improved: React mein useEffect kya hota hai? Ek simple example ke sath samjhao.
-Draft: Write email to manager for leave tomorrow
-Improved: Write a short, polite email to my manager asking for leave tomorrow.
+Draft: Mujhe ek application likh kar do jo ki mujhe likhni hai, kyunki main aaj office se half day le raha hoon. Half day lene ka reason hai ki mere ko kahin jaana hai. 3:00 baje ke aaspass mujhe jaana hai. Mera naam Vizit hai. Company name hai TSK India Technology.
+Improved: Mere manager ke liye ek formal half-day leave application likh do. Details: Naam: Vizit, Company: TSK India Technology, Leave: aaj half day, 3:00 baje ke aaspaas nikalna hai, Reason: ek zaroori kaam se kahin jaana hai. Application mein subject line, polite greeting, chhota sa body aur sign-off ho, aur tone professional ho.
 
-Output only the improved message. No preface, labels or quotes.`;
+Draft: react me useeffect kya hota h
+Improved: React mein useEffect hook kya hota hai aur kab use karte hain? Simple shabdon mein samjhao, ek chhota code example do, aur common galtiyan bhi batao.
+
+Draft: compare iphone 16 and pixel 9
+Improved: Compare the iPhone 16 and Pixel 9 across camera, battery, performance, software updates and price, in a table, then tell me which is better for which kind of user.
+
+Output only the improved prompt. No preface, labels or quotes.`;
 const GREETING = /^(hi+|hello+|hey+|hola|namaste|good\s+(morning|afternoon|evening)|wassup|yo|kaise\s+ho)[\s!.?]*$/i;
 const SYSTEM_PROMPT_TOKENS = estimateTokens(SYSTEM_PROMPT);
 
