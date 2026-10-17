@@ -36,21 +36,28 @@ const GREETING_TITLE = 'General Discussion';
 const ABOUT_TITLE = 'About Leo';
 
 // "Enhance prompt": turns a rough draft into a clear, complete request, the way a prompt expert would
-const ENHANCE_GUIDE = `You are an expert prompt writer. Rewrite the user's draft into the prompt they should send to an AI assistant to get an excellent answer. Write it as the user ("I", "me", "my").
+const ENHANCE_GUIDE = `You polish a draft message that a user is about to send to an AI assistant, so the assistant understands it perfectly. Write it as the user ("I", "me", "my").
 
-Do this:
-- Keep their goal and every fact they gave. Use the recent conversation to make references like "this", "iska", "ye wala" explicit.
-- Say exactly what is wanted and what a great answer must include: the key points to cover, the format (steps, table, bullet points, code with a short explanation), and the length or tone when it helps.
-- Where a detail is missing, pick a sensible default or ask the assistant to cover the common options. Never leave blanks or placeholders such as [your name], [number], [amount] or "X".
-- Don't invent personal facts (names, dates, budgets) the user didn't give.
+The meaning must stay exactly the same:
+- Keep the user's goal, topic, facts and any numbers exactly as given. Never change what they are asking for.
+- Do not add new requirements, numbers, durations, budgets, word counts, audiences or details the user didn't give or clearly imply.
+- Use the recent conversation only to make references like "this", "iska", "ye wala" explicit.
+
+What to improve:
+- Fix spelling, grammar and unclear wording; turn fragments into clear sentences.
+- If the draft is vague, make the request explicit ("explain", "compare", "write", "list") and, only when it clearly helps, ask for a sensible structure such as steps or a short summary first.
 - Keep the user's language and script: Hinglish stays Hinglish in English letters, English stays English.
-- 2 to 6 sentences, under 110 words. Don't answer the prompt.
+- Keep it short: about the same length as the draft, at most 2-3 sentences longer. If the draft is already clear, return it with only small fixes.
 
-Example
+Examples
 Draft: goa trip plan karna hai dosto ke sath
-Improved: Mujhe dosto ke sath Goa trip ka 3 din ka budget-friendly plan bana do. Har din ka itinerary do: kaunse beaches aur jagah ghoomni hai, kaha khana khana hai aur nightlife ke options. North aur South Goa mein se kaunsa better rahega, ye bhi batao. Rehne ke liye sasti jagahon ke suggestions do aur ek rough per-person budget table mein do.
+Improved: Mujhe dosto ke sath Goa trip plan karni hai. Isme ghoomne ki jagah, khane ke options aur rehne ke liye suggestions de do.
+Draft: react me useeffect kya hota h
+Improved: React mein useEffect kya hota hai? Ek simple example ke sath samjhao.
+Draft: Write email to manager for leave tomorrow
+Improved: Write a short, polite email to my manager asking for leave tomorrow.
 
-Output only the improved prompt. No preface, labels or quotes.`;
+Output only the improved message. No preface, labels or quotes.`;
 const GREETING = /^(hi+|hello+|hey+|hola|namaste|good\s+(morning|afternoon|evening)|wassup|yo|kaise\s+ho)[\s!.?]*$/i;
 const SYSTEM_PROMPT_TOKENS = estimateTokens(SYSTEM_PROMPT);
 
@@ -309,14 +316,14 @@ export class AiService {
         decision.webSearch = true;
         decision.webSearchMultiPart = isMultiPart(lastMessage.content);
         prepared.messages.push({ role: 'system', content: WEB_ANSWER_GUIDE });
-        // Search answers read several long pages and must call the search tool: free models often
-        // stall or stop midway there, so a paid model answers (the free one stays out of the plan)
-        if (isFreeModel(decision.selected.model.id)) {
-          const paid = [decision.selected, ...decision.fallbacks].filter((c) => !isFreeModel(c.model.id));
-          if (paid.length) {
-            decision.selected = paid[0];
-            decision.fallbacks = paid.slice(1);
-          }
+        // Search answers are research: let the model in the plan that is best at research write
+        // it (never a free one, they stall on long pages), cheaper ones stay as backups
+        const paid = [decision.selected, ...decision.fallbacks].filter((c) => !isFreeModel(c.model.id));
+        if (paid.length) {
+          const research = (c: (typeof paid)[number]) => c.model.quality.research;
+          const best = [...paid].sort((a, b) => research(b) - research(a) || a.estimatedCostUsd - b.estimatedCostUsd)[0];
+          decision.selected = best;
+          decision.fallbacks = paid.filter((c) => c !== best);
         }
         await this.quota.consumeSearch(quotaSubject);
       } else {

@@ -4,9 +4,14 @@ import { OPENROUTER_SETTINGS, type OpenRouterSettings } from './openrouter.setti
 import type { ProviderErrorKind, ReasoningEffort, UsageRecord, WebSource } from './llm.types.js';
 
 
+export type ContentPart =
+  | { type: 'text'; text: string }
+  // Base64 audio (voice typing): OpenRouter accepts wav, mp3, ogg, flac, m4a...
+  | { type: 'input_audio'; input_audio: { data: string; format: string } };
+
 export interface ChatMessageParam {
   role: 'system' | 'user' | 'assistant';
-  content: string;
+  content: string | ContentPart[];
 }
 
 export interface ChatParams {
@@ -117,6 +122,7 @@ export class OpenRouterClient {
                   ...(params.webSearch.mode ? { mode: params.webSearch.mode } : {}),
                   max_results: params.webSearch.maxResults,
                   max_total_results: params.webSearch.maxResults * params.webSearch.maxSearches,
+                  search_context_size: 'medium',
                 },
               },
             ],

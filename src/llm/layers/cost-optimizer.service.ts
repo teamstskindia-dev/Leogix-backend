@@ -1,5 +1,8 @@
 import { Inject, Injectable } from '@nestjs/common';
-import { isFreeModel, ROUTING_CONFIG, type RoutingConfig } from '../config/routing.config.js';
+import { isFreeModel, ROUTING_CONFIG, type RoutingConfig, type RoutingStrategy } from '../config/routing.config.js';
+
+// balanced strategy: how much more than the cheapest good-enough model a better one may cost
+const BALANCED_FACTOR = 3;
 import type { CandidateModel, LatencyClass, PromptClassification, UserTier } from '../llm.types.js';
 import { reasoningEffortFor } from './version-selector.service.js';
 
@@ -53,17 +56,23 @@ export class CostOptimizerService {
   }
 
   /** Cheapest first; near-ties broken by quality, then reliability, then latency. */
-  private rank(pool: CandidateModel[], preferQuality = false): CandidateModel[] {
+  private rank(pool: CandidateModel[], strategy: RoutingStrategy = 'cheapest'): CandidateModel[] {
     const better = (a: CandidateModel, b: CandidateModel) =>
       b.taskQuality - a.taskQuality ||
       b.model.reliability - a.model.reliability ||
       LATENCY_RANK[a.model.latency] - LATENCY_RANK[b.model.latency] ||
       a.estimatedCostUsd - b.estimatedCostUsd;
-    // Pro: the best model the budget allows (ties go to the cheaper one)
-    if (preferQuality) return withPaidBackup([...pool].sort(better));
+    // best: the strongest model the budget allows (ties go to the cheaper one)
+    if (strategy === 'best') return withPaidBackup([...pool].sort(better));
     const byCost = [...pool].sort((a, b) => a.estimatedCostUsd - b.estimatedCostUsd);
     if (byCost.length === 0) return byCost;
     const cheapest = byCost[0].estimatedCostUsd;
+    // balanced: the strongest model costing at most BALANCED_FACTOR x the cheapest good-enough one
+    if (strategy === 'balanced') {
+      const ceiling = Math.max(cheapest * BALANCED_FACTOR, cheapest + 0.0002);
+      const near = byCost.filter((c) => c.estimatedCostUsd <= ceiling + 1e-12).sort(better);
+      return withPaidBackup([...near, ...byCost.filter((c) => !near.includes(c))]);
+    }
     const near = byCost.filter((c) => c.estimatedCostUsd <= cheapest * NEAR_CHEAPEST + 1e-9).sort(better);
     const rest = byCost.filter((c) => !near.includes(c));
     return withPaidBackup([...near, ...rest]);
@@ -91,7 +100,7 @@ export class CostOptimizerService {
     const qualified = candidates.filter((x) => x.taskQuality >= minQuality);
     const affordableQualified = this.rank(
       qualified.filter((x) => x.estimatedCostUsd <= budgetUsd),
-      this.config.userTiers[userTier].preferQuality && !pinned,
+      pinned ? 'cheapest' : this.config.userTiers[userTier].strategy,
     );
 
     if (affordableQualified.length > 0) {

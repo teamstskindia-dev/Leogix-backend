@@ -11,7 +11,8 @@ async function bootstrap() {
   const isProduction = process.env.NODE_ENV === 'production';
 
   // Chat history payloads can exceed Express' 100kb default
-  app.useBodyParser('json', { limit: '2mb' });
+  // 4mb: voice clips (about a minute of 16 kHz WAV, base64) are sent as JSON
+  app.useBodyParser('json', { limit: '4mb' });
 
   // Behind a load balancer / reverse proxy, use the real client IP for rate limiting
   if (process.env.TRUST_PROXY) {

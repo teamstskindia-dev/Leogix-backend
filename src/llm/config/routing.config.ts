@@ -37,8 +37,10 @@ export interface RoutingConfig {
   maxOutputTokensCap: number;
   contextSafetyFactor: number;
   // Per user tier: budget per request (USD) and highest tier allowed
-  // preferQuality: pick the best model within budget instead of the cheapest good-enough one (Pro)
-  userTiers: Record<UserTier, { maxRequestCostUsd: number; maxModelTier: ModelTier; preferQuality: boolean }>;
+  // strategy among models that meet the quality bar and budget:
+  //   cheapest = the cheapest one; balanced = the best one costing at most 3x the cheapest;
+  //   best = the best one the budget allows
+  userTiers: Record<UserTier, { maxRequestCostUsd: number; maxModelTier: ModelTier; strategy: RoutingStrategy }>;
   overBudgetPolicy: 'best_affordable_with_notice' | 'reject';
   // Pricing freshness
   pricingTtlMs: number;
@@ -70,6 +72,11 @@ function num(value: string | undefined, fallback: number): number {
   return Number.isFinite(n) ? n : fallback;
 }
 
+export type RoutingStrategy = 'cheapest' | 'balanced' | 'best';
+function strategy(value: string | undefined, fallback: RoutingStrategy): RoutingStrategy {
+  return value === 'cheapest' || value === 'balanced' || value === 'best' ? value : fallback;
+}
+
 function bool(value: string | undefined, fallback: boolean): boolean {
   if (value === undefined || value === '') return fallback;
   return value === 'true' || value === '1';
@@ -96,9 +103,10 @@ export function loadRoutingConfig(env: Record<string, string | undefined> = proc
     webSearch: {
       style: env.ROUTER_WEB_SEARCH_STYLE === 'plugin' || env.ROUTER_WEB_SEARCH_STYLE === 'tool' ? env.ROUTER_WEB_SEARCH_STYLE : 'auto',
       maxSearches: num(env.ROUTER_WEB_SEARCH_MAX, 3),
-      engine: env.ROUTER_WEB_SEARCH_ENGINE || 'parallel',
-      mode: env.ROUTER_WEB_SEARCH_MODE === '' ? undefined : env.ROUTER_WEB_SEARCH_MODE || 'fast',
-      maxResults: num(env.ROUTER_WEB_SEARCH_RESULTS, 6),
+      // Exa returns full page extracts (Parallel fast gave thin snippets and weak answers): ~$0.007
+      engine: env.ROUTER_WEB_SEARCH_ENGINE || 'exa',
+      mode: env.ROUTER_WEB_SEARCH_MODE || undefined,
+      maxResults: num(env.ROUTER_WEB_SEARCH_RESULTS, 8),
     },
     classifier: {
       // Off by default in free mode: every extra call eats the small daily free quota
@@ -152,9 +160,11 @@ export function loadRoutingConfig(env: Record<string, string | undefined> = proc
     maxOutputTokensCap: num(env.ROUTER_MAX_OUTPUT_TOKENS, 8192),
     contextSafetyFactor: 1.15,
     userTiers: {
-      guest: { maxRequestCostUsd: num(env.ROUTER_BUDGET_GUEST_USD, 0.002), maxModelTier: 'economy', preferQuality: false },
-      free: { maxRequestCostUsd: num(env.ROUTER_BUDGET_FREE_USD, 0.01), maxModelTier: 'standard', preferQuality: false },
-      pro: { maxRequestCostUsd: num(env.ROUTER_BUDGET_PRO_USD, 0.25), maxModelTier: 'premium', preferQuality: bool(env.ROUTER_PRO_PREFER_QUALITY, true) },
+      // Testing phase: guests and logged-in users get good models with a cost cap (balanced);
+      // revisit when the paid plan launches
+      guest: { maxRequestCostUsd: num(env.ROUTER_BUDGET_GUEST_USD, 0.01), maxModelTier: 'standard', strategy: strategy(env.ROUTER_STRATEGY_GUEST, 'balanced') },
+      free: { maxRequestCostUsd: num(env.ROUTER_BUDGET_FREE_USD, 0.02), maxModelTier: 'standard', strategy: strategy(env.ROUTER_STRATEGY_FREE, 'balanced') },
+      pro: { maxRequestCostUsd: num(env.ROUTER_BUDGET_PRO_USD, 0.25), maxModelTier: 'premium', strategy: strategy(env.ROUTER_STRATEGY_PRO, 'best') },
     },
     overBudgetPolicy:
       env.ROUTER_OVER_BUDGET_POLICY === 'reject' ? 'reject' : 'best_affordable_with_notice',
