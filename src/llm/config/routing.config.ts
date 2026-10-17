@@ -53,6 +53,7 @@ export interface RoutingConfig {
   freeFirstTokenTimeoutMs: number;
   maxRetriesSameModel: number; // transient errors only (429 / 5xx / timeout)
   maxFallbacks: number; // switch to the next candidate
+  maxContinuations: number; // answer hit max_tokens: ask the same model to carry on (0 = off)
   retryBackoffMs: number;
   // How long a rate-limited / unavailable model is skipped by the router (0 = never)
   unhealthyCooldownMs: number;
@@ -176,6 +177,7 @@ export function loadRoutingConfig(env: Record<string, string | undefined> = proc
     maxRetriesSameModel: num(env.ROUTER_MAX_RETRIES, 1),
     // Free models are flaky/rate-limited, so allow one more hop there (they cost nothing)
     maxFallbacks: num(env.ROUTER_MAX_FALLBACKS, freeMode ? 2 : 1),
+    maxContinuations: num(env.ROUTER_MAX_CONTINUATIONS, 2),
     retryBackoffMs: 600,
     unhealthyCooldownMs: num(env.ROUTER_UNHEALTHY_COOLDOWN_MS, 60_000),
     evaluationOverrides: json(env.ROUTER_EVAL_OVERRIDES, {}),

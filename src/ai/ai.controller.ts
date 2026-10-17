@@ -155,6 +155,8 @@ export class AiController {
           send({ status: event.status });
         } else if (event.type === 'sources') {
           send({ sources: event.sources });
+        } else if (event.type === 'truncated') {
+          send({ truncated: true });
         } else {
           send({ chunk: event.content });
         }

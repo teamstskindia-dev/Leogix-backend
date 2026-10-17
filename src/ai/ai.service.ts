@@ -90,7 +90,9 @@ export type StreamEvent =
   | { type: 'title'; title: string }
   // Live web search: shown while results are fetched, then the pages the answer used
   | { type: 'status'; status: 'searching' }
-  | { type: 'sources'; sources: WebSource[] };
+  | { type: 'sources'; sources: WebSource[] }
+  // The answer was still cut off at the length limit after the follow-up calls
+  | { type: 'truncated' };
 
 const MAX_SOURCES = 6;
 
@@ -586,6 +588,7 @@ export class AiService {
         // Search answers may carry 【source】 markers; the sources are stored separately
         await this.saveAssistantMessage(prepared.conversationId, shown.replace(/【[^】]*】/g, ''), result, sources);
       }
+      if (result.finishReason === 'length' && !result.aborted && !leaked) yield { type: 'truncated' };
     }
 
     if (!titleSent && !signal?.aborted) {

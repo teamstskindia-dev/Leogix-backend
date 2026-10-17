@@ -32,6 +32,11 @@ async function* streamOf(...parts: string[]) {
   yield { type: 'done' as const, finishReason: 'stop', servedModel: 'x', usage: { inputTokens: 10, outputTokens: 5 } };
 }
 
+async function* cutStream(...parts: string[]) {
+  for (const p of parts) yield { type: 'delta' as const, content: p };
+  yield { type: 'done' as const, finishReason: 'length', servedModel: 'x', usage: { inputTokens: 10, outputTokens: 5 } };
+}
+
 async function* failingStream(err: OpenRouterError, afterParts: string[] = []) {
   for (const p of afterParts) yield { type: 'delta' as const, content: p };
   throw err;
@@ -169,6 +174,39 @@ describe('LlmGatewayService.stream', () => {
     const events = await collect(gateway.stream(decision, messages));
     expect(events.at(-1).result).toMatchObject({ aborted: true, content: 'half' });
     expect(client.stream).toHaveBeenCalledTimes(1);
+  });
+
+  it('continues an answer that was cut off at max_tokens, with the same model', async () => {
+    const { gateway, decision, messages, client } = await setup();
+    client.stream.mockReturnValueOnce(cutStream('Part one\n- ')).mockReturnValueOnce(streamOf('item two'));
+    const events = await collect(gateway.stream(decision, messages));
+    expect(client.stream).toHaveBeenCalledTimes(2);
+    const followUp = client.stream.mock.calls[1][0];
+    expect(followUp.model).toBe(decision.selected.model.id);
+    expect(followUp.webSearch).toBeUndefined();
+    expect(followUp.messages.at(-2)).toEqual({ role: 'assistant', content: 'Part one\n- ' });
+    expect(events.at(-1).result).toMatchObject({ content: 'Part one\n- item two', finishReason: 'stop', validation: 'passed' });
+    expect(events.at(-1).result.usage).toMatchObject({ inputTokens: 20, outputTokens: 10 });
+  });
+
+  it('stops after maxContinuations and reports the answer as truncated', async () => {
+    const { gateway, decision, messages, client } = await setup('Write a Python function to reverse a string', {
+      ROUTER_MAX_CONTINUATIONS: '1',
+    });
+    client.stream.mockReturnValueOnce(cutStream('a')).mockReturnValueOnce(cutStream('b'));
+    const events = await collect(gateway.stream(decision, messages));
+    expect(client.stream).toHaveBeenCalledTimes(2);
+    expect(events.at(-1).result).toMatchObject({ content: 'ab', finishReason: 'length', validation: 'truncated' });
+  });
+
+  it('keeps the partial answer when the follow-up call fails', async () => {
+    const { gateway, decision, messages, client } = await setup();
+    client.stream
+      .mockReturnValueOnce(cutStream('partial'))
+      .mockReturnValueOnce(failingStream(new OpenRouterError('server', 'boom', 500)));
+    const events = await collect(gateway.stream(decision, messages));
+    expect(client.stream).toHaveBeenCalledTimes(2);
+    expect(events.at(-1).result).toMatchObject({ content: 'partial', finishReason: 'length', aborted: false });
   });
 });
 
