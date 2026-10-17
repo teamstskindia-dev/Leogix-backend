@@ -11,9 +11,9 @@ export interface RoutingConfig {
   // rate-limited (20/min, 1000/day with purchased credits), so a paid model is always the fallback.
   freeModels: { enabled: boolean; maxComplexity: Complexity };
   // Live web search: OpenRouter web plugin engine + mode (parallel/fast = $0.001 per search)
-  // tool = the model runs its own searches (one per part of the question, up to maxSearches);
-  // plugin = one search with the user's message before the model answers
-  webSearch: { style: 'tool' | 'plugin'; engine: string; mode?: string; maxResults: number; maxSearches: number };
+  // plugin = one guaranteed search with the user's message; tool = the model runs its own searches
+  // (one per part, up to maxSearches); auto = plugin, or tool when the question asks about several things
+  webSearch: { style: 'auto' | 'tool' | 'plugin'; engine: string; mode?: string; maxResults: number; maxSearches: number };
   // Layer 1
   classifier: {
     llmEnabled: boolean;
@@ -37,7 +37,8 @@ export interface RoutingConfig {
   maxOutputTokensCap: number;
   contextSafetyFactor: number;
   // Per user tier: budget per request (USD) and highest tier allowed
-  userTiers: Record<UserTier, { maxRequestCostUsd: number; maxModelTier: ModelTier }>;
+  // preferQuality: pick the best model within budget instead of the cheapest good-enough one (Pro)
+  userTiers: Record<UserTier, { maxRequestCostUsd: number; maxModelTier: ModelTier; preferQuality: boolean }>;
   overBudgetPolicy: 'best_affordable_with_notice' | 'reject';
   // Pricing freshness
   pricingTtlMs: number;
@@ -88,11 +89,12 @@ export function loadRoutingConfig(env: Record<string, string | undefined> = proc
   return {
     freeMode,
     freeModels: {
-      enabled: !freeMode && bool(env.ROUTER_USE_FREE_MODELS, true),
+      // Off by default: free endpoints were slow (queues, rate limits) and weaker than users expect
+      enabled: !freeMode && bool(env.ROUTER_USE_FREE_MODELS, false),
       maxComplexity: (['low', 'medium', 'high'] as const).find((c) => c === env.ROUTER_FREE_MODELS_MAX_COMPLEXITY) ?? 'low',
     },
     webSearch: {
-      style: env.ROUTER_WEB_SEARCH_STYLE === 'plugin' ? 'plugin' : 'tool',
+      style: env.ROUTER_WEB_SEARCH_STYLE === 'plugin' || env.ROUTER_WEB_SEARCH_STYLE === 'tool' ? env.ROUTER_WEB_SEARCH_STYLE : 'auto',
       maxSearches: num(env.ROUTER_WEB_SEARCH_MAX, 3),
       engine: env.ROUTER_WEB_SEARCH_ENGINE || 'parallel',
       mode: env.ROUTER_WEB_SEARCH_MODE === '' ? undefined : env.ROUTER_WEB_SEARCH_MODE || 'fast',
@@ -126,7 +128,7 @@ export function loadRoutingConfig(env: Record<string, string | undefined> = proc
     // Per task quality bar (catalog scores): simple requests accept a good free/cheap model, harder
     // ones need a strong one. The weakest models (scores 5-6) no longer answer everyday questions.
     minQuality: {
-      low: num(env.ROUTER_MIN_QUALITY_LOW, 7),
+      low: num(env.ROUTER_MIN_QUALITY_LOW, 8),
       medium: num(env.ROUTER_MIN_QUALITY_MEDIUM, 8),
       high: num(env.ROUTER_MIN_QUALITY_HIGH, 8),
     },
@@ -150,9 +152,9 @@ export function loadRoutingConfig(env: Record<string, string | undefined> = proc
     maxOutputTokensCap: num(env.ROUTER_MAX_OUTPUT_TOKENS, 8192),
     contextSafetyFactor: 1.15,
     userTiers: {
-      guest: { maxRequestCostUsd: num(env.ROUTER_BUDGET_GUEST_USD, 0.002), maxModelTier: 'economy' },
-      free: { maxRequestCostUsd: num(env.ROUTER_BUDGET_FREE_USD, 0.01), maxModelTier: 'standard' },
-      pro: { maxRequestCostUsd: num(env.ROUTER_BUDGET_PRO_USD, 0.1), maxModelTier: 'premium' },
+      guest: { maxRequestCostUsd: num(env.ROUTER_BUDGET_GUEST_USD, 0.002), maxModelTier: 'economy', preferQuality: false },
+      free: { maxRequestCostUsd: num(env.ROUTER_BUDGET_FREE_USD, 0.01), maxModelTier: 'standard', preferQuality: false },
+      pro: { maxRequestCostUsd: num(env.ROUTER_BUDGET_PRO_USD, 0.25), maxModelTier: 'premium', preferQuality: bool(env.ROUTER_PRO_PREFER_QUALITY, true) },
     },
     overBudgetPolicy:
       env.ROUTER_OVER_BUDGET_POLICY === 'reject' ? 'reject' : 'best_affordable_with_notice',

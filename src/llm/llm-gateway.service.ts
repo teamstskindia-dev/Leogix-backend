@@ -89,7 +89,17 @@ export class LlmGatewayService {
         : undefined,
       jsonMode: decision.classification.responseFormat === 'json',
       providerPreferences: candidate.model.providerPreferences,
-      webSearch: decision.webSearch ? this.config.webSearch : undefined,
+      webSearch: decision.webSearch
+        ? {
+            ...this.config.webSearch,
+            style:
+              this.config.webSearch.style === 'auto'
+                ? decision.webSearchMultiPart
+                  ? 'tool'
+                  : 'plugin'
+                : this.config.webSearch.style,
+          }
+        : undefined,
       timeoutMs: this.config.requestTimeoutMs,
       signal,
     };

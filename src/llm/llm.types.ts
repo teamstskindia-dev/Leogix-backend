@@ -147,6 +147,8 @@ export interface RoutingDecision {
   showThinking: boolean;
   // Answer with fresh results from the web (set by the chat service, not the router)
   webSearch?: boolean;
+  // The question asks about several things ("laravel and nestjs"): let the model search each one
+  webSearchMultiPart?: boolean;
 }
 
 export interface RouteRequest {
