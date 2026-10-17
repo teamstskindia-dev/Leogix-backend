@@ -28,7 +28,7 @@ import { QuotaService, type QuotaSubject } from '../quota/quota.service.js';
 import { ConversationMemoryService } from './conversation-memory.service.js';
 import { UserMemoryService } from './user-memory.service.js';
 import { findLeak, identityReply, isIdentityQuestion, LeakGuard, sanitizeAnswer } from './identity-guard.js';
-import { currentDateLine, needsWebSearch, WEB_ANSWER_GUIDE } from './web-search.js';
+import { currentDateLine, isMultiPart, needsWebSearch, WEB_ANSWER_GUIDE } from './web-search.js';
 
 const DEFAULT_TITLE = 'New Chat';
 // Title for chats that start with a greeting; replaced once the user asks something real
@@ -307,6 +307,7 @@ export class AiService {
     if (!prepared.fixedReply && wantsSearch) {
       if (await this.quota.canSearch(quotaSubject)) {
         decision.webSearch = true;
+        decision.webSearchMultiPart = isMultiPart(lastMessage.content);
         prepared.messages.push({ role: 'system', content: WEB_ANSWER_GUIDE });
         // Search answers read several long pages and must call the search tool: free models often
         // stall or stop midway there, so a paid model answers (the free one stays out of the plan)

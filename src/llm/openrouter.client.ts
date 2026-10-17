@@ -19,7 +19,7 @@ export interface ChatParams {
   jsonMode?: boolean;
   providerPreferences?: { order?: string[]; allow_fallbacks?: boolean };
   // Give the model fresh results from the web before it answers (OpenRouter web plugin)
-  webSearch?: { style: 'tool' | 'plugin'; engine: string; mode?: string; maxResults: number; maxSearches: number };
+  webSearch?: { style: 'auto' | 'tool' | 'plugin'; engine: string; mode?: string; maxResults: number; maxSearches: number };
   timeoutMs: number;
   signal?: AbortSignal;
 }

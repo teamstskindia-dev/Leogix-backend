@@ -1,4 +1,4 @@
-import { currentDateLine, needsWebSearch } from './web-search.js';
+import { currentDateLine, isMultiPart, needsWebSearch } from './web-search.js';
 
 describe('needsWebSearch', () => {
   it.each([
@@ -46,4 +46,15 @@ describe('currentDateLine', () => {
   it('falls back to India time for an unknown time zone', () => {
     expect(currentDateLine('Not/AZone', new Date('2026-10-15T12:10:00Z'))).toContain('Asia/Kolkata');
   });
+});
+
+describe('isMultiPart', () => {
+  it.each(['latest version of laravel and nest js', 'gold, silver aur petrol ka rate', 'iPhone vs Pixel price', 'dono ka score'])(
+    'several things: %s',
+    (q) => expect(isMultiPart(q)).toBe(true),
+  );
+  it.each(['Hey how are you tell me today live current news', 'gold price today', 'latest Next.js version'])(
+    'one thing: %s',
+    (q) => expect(isMultiPart(q)).toBe(false),
+  );
 });

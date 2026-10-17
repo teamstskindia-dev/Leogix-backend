@@ -61,6 +61,11 @@ export function currentDateLine(timeZone?: string, now = new Date()): string {
   return `Current date and time for the user: ${text} (${tz}).`;
 }
 
+/** "latest laravel and nestjs", "gold, silver aur petrol ka rate": more than one thing to look up. */
+export function isMultiPart(text: string): boolean {
+  return /\b(and|aur|vs\.?|versus|dono|both)\b|[,&]/i.test(text.replace(/\b(and so on|rock and roll)\b/gi, ''));
+}
+
 /** Extra instructions when the model gets web results. */
 export const WEB_ANSWER_GUIDE =
   'This message needs current information: use web search before answering. If it asks about several things ' +
