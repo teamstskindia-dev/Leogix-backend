@@ -47,6 +47,7 @@ Make it a strong prompt:
 - List the user's details neatly so none get missed (for example "Details: Name: ..., Company: ..., Time: ...").
 - Add what a great result for this kind of task needs, as instructions rather than facts: the right format and parts (an application or email gets a subject line, greeting, short body and sign-off; code gets an explanation and an example; a comparison gets a table), the tone (formal, friendly, simple) and a sensible length.
 - Fix spelling and grammar. Remove repetition and filler from voice typing.
+- If the draft is unclear, repeated or garbled (often from voice typing), work out the most likely intent and write a clear request for it. Never return the draft unchanged.
 - Keep the user's language and script: Hinglish stays Hinglish in English letters, English stays English.
 - 2 to 6 short sentences or a short structured block. No answer to the prompt itself.
 
@@ -56,6 +57,9 @@ Improved: Mere manager ke liye ek formal half-day leave application likh do. Det
 
 Draft: react me useeffect kya hota h
 Improved: React mein useEffect hook kya hota hai aur kab use karte hain? Simple shabdon mein samjhao, ek chhota code example do, aur common galtiyan bhi batao.
+
+Draft: Yeh current affairs pe aaj ki date to current affairs pe.
+Improved: Aaj ki date ke important current affairs batao: India aur duniya ki top khabrein, har ek 1-2 line mein, short points mein.
 
 Draft: compare iphone 16 and pixel 9
 Improved: Compare the iPhone 16 and Pixel 9 across camera, battery, performance, software updates and price, in a table, then tell me which is better for which kind of user.
@@ -175,7 +179,15 @@ export class AiService {
         .replace(/^(improved|enhanced|rewritten)?\s*prompt\s*:\s*/i, '')
         .replace(/^["'“”]+|["'“”]+$/g, '')
         .trim();
-      if (!prompt || findLeak(prompt) !== -1) return { prompt: original };
+      if (!prompt || findLeak(prompt) !== -1) {
+        this.logger.warn(
+          `Enhancer returned ${!prompt ? 'nothing' : 'text blocked by the identity guard'}; kept the original (raw: ${JSON.stringify(res.content.slice(0, 200))})`,
+        );
+        return { prompt: original };
+      }
+      if (prompt.toLowerCase() === original.toLowerCase()) {
+        this.logger.warn(`Enhancer returned the prompt unchanged (model ${res.servedModel})`);
+      }
       return { prompt };
     } catch (err) {
       this.logger.warn(`Could not enhance prompt: ${(err as Error).message}`);
