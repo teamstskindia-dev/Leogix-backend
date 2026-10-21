@@ -12,6 +12,7 @@ import { LlmModule } from './llm/llm.module.js';
 import { MailModule } from './mail/mail.module.js';
 import { QuotaModule } from './quota/quota.module.js';
 import { BillingModule } from './billing/billing.module.js';
+import { UploadsModule } from './uploads/uploads.module.js';
 
 @Module({
   imports: [
@@ -42,6 +43,7 @@ import { BillingModule } from './billing/billing.module.js';
     MailModule,
     QuotaModule,
     BillingModule,
+    UploadsModule,
     AiModule,
     ChatModule,
   ],

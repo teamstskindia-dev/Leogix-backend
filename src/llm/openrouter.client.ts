@@ -7,7 +7,14 @@ import type { ProviderErrorKind, ReasoningEffort, UsageRecord, WebSource } from 
 export type ContentPart =
   | { type: 'text'; text: string }
   // Base64 audio (voice typing): OpenRouter accepts wav, mp3, ogg, flac, m4a...
-  | { type: 'input_audio'; input_audio: { data: string; format: string } };
+  | { type: 'input_audio'; input_audio: { data: string; format: string } }
+  // Uploaded image, as a base64 data URL (only sent to vision-capable models)
+  | { type: 'image_url'; image_url: { url: string } }
+  // Uploaded PDF, as a base64 data URL; OpenRouter's file-parser plugin turns it into text
+  | { type: 'file'; file: { filename: string; file_data: string } };
+
+export const hasFileParts = (messages: ChatMessageParam[]) =>
+  messages.some((m) => Array.isArray(m.content) && m.content.some((p) => p.type === 'file'));
 
 export interface ChatMessageParam {
   role: 'system' | 'user' | 'assistant';
@@ -25,6 +32,8 @@ export interface ChatParams {
   providerPreferences?: { order?: string[]; allow_fallbacks?: boolean };
   // Give the model fresh results from the web before it answers (OpenRouter web plugin)
   webSearch?: { style: 'auto' | 'tool' | 'plugin'; engine: string; mode?: string; maxResults: number; maxSearches: number };
+  // Set when the messages carry a PDF: how OpenRouter reads it (pdf-text = free, mistral-ocr = scans, native)
+  pdfEngine?: string;
   timeoutMs: number;
   signal?: AbortSignal;
 }
@@ -97,6 +106,17 @@ export class OpenRouterClient {
   }
 
   private buildBody(params: ChatParams, stream: boolean) {
+    const plugins: Record<string, unknown>[] = [];
+    if (params.webSearch && params.webSearch.style !== 'tool') {
+      plugins.push({
+        id: 'web',
+        engine: params.webSearch.engine,
+        ...(params.webSearch.mode ? { mode: params.webSearch.mode } : {}),
+        max_results: params.webSearch.maxResults,
+      });
+    }
+    if (params.pdfEngine) plugins.push({ id: 'file-parser', pdf: { engine: params.pdfEngine } });
+
     // OpenRouter-specific fields (provider, reasoning, usage) are passed through as-is
     return {
       model: params.model,
@@ -128,18 +148,8 @@ export class OpenRouterClient {
             ],
             max_tool_calls: params.webSearch.maxSearches,
           }
-        : params.webSearch
-        ? {
-            plugins: [
-              {
-                id: 'web',
-                engine: params.webSearch.engine,
-                ...(params.webSearch.mode ? { mode: params.webSearch.mode } : {}),
-                max_results: params.webSearch.maxResults,
-              },
-            ],
-          }
         : {}),
+      ...(plugins.length ? { plugins } : {}),
       usage: { include: true },
       ...(stream ? { stream: true, stream_options: { include_usage: true } } : {}),
     } as any;

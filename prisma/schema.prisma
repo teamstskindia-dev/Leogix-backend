@@ -26,6 +26,7 @@ model User {
   authTokens    AuthToken[]
   payments      Payment[]
   memories      UserMemory[]
+  attachments   Attachment[]
   createdAt     DateTime       @default(now())
   updatedAt     DateTime       @updatedAt
 
@@ -163,6 +164,8 @@ model Message {
   model          String?
   // Web pages a searched answer was based on: [{ title, url }]
   sources        Json?
+  // Files the user attached to this message
+  attachments    Attachment[]
   createdAt      DateTime     @default(now())
 
   @@index([conversationId, createdAt])
@@ -181,4 +184,26 @@ model UserMemory {
 
   @@index([userId, createdAt])
   @@map("user_memories")
+}
+
+// A file a logged-in user uploaded to chat about. The bytes live in Supabase Storage; documents
+// keep their extracted text here so follow-up questions don't re-parse the file.
+model Attachment {
+  id            String   @id @default(uuid())
+  userId        String
+  user          User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  // Set once the message it was sent with is saved; null while it only sits in the input box
+  messageId     String?
+  message       Message? @relation(fields: [messageId], references: [id], onDelete: Cascade)
+  kind          String   // image | pdf | document
+  name          String
+  mimeType      String
+  size          Int
+  storagePath   String
+  extractedText String?  @db.Text
+  createdAt     DateTime @default(now())
+
+  @@index([userId, createdAt])
+  @@index([messageId])
+  @@map("attachments")
 }

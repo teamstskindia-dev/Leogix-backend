@@ -12,9 +12,11 @@ import {
   Max,
   MaxLength,
   Min,
+  ValidateIf,
   ValidateNested,
 } from 'class-validator';
 import { ALLOWED_MODEL_IDS } from '../models.js';
+import { MAX_ATTACHMENTS_PER_MESSAGE } from '../../uploads/attachments.service.js';
 
 export const MAX_PROMPT_LENGTH = 32000;
 export const MAX_HISTORY_MESSAGES = 40;
@@ -29,10 +31,19 @@ export class ChatMessageDto {
   @IsIn(['user', 'assistant'])
   role!: 'user' | 'assistant';
 
+  // A message with attached files may have no text ("what's in this photo" is implied)
   @IsString()
+  @ValidateIf((m: ChatMessageDto) => !m.attachmentIds?.length)
   @IsNotEmpty()
   @MaxLength(MAX_PROMPT_LENGTH)
   content!: string;
+
+  // Files uploaded via POST /uploads and sent with this (user) message
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(MAX_ATTACHMENTS_PER_MESSAGE)
+  @IsUUID('all', { each: true })
+  attachmentIds?: string[];
 }
 
 export class ChatRequestDto {

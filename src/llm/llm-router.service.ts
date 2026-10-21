@@ -32,6 +32,12 @@ export class LlmRouterService {
       { messages: req.messages, systemPromptTokens: req.systemPromptTokens },
       req.requestId,
     );
+    if (req.requiresVision) classification.multimodalRequired = true;
+    if (req.extraInputTokens) {
+      classification.estimatedInputTokens += req.extraInputTokens;
+      const t = classification.estimatedInputTokens;
+      classification.contextRequirement = t > 64_000 ? 'large' : t > 8_000 ? 'medium' : 'small';
+    }
 
     // Layer 2: which model families may handle it?
     const familySelection = this.familySelector.select(classification, models, pinned?.id);

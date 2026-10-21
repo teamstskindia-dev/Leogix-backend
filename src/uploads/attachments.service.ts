@@ -1,0 +1,248 @@
+import { BadRequestException, Injectable, Logger, NotFoundException, ServiceUnavailableException } from '@nestjs/common';
+import { randomUUID } from 'node:crypto';
+import { extname } from 'node:path';
+import type { Attachment } from '@prisma/client';
+import { PrismaService } from '../prisma/prisma.service.js';
+import type { ChatMessageParam, ContentPart } from '../llm/openrouter.client.js';
+import { StorageService } from './storage.service.js';
+import { extractText, OFFICE_EXTENSIONS, TEXT_EXTENSIONS } from './extract-text.js';
+
+export const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
+export const MAX_ATTACHMENTS_PER_MESSAGE = 5;
+// Images and PDFs of the latest turns that carry them are shown to the model again; older ones
+// are only mentioned by name, so a long chat with many photos doesn't get slow and expensive
+const FULL_FILE_TURNS = 2;
+// Older documents are trimmed: the latest message gets the whole extracted text
+const OLDER_DOC_CHARS = 8_000;
+const IMAGE_TOKENS = 1_000;
+
+export type AttachmentKind = 'image' | 'pdf' | 'document';
+
+/** What multer hands over for one uploaded file (memory storage). */
+export interface UploadedFileData {
+  originalname: string;
+  mimetype: string;
+  size: number;
+  buffer: Buffer;
+}
+
+export interface PublicAttachment {
+  id: string;
+  name: string;
+  kind: string;
+  mimeType: string;
+  size: number;
+}
+
+/** A chat turn as the client sent it, with the files attached to it (user turns only). */
+export interface TurnWithFiles {
+  role: 'user' | 'assistant';
+  content: string;
+  attachmentIds?: string[];
+}
+
+export interface ModelInput {
+  messages: ChatMessageParam[];
+  // Text-only version for the router (classification, token and cost estimates)
+  routerMessages: { role: 'user' | 'assistant'; content: string }[];
+  requiresVision: boolean;
+  extraInputTokens: number;
+}
+
+const IMAGE_TYPES: Record<string, string> = { 'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp', 'image/gif': 'gif' };
+const LEGACY_OFFICE: Record<string, string> = { doc: 'docx', xls: 'xlsx', ppt: 'pptx' };
+
+/** The file really is what it claims to be (magic bytes), so a renamed file can't slip through. */
+function looksLike(kind: 'jpg' | 'png' | 'webp' | 'gif' | 'pdf', b: Buffer) {
+  switch (kind) {
+    case 'jpg':
+      return b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff;
+    case 'png':
+      return b.subarray(0, 4).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+    case 'webp':
+      return b.toString('latin1', 0, 4) === 'RIFF' && b.toString('latin1', 8, 12) === 'WEBP';
+    case 'gif':
+      return b.toString('latin1', 0, 4) === 'GIF8';
+    case 'pdf':
+      return b.toString('latin1', 0, 5) === '%PDF-';
+  }
+}
+
+export const toPublic = (a: Pick<Attachment, 'id' | 'name' | 'kind' | 'mimeType' | 'size'>): PublicAttachment => ({
+  id: a.id,
+  name: a.name,
+  kind: a.kind,
+  mimeType: a.mimeType,
+  size: a.size,
+});
+
+const DEFAULT_FILE_PROMPT = 'Please look at the attached file(s) and tell me what they contain.';
+
+/**
+ * Chat uploads: images (seen by vision models), PDFs (read by OpenRouter's file parser) and
+ * documents (text extracted here). Logged-in users only; files live in Supabase Storage.
+ */
+@Injectable()
+export class AttachmentsService {
+  private readonly logger = new Logger(AttachmentsService.name);
+
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly storage: StorageService,
+  ) {}
+
+  async create(userId: string, file?: UploadedFileData): Promise<PublicAttachment> {
+    if (!this.storage.isConfigured()) throw new ServiceUnavailableException('File uploads are not available right now.');
+    if (!file?.buffer?.length) throw new BadRequestException('Please choose a file to upload.');
+
+    const name = (file.originalname || 'file').replace(/[\\/]/g, '_').slice(0, 200);
+    const ext = extname(name).slice(1).toLowerCase();
+    let kind: AttachmentKind;
+    let mimeType = file.mimetype;
+    let extractedText: string | null = null;
+
+    const imageExt = IMAGE_TYPES[file.mimetype];
+    if (imageExt) {
+      if (!looksLike(imageExt as 'jpg', file.buffer)) throw new BadRequestException("This image file looks damaged or isn't really an image.");
+      kind = 'image';
+    } else if (ext === 'pdf' || file.mimetype === 'application/pdf') {
+      if (!looksLike('pdf', file.buffer)) throw new BadRequestException("This PDF looks damaged and can't be opened.");
+      kind = 'pdf';
+      mimeType = 'application/pdf';
+    } else if (TEXT_EXTENSIONS.has(ext) || OFFICE_EXTENSIONS.has(ext)) {
+      kind = 'document';
+      try {
+        extractedText = extractText(file.buffer, ext);
+      } catch (err) {
+        this.logger.warn(`Could not read ${ext} upload: ${(err as Error).message}`);
+        throw new BadRequestException("Couldn't read this file. It may be damaged or password-protected.");
+      }
+      if (!extractedText.trim()) throw new BadRequestException("This document doesn't contain any readable text.");
+    } else if (LEGACY_OFFICE[ext]) {
+      throw new BadRequestException(`Old .${ext} files aren't supported. Please save it as .${LEGACY_OFFICE[ext]} and try again.`);
+    } else {
+      throw new BadRequestException("This file type isn't supported. Try an image, PDF, Word, Excel, PowerPoint or text file.");
+    }
+
+    const id = randomUUID();
+    const storagePath = `${userId}/${id}${ext ? `.${ext}` : ''}`;
+    try {
+      await this.storage.put(storagePath, file.buffer, mimeType || 'application/octet-stream');
+    } catch (err) {
+      this.logger.error(`Upload to storage failed: ${(err as Error).message}`);
+      throw new ServiceUnavailableException('Could not save the file. Please try again.');
+    }
+
+    const row = await this.prisma.attachment.create({
+      data: { id, userId, kind, name, mimeType: mimeType || 'application/octet-stream', size: file.size, storagePath, extractedText },
+    });
+    return toPublic(row);
+  }
+
+  /** The user's own attachments, in the order asked for. Unknown or someone else's ids are rejected. */
+  async findOwned(userId: string, ids: string[]): Promise<Map<string, Attachment>> {
+    const unique = [...new Set(ids)];
+    if (!unique.length) return new Map();
+    const rows = await this.prisma.attachment.findMany({ where: { id: { in: unique }, userId } });
+    if (rows.length !== unique.length) {
+      throw new BadRequestException('An attached file could not be found. Please attach it again.');
+    }
+    return new Map(rows.map((r) => [r.id, r]));
+  }
+
+  /** Files sent with a message belong to it from now on (and can no longer be removed on their own). */
+  async linkToMessage(userId: string, ids: string[], messageId: string) {
+    if (!ids.length) return;
+    await this.prisma.attachment.updateMany({ where: { id: { in: ids }, userId, messageId: null }, data: { messageId } });
+  }
+
+  async content(userId: string, id: string): Promise<{ row: Attachment; data: Buffer }> {
+    const row = await this.prisma.attachment.findFirst({ where: { id, userId } });
+    if (!row) throw new NotFoundException('File not found');
+    try {
+      return { row, data: await this.storage.get(row.storagePath) };
+    } catch (err) {
+      this.logger.warn(`Could not load ${row.storagePath}: ${(err as Error).message}`);
+      throw new ServiceUnavailableException('Could not load this file right now.');
+    }
+  }
+
+  /** Removes a file the user attached but didn't send. Sent files stay with their message. */
+  async remove(userId: string, id: string) {
+    const row = await this.prisma.attachment.findFirst({ where: { id, userId } });
+    if (!row) throw new NotFoundException('File not found');
+    if (row.messageId) throw new BadRequestException('This file was already sent and stays with its message.');
+    await this.prisma.attachment.delete({ where: { id } });
+    await this.storage.remove(row.storagePath);
+    return { success: true };
+  }
+
+  /**
+   * Turns the chat (with attachment ids per user turn) into what the model receives: documents
+   * as text, images and PDFs as content parts for the latest turns that carry them.
+   */
+  async buildModelInput(turns: TurnWithFiles[], files: Map<string, Attachment>): Promise<ModelInput> {
+    const withBinary = turns
+      .map((t, i) => ({ t, i }))
+      .filter(({ t }) => t.role === 'user' && t.attachmentIds?.some((id) => files.get(id)?.kind !== 'document'))
+      .slice(-FULL_FILE_TURNS)
+      .map(({ i }) => i);
+    const lastIndex = turns.length - 1;
+
+    // Download the images/PDFs that will be shown, in parallel
+    const toLoad = withBinary.flatMap((i) => (turns[i].attachmentIds ?? []).map((id) => files.get(id)!)).filter((f) => f.kind !== 'document');
+    const loaded = new Map<string, Buffer>();
+    await Promise.all(
+      toLoad.map(async (f) => {
+        try {
+          loaded.set(f.id, await this.storage.get(f.storagePath));
+        } catch (err) {
+          this.logger.warn(`Could not load ${f.storagePath} for the model: ${(err as Error).message}`);
+          throw new ServiceUnavailableException('Could not open an attached file. Please try again.');
+        }
+      }),
+    );
+
+    let requiresVision = false;
+    let extraInputTokens = 0;
+    const messages: ChatMessageParam[] = [];
+    const routerMessages: ModelInput['routerMessages'] = [];
+
+    turns.forEach((turn, i) => {
+      const attached = turn.role === 'user' ? (turn.attachmentIds ?? []).map((id) => files.get(id)!) : [];
+      if (!attached.length) {
+        messages.push({ role: turn.role, content: turn.content });
+        routerMessages.push({ role: turn.role, content: turn.content });
+        return;
+      }
+
+      const fullFiles = withBinary.includes(i);
+      let text = turn.content.trim() || DEFAULT_FILE_PROMPT;
+      const parts: ContentPart[] = [];
+      for (const f of attached) {
+        if (f.kind === 'document') {
+          const body = i === lastIndex ? (f.extractedText ?? '') : (f.extractedText ?? '').slice(0, OLDER_DOC_CHARS);
+          text += `\n\n<attached_file name="${f.name}">\n${body}\n</attached_file>`;
+        } else if (fullFiles && loaded.has(f.id)) {
+          const dataUrl = `data:${f.mimeType};base64,${loaded.get(f.id)!.toString('base64')}`;
+          if (f.kind === 'image') {
+            parts.push({ type: 'image_url', image_url: { url: dataUrl } });
+            requiresVision = true;
+            extraInputTokens += IMAGE_TOKENS;
+          } else {
+            parts.push({ type: 'file', file: { filename: f.name, file_data: dataUrl } });
+            extraInputTokens += Math.min(60_000, Math.ceil(f.size / 80));
+          }
+        } else {
+          text += `\n\n[${f.kind === 'image' ? 'Image' : 'PDF'} "${f.name}" was attached earlier in this chat]`;
+        }
+      }
+
+      messages.push({ role: 'user', content: parts.length ? [{ type: 'text', text }, ...parts] : text });
+      const names = attached.filter((f) => f.kind !== 'document').map((f) => `[${f.kind}: ${f.name}]`).join(' ');
+      routerMessages.push({ role: 'user', content: names ? `${text}\n${names}` : text });
+    });
+
+    return { messages, routerMessages, requiresVision, extraInputTokens };
+  }
+}

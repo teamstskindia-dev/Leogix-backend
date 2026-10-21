@@ -92,7 +92,17 @@ export class ChatService {
       where: { id, userId },
       select: {
         ...PUBLIC_CONVERSATION,
-        messages: { orderBy: { createdAt: 'asc' }, select: { id: true, role: true, content: true, sources: true, createdAt: true } },
+        messages: {
+          orderBy: { createdAt: 'asc' },
+          select: {
+            id: true,
+            role: true,
+            content: true,
+            sources: true,
+            createdAt: true,
+            attachments: { orderBy: { createdAt: 'asc' }, select: { id: true, name: true, kind: true, mimeType: true, size: true } },
+          },
+        },
       },
     });
 

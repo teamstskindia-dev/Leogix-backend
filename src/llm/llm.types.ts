@@ -158,6 +158,10 @@ export interface RouteRequest {
   userTier: UserTier;
   // A specific model the user pinned in the UI; routing still applies budget/capability checks
   pinnedModelId?: string;
+  // Uploaded images in the request: only vision-capable models qualify
+  requiresVision?: boolean;
+  // Tokens the text of `messages` doesn't show (images, PDFs), for context and cost estimates
+  extraInputTokens?: number;
 }
 
 // ---------- Execution / tracking ----------
