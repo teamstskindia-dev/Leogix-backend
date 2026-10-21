@@ -1,6 +1,6 @@
 import { Inject, Injectable, Logger } from '@nestjs/common';
 import { isFreeModel, ROUTING_CONFIG, type RoutingConfig } from './config/routing.config.js';
-import { OpenRouterClient, OpenRouterError, type ChatMessageParam, type ChatParams } from './openrouter.client.js';
+import { hasFileParts, OpenRouterClient, OpenRouterError, type ChatMessageParam, type ChatParams } from './openrouter.client.js';
 import { ModelRegistryService } from './model-registry.service.js';
 import { CostOptimizerService } from './layers/cost-optimizer.service.js';
 import { validateResponse } from './response-validator.js';
@@ -119,6 +119,7 @@ export class LlmGatewayService {
                 : this.config.webSearch.style,
           }
         : undefined,
+      pdfEngine: hasFileParts(messages) ? process.env.PDF_PARSER_ENGINE || 'pdf-text' : undefined,
       timeoutMs: this.config.requestTimeoutMs,
       signal,
     };

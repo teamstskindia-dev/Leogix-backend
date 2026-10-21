@@ -1,4 +1,4 @@
-import { BadRequestException, HttpException, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ForbiddenException, HttpException, NotFoundException } from '@nestjs/common';
 import { AiService, userTierOf } from './ai.service.js';
 import { SYSTEM_PROMPT } from './models.js';
 import { RoutingError } from '../llm/layers/cost-optimizer.service.js';
@@ -49,6 +49,11 @@ function makeService(prisma = makePrisma(), routeImpl?: () => Promise<any>) {
     contextMessage: (m: any[]) => memoryFormatter.contextMessage(m),
     learnInBackground: vi.fn(),
   };
+  const attachments = {
+    findOwned: vi.fn(),
+    buildModelInput: vi.fn(),
+    linkToMessage: vi.fn().mockResolvedValue(undefined),
+  };
   const service = new AiService(
     prisma as any,
     router as any,
@@ -60,9 +65,10 @@ function makeService(prisma = makePrisma(), routeImpl?: () => Promise<any>) {
     quota as any,
     new ConversationMemoryService(prisma as any, client as any, loadRoutingConfig({})),
     userMemory as any,
+    attachments as any,
   );
   vi.spyOn(service, 'generateSmartTitle').mockResolvedValue('Test Title');
-  return { service, router, gateway, tracker, prisma, quota, userMemory };
+  return { service, router, gateway, tracker, prisma, quota, userMemory, attachments };
 }
 
 describe('AiService long-term memory (across chats)', () => {
@@ -70,7 +76,7 @@ describe('AiService long-term memory (across chats)', () => {
     const { service, userMemory } = makeService();
     userMemory.list.mockResolvedValue([{ id: 'm1', content: "Wants to be called 'buddy'.", createdAt: new Date() }]);
     const prepared = await service.prepareChat({ prompt: 'hello' }, OWNER as any);
-    const memory = prepared.messages.find((m) => m.role === 'system' && m.content.includes('buddy'));
+    const memory = prepared.messages.find((m) => m.role === 'system' && typeof m.content === 'string' && m.content.includes('buddy'));
     expect(memory).toBeDefined();
   });
 
@@ -183,6 +189,52 @@ describe('AiService.prepareChat', () => {
     });
     expect(prepared.conversationId).toBe(CONV_ID);
     await expect(prepared.titlePromise).resolves.toBe('Test Title');
+  });
+});
+
+describe('AiService attachments', () => {
+  const FILE_ID = '0b6f6c1e-3c7a-4a52-9d0b-7a1c2e4f5a60';
+  const withFile = (content = 'what is in this photo?') => ({
+    messages: [{ role: 'user' as const, content, attachmentIds: [FILE_ID] }],
+    conversationId: CONV_ID,
+  });
+
+  it('rejects files from guests', async () => {
+    const { service, attachments } = makeService();
+    await expect(service.prepareChat(withFile())).rejects.toBeInstanceOf(ForbiddenException);
+    expect(attachments.findOwned).not.toHaveBeenCalled();
+  });
+
+  it('routes to a vision model, sends the image parts and links the file to the saved message', async () => {
+    const prisma = makePrisma(OWNER.id);
+    prisma.message.create.mockResolvedValue({ id: 'msg-1' });
+    const { service, router, attachments } = makeService(prisma);
+    attachments.findOwned.mockResolvedValue(new Map([[FILE_ID, { id: FILE_ID, name: 'cat.png', kind: 'image' }]]));
+    const imageTurn = { role: 'user', content: [{ type: 'text', text: 'what is in this photo?' }, { type: 'image_url', image_url: { url: 'data:x' } }] };
+    attachments.buildModelInput.mockResolvedValue({
+      messages: [imageTurn],
+      routerMessages: [{ role: 'user', content: 'what is in this photo?\n[image: cat.png]' }],
+      requiresVision: true,
+      extraInputTokens: 1000,
+    });
+
+    const prepared = await service.prepareChat(withFile(), OWNER as any);
+
+    expect(attachments.findOwned).toHaveBeenCalledWith(OWNER.id, [FILE_ID]);
+    expect((router.route.mock.calls[0] as any[])[0]).toMatchObject({ requiresVision: true, extraInputTokens: 1000 });
+    expect(prepared.messages.at(-1)).toEqual(imageTurn);
+    expect(attachments.linkToMessage).toHaveBeenCalledWith(OWNER.id, [FILE_ID], 'msg-1');
+  });
+
+  it('accepts a message that is only a file, and titles the chat from the file name', async () => {
+    const prisma = makePrisma(OWNER.id);
+    const { service, attachments } = makeService(prisma);
+    attachments.findOwned.mockResolvedValue(new Map([[FILE_ID, { id: FILE_ID, name: 'report.pdf', kind: 'pdf' }]]));
+    attachments.buildModelInput.mockResolvedValue({ messages: [], routerMessages: [], requiresVision: false, extraInputTokens: 0 });
+    const titleSpy = vi.spyOn(service, 'generateSmartTitle');
+    const prepared = await service.prepareChat(withFile(''), OWNER as any);
+    expect(prepared.userText).toContain('report.pdf');
+    expect(titleSpy).toHaveBeenCalledWith(expect.stringContaining('report.pdf'), expect.any(String));
   });
 });
 

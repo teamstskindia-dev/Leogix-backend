@@ -2,6 +2,7 @@ import {
   Injectable,
   Logger,
   BadRequestException,
+  ForbiddenException,
   HttpException,
   HttpStatus,
   Inject,
@@ -20,7 +21,8 @@ import { UsageTrackerService, type TrackContext } from '../llm/usage-tracker.ser
 import { ModelRegistryService } from '../llm/model-registry.service.js';
 import { RoutingError } from '../llm/layers/cost-optimizer.service.js';
 import { estimateTokens } from '../llm/layers/prompt-classifier.service.js';
-import { OpenRouterClient } from '../llm/openrouter.client.js';
+import { OpenRouterClient, type ChatMessageParam } from '../llm/openrouter.client.js';
+import { AttachmentsService, type ModelInput, type TurnWithFiles } from '../uploads/attachments.service.js';
 import { isFreeModel, ROUTING_CONFIG, type RoutingConfig } from '../llm/config/routing.config.js';
 import type { RoutingDecision, UserTier, WebSource } from '../llm/llm.types.js';
 import type { Prisma } from '@prisma/client';
@@ -70,7 +72,8 @@ const SYSTEM_PROMPT_TOKENS = estimateTokens(SYSTEM_PROMPT);
 
 export interface PreparedChat {
   temperature: number;
-  messages: ChatMessage[];
+  // Text, or text + images/PDFs for turns that carry uploaded files
+  messages: ChatMessageParam[];
   decision: RoutingDecision;
   track: TrackContext;
   // The user's latest message (the fixed identity reply answers in its language)
@@ -118,6 +121,7 @@ export class AiService {
     private readonly quota: QuotaService,
     private readonly memory: ConversationMemoryService,
     private readonly userMemory: UserMemoryService,
+    private readonly attachments: AttachmentsService,
   ) {}
 
   getAvailableModels() {
@@ -266,17 +270,31 @@ export class AiService {
       throw new ServiceUnavailableException('AI service is not configured');
     }
 
-    const history: ChatMessage[] =
+    const turns: TurnWithFiles[] =
       dto.messages && dto.messages.length > 0
-        ? dto.messages.map((m) => ({ role: m.role, content: m.content }))
+        ? dto.messages.map((m) => ({
+            role: m.role,
+            content: m.content ?? '',
+            attachmentIds: m.role === 'user' && m.attachmentIds?.length ? m.attachmentIds : undefined,
+          }))
         : dto.prompt?.trim()
           ? [{ role: 'user', content: dto.prompt }]
           : [];
+    const history: ChatMessage[] = turns.map(({ role, content }) => ({ role, content }));
 
     const lastMessage = history[history.length - 1];
-    if (!lastMessage || lastMessage.role !== 'user') {
+    const lastAttachmentIds = turns[turns.length - 1]?.attachmentIds ?? [];
+    if (!lastMessage || lastMessage.role !== 'user' || (!lastMessage.content.trim() && !lastAttachmentIds.length)) {
       throw new BadRequestException('A user message is required');
     }
+
+    // Uploaded files are for logged-in users; their own files only
+    const allAttachmentIds = turns.flatMap((t) => t.attachmentIds ?? []);
+    if (allAttachmentIds.length && !user) throw new ForbiddenException('Please log in to attach files.');
+    const files = user && allAttachmentIds.length ? await this.attachments.findOwned(user.id, allAttachmentIds) : undefined;
+    // A message that is only a file still needs words for the title, memory and search rules
+    const promptText =
+      lastMessage.content.trim() || `About the attached file: ${lastAttachmentIds.map((id) => files?.get(id)?.name).join(', ')}`;
 
     const requestId = randomUUID();
     const userTier = userTierOf(user);
@@ -286,15 +304,20 @@ export class AiService {
     const quotaSubject: QuotaSubject = { tier: userTier, userId: user?.id, ip: clientIp };
     const quota = await this.quota.check(quotaSubject);
 
+    // Documents become text; images and PDFs become content parts (vision / file parser)
+    const modelInput: ModelInput | undefined = files ? await this.attachments.buildModelInput(turns, files) : undefined;
+
     // Layers 1-4: decide which model answers BEFORE generating anything
     let decision: RoutingDecision;
     try {
       decision = await this.router.route({
         requestId,
-        messages: history.map((m) => ({ role: m.role as 'user' | 'assistant', content: m.content })),
+        messages: modelInput?.routerMessages ?? history.map((m) => ({ role: m.role as 'user' | 'assistant', content: m.content })),
         systemPromptTokens: SYSTEM_PROMPT_TOKENS,
         userTier: quota.routingTier,
         pinnedModelId: dto.model && dto.model !== AUTO_MODEL ? dto.model : undefined,
+        requiresVision: modelInput?.requiresVision,
+        extraInputTokens: modelInput?.extraInputTokens,
       });
     } catch (err) {
       if (err instanceof RoutingError) this.tracker.record(track, null, { status: 'rejected', errorKind: err.kind });
@@ -308,11 +331,11 @@ export class AiService {
       messages: [
         { role: 'system', content: SYSTEM_PROMPT },
         { role: 'system', content: currentDateLine(dto.timeZone) },
-        ...history,
+        ...(modelInput?.messages ?? history),
       ],
       decision,
       track,
-      userText: lastMessage.content,
+      userText: promptText,
       fixedReply: isIdentityQuestion(lastMessage.content) ? identityReply(lastMessage.content) : undefined,
     };
 
@@ -321,13 +344,13 @@ export class AiService {
       const remembered = this.userMemory.contextMessage(await this.userMemory.list(user.id));
       if (remembered) prepared.messages.splice(2, 0, remembered);
       // "Call me buddy", "I'm a teacher", "forget that": update the memory in the background
-      this.userMemory.learnInBackground(user.id, lastMessage.content);
+      if (lastMessage.content.trim()) this.userMemory.learnInBackground(user.id, lastMessage.content);
     }
 
     // News, prices, scores, weather, "latest ...": answer from a live web search (daily allowance)
     // Decided by the keyword rules or by the decider model that read the prompt
     const wantsSearch =
-      needsWebSearch(lastMessage.content, decision.classification.taskType) || !!decision.classification.needsWebSearch;
+      needsWebSearch(promptText, decision.classification.taskType) || !!decision.classification.needsWebSearch;
     if (!prepared.fixedReply && wantsSearch) {
       if (await this.quota.canSearch(quotaSubject)) {
         decision.webSearch = true;
@@ -368,13 +391,11 @@ export class AiService {
 
     await this.quota.consume(quotaSubject);
 
-    if (dto.regenerate) {
-      await this.prepareRegeneration(conversationId, lastMessage.content);
-    } else {
-      await this.prisma.message.create({
-        data: { conversationId, role: 'user', content: lastMessage.content },
-      });
-    }
+    const savedUserMessageId = dto.regenerate
+      ? await this.prepareRegeneration(conversationId, lastMessage.content)
+      : (await this.prisma.message.create({ data: { conversationId, role: 'user', content: lastMessage.content } })).id;
+    // The files now belong to this message, so the chat shows them when reopened
+    if (savedUserMessageId) await this.attachments.linkToMessage(userId, lastAttachmentIds, savedUserMessageId);
 
     prepared.conversationId = conversationId;
 
@@ -384,10 +405,10 @@ export class AiService {
 
     const needsTitle =
       conversation.title === DEFAULT_TITLE ||
-      (conversation.title === GREETING_TITLE && !GREETING.test(lastMessage.content.trim()));
+      (conversation.title === GREETING_TITLE && !GREETING.test(promptText.trim()));
     if (needsTitle && !dto.regenerate) {
       // Runs in parallel with the main completion so the first token is not delayed
-      const titleSource = prepared.fixedReply ? Promise.resolve(ABOUT_TITLE) : this.generateSmartTitle(lastMessage.content, requestId);
+      const titleSource = prepared.fixedReply ? Promise.resolve(ABOUT_TITLE) : this.generateSmartTitle(promptText, requestId);
       prepared.titlePromise = titleSource
         .then(async (title) => {
           await this.prisma.conversation.update({
@@ -407,9 +428,9 @@ export class AiService {
 
   /**
    * Regenerate = answer the same last question again. The previous answer is replaced, and the
-   * user's message is not stored a second time.
+   * user's message is not stored a second time. Returns the id of a newly stored user message.
    */
-  private async prepareRegeneration(conversationId: string, prompt: string) {
+  private async prepareRegeneration(conversationId: string, prompt: string): Promise<string | undefined> {
     const recent = await this.prisma.message.findMany({
       where: { conversationId },
       orderBy: { createdAt: 'desc' },
@@ -422,7 +443,7 @@ export class AiService {
     }
     if (last?.role === 'user' && last.content === prompt) return; // previous attempt never got an answer
     // History doesn't match (e.g. edited client-side): store the prompt like a normal message
-    await this.prisma.message.create({ data: { conversationId, role: 'user', content: prompt } });
+    return (await this.prisma.message.create({ data: { conversationId, role: 'user', content: prompt } })).id;
   }
 
   async usage(user?: AuthUser, clientIp?: string) {

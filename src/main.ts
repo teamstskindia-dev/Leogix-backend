@@ -44,15 +44,12 @@ async function bootstrap() {
   if (isProduction && allowedOrigins.length === 0) {
     logger.warn('ALLOWED_ORIGIN is not set: browser cross-origin requests will be blocked');
   }
-
   app.enableCors({
     origin: allowedOrigins,
     methods: ['GET', 'POST', 'PATCH', 'DELETE', 'OPTIONS'],
     allowedHeaders: ['Content-Type', 'Authorization'],
   });
-
   app.enableShutdownHooks();
-
   const port = process.env.PORT ?? 8080;
   await app.listen(port);
   logger.log(`Ask Leo backend is running on port ${port}`);
