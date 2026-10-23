@@ -95,17 +95,18 @@ describe('AiService long-chat memory and titles', () => {
   it('gives the model the summary of older messages right after the system prompt', async () => {
     const { service } = makeService(makePrisma(OWNER.id, 'Trip Plan', '- User is planning a Goa trip in May'));
     const prepared = await service.prepareChat(ask('what was my budget?'), OWNER as any);
-    expect(prepared.messages[0].content).toBe(SYSTEM_PROMPT);
-    expect(prepared.messages[1].role).toBe('system');
-    expect(prepared.messages[1].content).toContain('Goa trip');
+    const system = prepared.messages[0].content as string;
+    expect(system.startsWith(SYSTEM_PROMPT)).toBe(true);
+    expect(system.indexOf('Goa trip')).toBeGreaterThan(SYSTEM_PROMPT.length);
+    expect(system.indexOf('Goa trip')).toBeLessThan(system.indexOf('Current date and time'));
     expect(prepared.messages.at(-1)!.content).toBe('what was my budget?');
   });
 
   it('adds nothing when the chat has no summary yet', async () => {
     const { service } = makeService(makePrisma(OWNER.id, 'Trip Plan'));
     const prepared = await service.prepareChat(ask('hello again'), OWNER as any);
-    // system prompt + today's date, no memory summary
-    expect(prepared.messages.filter((m) => m.role === 'system')).toHaveLength(2);
+    expect(prepared.messages.filter((m) => m.role === 'system')).toHaveLength(1);
+    expect(prepared.messages[0].content).not.toContain('Summary of the earlier part');
     expect(prepared.titlePromise).toBeUndefined();
   });
 
@@ -127,9 +128,30 @@ describe('AiService.prepareChat', () => {
         { role: 'user', content: 'how are you' },
       ],
     });
-    expect(prepared.messages[0]).toEqual({ role: 'system', content: SYSTEM_PROMPT });
-    expect(prepared.messages[1].content).toMatch(/^Current date and time for the user: /);
-    expect(prepared.messages).toHaveLength(5);
+    // One system message (prompt + today's date), then the turns in strict alternation
+    expect(prepared.messages.map((m) => m.role)).toEqual(['system', 'user', 'assistant', 'user']);
+    expect(prepared.messages[0].content).toMatch(new RegExp(`^${SYSTEM_PROMPT.slice(0, 40)}[\\s\\S]*\\n\\nCurrent date and time for the user: `));
+    expect(prepared.temperature).toBeUndefined();
+  });
+
+  it('sends one system message and strictly alternating turns, even from messy history', async () => {
+    const { service } = makeService();
+    const prepared = await service.prepareChat({
+      messages: [
+        { role: 'assistant', content: 'Welcome!' },
+        { role: 'user', content: 'what is RAM' },
+        { role: 'user', content: 'what is RAM?' },
+        { role: 'assistant', content: 'RAM is memory.' },
+        { role: 'assistant', content: 'It is fast.' },
+        { role: 'user', content: 'and ROM' },
+      ],
+    });
+    expect(prepared.messages).toEqual([
+      expect.objectContaining({ role: 'system' }),
+      { role: 'user', content: 'what is RAM\n\nwhat is RAM?' },
+      { role: 'assistant', content: 'RAM is memory.\n\nIt is fast.' },
+      { role: 'user', content: 'and ROM' },
+    ]);
   });
 
   it('rejects requests whose last message is not from the user', async () => {

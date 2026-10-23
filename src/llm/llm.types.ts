@@ -88,7 +88,28 @@ export interface ModelSpec {
   quality: Record<TaskType, number>;
   fallbackPricing: { inputPerMTok: number; outputPerMTok: number };
   // Optional OpenRouter provider routing preferences (e.g. prefer Groq for speed)
-  providerPreferences?: { order?: string[]; allow_fallbacks?: boolean };
+  providerPreferences?: ProviderPreferences;
+  // Set on OpenRouter's Auto Router: it picks the real model per prompt with these settings
+  autoRouter?: AutoRouterSettings;
+}
+
+/** OpenRouter `provider` object: which servers may run the model, and in what order. */
+export interface ProviderPreferences {
+  order?: string[];
+  allow_fallbacks?: boolean;
+  // Try the fastest (or cheapest) server for the model first
+  sort?: 'latency' | 'throughput' | 'price';
+  // Skip servers above this price, in USD per 1M tokens
+  max_price?: { prompt?: number; completion?: number };
+}
+
+export type AutoCostTier = 'low' | 'medium' | 'high' | 'xhigh' | 'max';
+
+/** The `auto-router` plugin settings sent with `openrouter/auto`. */
+export interface AutoRouterSettings {
+  costTier: AutoCostTier;
+  allowedModels: string[];
+  excludedModels: string[];
 }
 
 export interface RegisteredModel extends ModelSpec {
@@ -149,6 +170,8 @@ export interface RoutingDecision {
   webSearch?: boolean;
   // The question asks about several things ("laravel and nestjs"): let the model search each one
   webSearchMultiPart?: boolean;
+  // Same id for every message of a chat: OpenRouter keeps the chat on the same model and server
+  sessionId?: string;
 }
 
 export interface RouteRequest {
@@ -162,6 +185,8 @@ export interface RouteRequest {
   requiresVision?: boolean;
   // Tokens the text of `messages` doesn't show (images, PDFs), for context and cost estimates
   extraInputTokens?: number;
+  // The chat this message belongs to (or the request for guests)
+  sessionId?: string;
 }
 
 // ---------- Execution / tracking ----------
