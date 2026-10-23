@@ -1,14 +1,14 @@
-# Every push / PR to production-hardening: typecheck, lint, unit tests, build.
-# Pushes to production-hardening then also build the Docker image and publish it to GHCR as
+# Every push / PR to main: typecheck, lint, unit tests, build.
+# Pushes to main then also build the Docker image and publish it to GHCR as
 # :production (plus an immutable :sha-<commit>). The server's Watchtower (docker-compose.prod.yml)
 # picks up :production within 5 minutes and restarts the API, so no deploy secrets are needed here.
 name: CI/CD
 
 on:
   push:
-    branches: [production-hardening]
+    branches: [main]
   pull_request:
-    branches: [production-hardening]
+    branches: [main]
   workflow_dispatch:
 
 concurrency:
@@ -48,7 +48,7 @@ jobs:
   image:
     name: Build & push image
     needs: test
-    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/production-hardening'
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
       contents: read
