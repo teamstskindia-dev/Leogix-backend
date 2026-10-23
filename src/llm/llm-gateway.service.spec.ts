@@ -60,6 +60,19 @@ describe('LlmGatewayService.complete', () => {
     expect(result.fallbackCount).toBe(0);
   });
 
+  it('sends the task-based temperature / top_p, and none to reasoning models', async () => {
+    const { gateway, decision, messages, client } = await setup();
+    client.complete.mockResolvedValue(ok());
+    const coder = { ...decision.selected, model: { ...decision.selected.model, reasoning: false, family: 'qwen' } };
+    await gateway.complete({ ...decision, selected: coder, classification: { ...decision.classification, taskType: 'coding' } }, messages);
+    expect(client.complete.mock.calls[0][0]).toMatchObject({ temperature: 0.2, topP: 0.1 });
+
+    const thinker = { ...decision.selected, model: { ...decision.selected.model, reasoning: true } };
+    await gateway.complete({ ...decision, selected: thinker }, messages);
+    expect(client.complete.mock.calls[1][0].temperature).toBeUndefined();
+    expect(client.complete.mock.calls[1][0].topP).toBeUndefined();
+  });
+
   it('keeps estimated and actual cost separate (provider cost preferred)', async () => {
     const { gateway, decision, messages, client } = await setup();
     client.complete.mockResolvedValue(ok());

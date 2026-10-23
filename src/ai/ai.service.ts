@@ -17,7 +17,7 @@ import { AUTO_MODEL, SYSTEM_PROMPT } from './models.js';
 import type { AuthUser } from '../auth/authenticated-request.js';
 import { LlmRouterService } from '../llm/llm-router.service.js';
 import { GenerationError, LlmGatewayService, type GenerationResult } from '../llm/llm-gateway.service.js';
-import { UsageTrackerService, type TrackContext } from '../llm/usage-tracker.service.js';
+import { answeredBy, UsageTrackerService, type TrackContext } from '../llm/usage-tracker.service.js';
 import { ModelRegistryService } from '../llm/model-registry.service.js';
 import { RoutingError } from '../llm/layers/cost-optimizer.service.js';
 import { estimateTokens } from '../llm/layers/prompt-classifier.service.js';
@@ -31,6 +31,7 @@ import { ConversationMemoryService } from './conversation-memory.service.js';
 import { UserMemoryService } from './user-memory.service.js';
 import { findLeak, identityReply, isIdentityQuestion, LeakGuard, sanitizeAnswer } from './identity-guard.js';
 import { currentDateLine, isMultiPart, needsWebSearch, WEB_ANSWER_GUIDE } from './web-search.js';
+import { toProviderMessages } from './message-format.js';
 
 const DEFAULT_TITLE = 'New Chat';
 // Title for chats that start with a greeting; replaced once the user asks something real
@@ -71,8 +72,10 @@ const GREETING = /^(hi+|hello+|hey+|hola|namaste|good\s+(morning|afternoon|eveni
 const SYSTEM_PROMPT_TOKENS = estimateTokens(SYSTEM_PROMPT);
 
 export interface PreparedChat {
-  temperature: number;
-  // Text, or text + images/PDFs for turns that carry uploaded files
+  // Only when the request sets one; otherwise the gateway uses the task's default
+  temperature?: number;
+  // One system message, then strictly alternating user/assistant turns (text, or text +
+  // images/PDFs for turns that carry uploaded files)
   messages: ChatMessageParam[];
   decision: RoutingDecision;
   track: TrackContext;
@@ -318,6 +321,7 @@ export class AiService {
         pinnedModelId: dto.model && dto.model !== AUTO_MODEL ? dto.model : undefined,
         requiresVision: modelInput?.requiresVision,
         extraInputTokens: modelInput?.extraInputTokens,
+        sessionId: dto.conversationId ?? requestId,
       });
     } catch (err) {
       if (err instanceof RoutingError) this.tracker.record(track, null, { status: 'rejected', errorKind: err.kind });
@@ -326,7 +330,7 @@ export class AiService {
     if (quota.notice && !decision.notice) decision.notice = quota.notice;
 
     const prepared: PreparedChat = {
-      temperature: dto.temperature ?? 0.7,
+      temperature: dto.temperature,
       // Today's date and time, so "what's the time / date / day" never needs a guess
       messages: [
         { role: 'system', content: SYSTEM_PROMPT },
@@ -357,9 +361,10 @@ export class AiService {
         decision.webSearchMultiPart = isMultiPart(lastMessage.content);
         prepared.messages.push({ role: 'system', content: WEB_ANSWER_GUIDE });
         // Search answers are research: let the model in the plan that is best at research write
-        // it (never a free one, they stall on long pages), cheaper ones stay as backups
+        // it (never a free one, they stall on long pages), cheaper ones stay as backups.
+        // The Auto Router already picks per prompt, so it stays first.
         const paid = [decision.selected, ...decision.fallbacks].filter((c) => !isFreeModel(c.model.id));
-        if (paid.length) {
+        if (paid.length && !decision.selected.model.autoRouter) {
           const research = (c: (typeof paid)[number]) => c.model.quality.research;
           const best = [...paid].sort((a, b) => research(b) - research(a) || a.estimatedCostUsd - b.estimatedCostUsd)[0];
           decision.selected = best;
@@ -373,6 +378,7 @@ export class AiService {
 
     if (!user || !dto.conversationId) {
       await this.quota.consume(quotaSubject);
+      prepared.messages = toProviderMessages(prepared.messages);
       return prepared;
     }
 
@@ -423,6 +429,7 @@ export class AiService {
         });
     }
 
+    prepared.messages = toProviderMessages(prepared.messages);
     return prepared;
   }
 
@@ -457,7 +464,7 @@ export class AiService {
     result?: GenerationResult,
     sources: WebSource[] = [],
   ) {
-    const model = result?.candidate.model.id;
+    const model = result ? answeredBy(result) : undefined;
     const tokens =
       result?.usage.inputTokens !== undefined && result.usage.outputTokens !== undefined
         ? result.usage.inputTokens + result.usage.outputTokens

@@ -4,6 +4,7 @@ import { hasFileParts, OpenRouterClient, OpenRouterError, type ChatMessageParam,
 import { ModelRegistryService } from './model-registry.service.js';
 import { CostOptimizerService } from './layers/cost-optimizer.service.js';
 import { validateResponse } from './response-validator.js';
+import { samplingParams } from './sampling.js';
 import type { CandidateModel, RoutingDecision, UsageRecord, ValidationOutcome, WebSource } from './llm.types.js';
 
 export interface GenerationResult {
@@ -99,8 +100,8 @@ export class LlmGatewayService {
         candidate === decision.selected
           ? decision.maxOutputTokens
           : this.optimizer.maxOutputTokens(candidate, decision.classification),
-      // Reasoning models ignore temperature; only send effort to models that think
-      temperature: candidate.model.reasoning ? undefined : temperature,
+      // Task-based temperature / top_p (none for reasoning models); only send effort to models that think
+      ...samplingParams(candidate.model, decision.classification.taskType, temperature),
       reasoningEffort: candidate.model.reasoning
         ? decision.reasoningEffort === 'none' && candidate.model.reasoningAlwaysOn
           ? 'low'
@@ -108,6 +109,8 @@ export class LlmGatewayService {
         : undefined,
       jsonMode: decision.classification.responseFormat === 'json',
       providerPreferences: candidate.model.providerPreferences,
+      autoRouter: candidate.model.autoRouter,
+      sessionId: decision.sessionId,
       webSearch: decision.webSearch
         ? {
             ...this.config.webSearch,
@@ -127,7 +130,8 @@ export class LlmGatewayService {
 
   private actualCost(candidate: CandidateModel, usage: UsageRecord) {
     if (usage.providerCostUsd !== undefined) return { actualCostUsd: usage.providerCostUsd, costSource: 'provider' as const };
-    if (usage.inputTokens !== undefined && usage.outputTokens !== undefined) {
+    // The Auto Router's price depends on the model it picked: only the provider's figure is right
+    if (usage.inputTokens !== undefined && usage.outputTokens !== undefined && !candidate.model.autoRouter) {
       return {
         actualCostUsd: this.registry.computeCost(candidate.model, usage.inputTokens, usage.outputTokens),
         costSource: 'computed' as const,

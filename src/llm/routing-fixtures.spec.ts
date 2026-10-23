@@ -10,8 +10,9 @@ import { CostOptimizerService } from './layers/cost-optimizer.service.js';
 import { LlmRouterService } from './llm-router.service.js';
 import type { ModelSpec } from './llm.types.js';
 
+// Routing tests exercise Leo's own four layers unless they turn the Auto Router on
 export function makeRoutingStack(env: Record<string, string> = {}, catalog: ModelSpec[] = MODEL_CATALOG) {
-  const config = loadRoutingConfig(env);
+  const config = loadRoutingConfig({ ROUTER_ENGINE: 'leo', ...env });
   const settings = loadOpenRouterSettings({ OPENROUTER_API_KEY: 'test-key' });
   const client = {
     isConfigured: () => true,
@@ -25,7 +26,7 @@ export function makeRoutingStack(env: Record<string, string> = {}, catalog: Mode
   const families = new FamilySelectorService(config);
   const versions = new VersionSelectorService(config, registry);
   const optimizer = new CostOptimizerService(config);
-  const router = new LlmRouterService(registry, classifier, families, versions, optimizer);
+  const router = new LlmRouterService(registry, classifier, families, versions, optimizer, config);
   return { config, client, registry, classifier, families, versions, optimizer, router };
 }
 

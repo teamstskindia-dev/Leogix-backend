@@ -18,6 +18,7 @@ import { LoginDto } from './dto/login.dto.js';
 import { AuthTokenService } from './auth-token.service.js';
 import { MailService, actionEmail, codeEmail } from '../mail/mail.service.js';
 import { getJwtSecret } from './jwt-secret.js';
+import { effectiveRole } from './admin.js';
 
 // Sign-up email codes
 const SIGNUP_CODE_TTL_MS = 10 * 60 * 1000; // 10 minutes
@@ -60,7 +61,7 @@ const toPublicUser = (user: SessionUser): PublicUser => ({
   email: user.email,
   name: user.name,
   avatarUrl: user.avatarUrl,
-  role: user.role,
+  role: effectiveRole(user),
   plan: user.plan,
   planExpiresAt: user.planExpiresAt,
   emailVerified: user.emailVerified,
@@ -84,7 +85,7 @@ export class AuthService {
     const accessToken = this.jwtService.sign({
       sub: user.id,
       email: user.email,
-      role: user.role,
+      role: effectiveRole(user),
       plan: user.plan,
       // Token version: bumping it on the user invalidates every JWT issued before
       tv: user.tokenVersion,

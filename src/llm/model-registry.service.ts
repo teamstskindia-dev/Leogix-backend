@@ -114,7 +114,8 @@ export class ModelRegistryService implements OnModuleInit {
     };
   }
 
-  private isCoolingDown(id: string) {
+  /** Rate-limited / failing recently (see markUnhealthy), so routing skips it for a while. */
+  isCoolingDown(id: string) {
     const until = this.cooldownUntil.get(id);
     if (!until) return false;
     if (this.now() >= until) {
