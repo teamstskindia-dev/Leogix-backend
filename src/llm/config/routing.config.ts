@@ -1,4 +1,4 @@
-import type { Complexity, ModelTier, ReasoningEffort, TaskType, UserTier } from '../llm.types.js';
+import type { AutoCostTier, Complexity, ModelTier, ProviderPreferences, ReasoningEffort, TaskType, UserTier } from '../llm.types.js';
 
 /**
  * All routing knobs live here. Defaults are sensible for a small product; every value
@@ -7,6 +7,23 @@ import type { Complexity, ModelTier, ReasoningEffort, TaskType, UserTier } from 
 export interface RoutingConfig {
   // Testing without credits: route only between OpenRouter `:free` models
   freeMode: boolean;
+  // Hybrid routing: simple requests go to Leo's own four layers (cheapest good model, fast);
+  // from `minComplexity` up, OpenRouter's Auto Router picks the model from what the market uses
+  // for that kind of task, with Leo's own pick as the fallback.
+  autoRouter: {
+    enabled: boolean;
+    model: string;
+    minComplexity: Complexity;
+    // Band of models per plan: low | medium | high | xhigh | max (most capable).
+    // `standard` for medium requests, `complex` for high-complexity ones.
+    costTier: Record<UserTier, { standard: AutoCostTier; complex: AutoCostTier }>;
+    // Highest output price per 1M tokens per plan (0 = no cap), so one message can't get expensive
+    maxOutputPricePerMTok: Record<UserTier, number>;
+    // Fastest server first for whichever model is picked
+    providerSort?: ProviderPreferences['sort'];
+    allowedModels: string[];
+    excludedModels: string[];
+  };
   // Paid mode: also route simple requests to OpenRouter's free models (cost $0). Free models are
   // rate-limited (20/min, 1000/day with purchased credits), so a paid model is always the fallback.
   freeModels: { enabled: boolean; maxComplexity: Complexity };
@@ -92,10 +109,41 @@ function json<T>(value: string | undefined, fallback: T): T {
   }
 }
 
+const COST_TIERS: AutoCostTier[] = ['low', 'medium', 'high', 'xhigh', 'max'];
+const costTier = (value: string | undefined, fallback: AutoCostTier): AutoCostTier =>
+  COST_TIERS.find((t) => t === value) ?? fallback;
+const list = (value: string | undefined) =>
+  (value ?? '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+
 export function loadRoutingConfig(env: Record<string, string | undefined> = process.env): RoutingConfig {
   const freeMode = bool(env.ROUTER_FREE_MODE, false);
+  const sort = env.ROUTER_AUTO_PROVIDER_SORT ?? 'latency';
   return {
     freeMode,
+    autoRouter: {
+      // ROUTER_ENGINE=leo switches back to Leo's own router only
+      enabled: !freeMode && (env.ROUTER_ENGINE ?? 'openrouter-auto') === 'openrouter-auto',
+      model: env.ROUTER_AUTO_MODEL || 'openrouter/auto',
+      // low = every request (most expensive); medium = simple ones stay on Leo's cheap layers
+      minComplexity: (['low', 'medium', 'high'] as const).find((c) => c === env.ROUTER_AUTO_MIN_COMPLEXITY) ?? 'medium',
+      // Stronger bands only for harder requests; Pro may reach the most capable band
+      costTier: {
+        guest: { standard: costTier(env.ROUTER_AUTO_COST_TIER_GUEST, 'medium'), complex: costTier(env.ROUTER_AUTO_COST_TIER_GUEST_COMPLEX, 'high') },
+        free: { standard: costTier(env.ROUTER_AUTO_COST_TIER_FREE, 'medium'), complex: costTier(env.ROUTER_AUTO_COST_TIER_FREE_COMPLEX, 'high') },
+        pro: { standard: costTier(env.ROUTER_AUTO_COST_TIER_PRO, 'high'), complex: costTier(env.ROUTER_AUTO_COST_TIER_PRO_COMPLEX, 'max') },
+      },
+      maxOutputPricePerMTok: {
+        guest: num(env.ROUTER_AUTO_MAX_OUTPUT_PRICE_GUEST, 10),
+        free: num(env.ROUTER_AUTO_MAX_OUTPUT_PRICE_FREE, 10),
+        pro: num(env.ROUTER_AUTO_MAX_OUTPUT_PRICE_PRO, 25),
+      },
+      providerSort: sort === 'latency' || sort === 'throughput' || sort === 'price' ? sort : undefined,
+      allowedModels: list(env.ROUTER_AUTO_ALLOWED_MODELS),
+      excludedModels: list(env.ROUTER_AUTO_EXCLUDED_MODELS),
+    },
     freeModels: {
       // Off by default: free endpoints were slow (queues, rate limits) and weaker than users expect
       enabled: !freeMode && bool(env.ROUTER_USE_FREE_MODELS, false),
@@ -181,10 +229,7 @@ export function loadRoutingConfig(env: Record<string, string | undefined> = proc
     retryBackoffMs: 600,
     unhealthyCooldownMs: num(env.ROUTER_UNHEALTHY_COOLDOWN_MS, 60_000),
     evaluationOverrides: json(env.ROUTER_EVAL_OVERRIDES, {}),
-    disabledModels: (env.ROUTER_DISABLED_MODELS ?? '')
-      .split(',')
-      .map((s) => s.trim())
-      .filter(Boolean),
+    disabledModels: list(env.ROUTER_DISABLED_MODELS),
   };
 }
 

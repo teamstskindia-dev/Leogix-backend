@@ -13,6 +13,7 @@ import { MailModule } from './mail/mail.module.js';
 import { QuotaModule } from './quota/quota.module.js';
 import { BillingModule } from './billing/billing.module.js';
 import { UploadsModule } from './uploads/uploads.module.js';
+import { AdminModule } from './admin/admin.module.js';
 
 @Module({
   imports: [
@@ -46,6 +47,7 @@ import { UploadsModule } from './uploads/uploads.module.js';
     UploadsModule,
     AiModule,
     ChatModule,
+    AdminModule,
   ],
   controllers: [AppController],
   providers: [

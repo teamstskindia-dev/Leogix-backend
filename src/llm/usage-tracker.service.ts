@@ -10,6 +10,11 @@ export interface TrackContext {
   userTier: UserTier;
 }
 
+/** The model that wrote the answer: with the Auto Router, the one it picked (OpenRouter reports it). */
+export function answeredBy(result: Pick<GenerationResult, 'candidate' | 'servedModel'>): string {
+  return result.candidate.model.autoRouter && result.servedModel ? result.servedModel : result.candidate.model.id;
+}
+
 export type TrackOutcome =
   | { status: 'success' | 'aborted'; result: GenerationResult }
   | { status: 'failed'; errorKind: string; retryCount: number; fallbackCount: number; finalModel?: string; latencyMs: number }
@@ -42,7 +47,7 @@ export class UsageTrackerService {
       classificationConfidence: c?.confidence ?? 0,
       candidateModels: decision?.candidates.map((x) => x.model.id) ?? [],
       selectedModel: sel?.model.id ?? 'none',
-      finalModel: result?.candidate.model.id ?? ('finalModel' in outcome ? (outcome.finalModel ?? null) : null),
+      finalModel: (result && answeredBy(result)) ?? ('finalModel' in outcome ? (outcome.finalModel ?? null) : null),
       selectionReason: decision?.reason ?? ('errorKind' in outcome ? outcome.errorKind : ''),
       withinPolicy: decision?.withinPolicy ?? false,
       estInputTokens: sel?.estimatedInputTokens ?? 0,

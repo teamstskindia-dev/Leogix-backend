@@ -1,7 +1,7 @@
 import { Inject, Injectable, Logger } from '@nestjs/common';
 import OpenAI from 'openai';
 import { OPENROUTER_SETTINGS, type OpenRouterSettings } from './openrouter.settings.js';
-import type { ProviderErrorKind, ReasoningEffort, UsageRecord, WebSource } from './llm.types.js';
+import type { AutoRouterSettings, ProviderErrorKind, ProviderPreferences, ReasoningEffort, UsageRecord, WebSource } from './llm.types.js';
 
 
 export type ContentPart =
@@ -27,9 +27,14 @@ export interface ChatParams {
   messages: ChatMessageParam[];
   maxTokens: number;
   temperature?: number;
+  topP?: number;
   reasoningEffort?: ReasoningEffort;
   jsonMode?: boolean;
-  providerPreferences?: { order?: string[]; allow_fallbacks?: boolean };
+  providerPreferences?: ProviderPreferences;
+  // With model `openrouter/auto`: the band of models it may pick from, and allow/deny lists
+  autoRouter?: AutoRouterSettings;
+  // Keeps one chat on the same model and server (Auto Router stickiness, prompt caching)
+  sessionId?: string;
   // Give the model fresh results from the web before it answers (OpenRouter web plugin)
   webSearch?: { style: 'auto' | 'tool' | 'plugin'; engine: string; mode?: string; maxResults: number; maxSearches: number };
   // Set when the messages carry a PDF: how OpenRouter reads it (pdf-text = free, mistral-ocr = scans, native)
@@ -107,6 +112,14 @@ export class OpenRouterClient {
 
   private buildBody(params: ChatParams, stream: boolean) {
     const plugins: Record<string, unknown>[] = [];
+    if (params.autoRouter) {
+      plugins.push({
+        id: 'auto-router',
+        cost_tier: params.autoRouter.costTier,
+        ...(params.autoRouter.allowedModels.length ? { allowed_models: params.autoRouter.allowedModels } : {}),
+        ...(params.autoRouter.excludedModels.length ? { excluded_models: params.autoRouter.excludedModels } : {}),
+      });
+    }
     if (params.webSearch && params.webSearch.style !== 'tool') {
       plugins.push({
         id: 'web',
@@ -123,6 +136,7 @@ export class OpenRouterClient {
       messages: params.messages,
       max_tokens: params.maxTokens,
       ...(params.temperature !== undefined ? { temperature: params.temperature } : {}),
+      ...(params.topP !== undefined ? { top_p: params.topP } : {}),
       ...(params.jsonMode ? { response_format: { type: 'json_object' } } : {}),
       // Streaming requests include the thinking so users see progress instead of a blank wait
       ...(params.reasoningEffort === 'none'
@@ -130,7 +144,8 @@ export class OpenRouterClient {
         : params.reasoningEffort
           ? { reasoning: { effort: params.reasoningEffort, exclude: !stream } }
           : {}),
-      ...(params.providerPreferences ? { provider: params.providerPreferences } : {}),
+      ...(params.providerPreferences && Object.keys(params.providerPreferences).length ? { provider: params.providerPreferences } : {}),
+      ...(params.sessionId ? { session_id: params.sessionId } : {}),
       ...(params.webSearch?.style === 'tool'
         ? {
             // Server tool: OpenRouter runs the searches the model asks for (e.g. one per framework)
