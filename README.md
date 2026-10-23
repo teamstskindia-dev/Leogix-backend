@@ -72,7 +72,7 @@ Postgres container, so it never touches the hosted database.
 ## CI/CD
 
 `.github/workflows/ci-cd.yml` runs typecheck, lint, unit tests and build on every push / PR to
-`production-hardening`. A push to `production-hardening` then builds the image and publishes it as
+`main`. A push to `main` then builds the image and publishes it as
 `ghcr.io/teamstskindia-dev/leogix-backend:production` (plus `:sha-<commit>`).
 
 On the server, `docker-compose.prod.yml` (in `/opt/leogix-backend`) runs the API plus its own
