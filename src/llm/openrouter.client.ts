@@ -157,6 +157,8 @@ export class OpenRouterClient {
                   ...(params.webSearch.mode ? { mode: params.webSearch.mode } : {}),
                   max_results: params.webSearch.maxResults,
                   max_total_results: params.webSearch.maxResults * params.webSearch.maxSearches,
+                  // Hard cap on searches in this request (each one is billed)
+                  max_uses: params.webSearch.maxSearches,
                   search_context_size: 'medium',
                 },
               },
@@ -194,10 +196,13 @@ export class OpenRouterClient {
   private static readUsage(usage: any): UsageRecord {
     if (!usage) return {};
     const cost = Number(usage.cost);
+    // The docs say `server_tool_use`; the API currently sends `server_tool_use_details`
+    const searches = Number((usage.server_tool_use_details ?? usage.server_tool_use)?.web_search_requests);
     return {
       inputTokens: usage.prompt_tokens ?? undefined,
       outputTokens: usage.completion_tokens ?? undefined,
       providerCostUsd: Number.isFinite(cost) ? cost : undefined,
+      ...(Number.isFinite(searches) && searches > 0 ? { webSearches: searches } : {}),
     };
   }
 

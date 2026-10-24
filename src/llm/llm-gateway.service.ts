@@ -47,6 +47,7 @@ const addUsage = (a: UsageRecord, b: UsageRecord): UsageRecord => ({
   inputTokens: sum(a.inputTokens, b.inputTokens),
   outputTokens: sum(a.outputTokens, b.outputTokens),
   providerCostUsd: sum(a.providerCostUsd, b.providerCostUsd),
+  webSearches: sum(a.webSearches, b.webSearches),
 });
 
 const CONTINUE_PROMPT =
@@ -121,7 +122,10 @@ export class LlmGatewayService {
                   : 'plugin'
                 : this.config.webSearch.style,
           }
-        : undefined,
+        : decision.webSearchOnDemand
+          ? // The model decides: the search tool, one search at most (only charged if it is used)
+            { ...this.config.webSearch, style: 'tool', maxSearches: 1 }
+          : undefined,
       pdfEngine: hasFileParts(messages) ? process.env.PDF_PARSER_ENGINE || 'pdf-text' : undefined,
       timeoutMs: this.config.requestTimeoutMs,
       signal,

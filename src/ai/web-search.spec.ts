@@ -15,6 +15,13 @@ describe('needsWebSearch', () => {
     ['search karo iPhone 18 launch date', 'general'],
     ['Google karke batao Tata Motors share price', 'general'],
     ['abhi market mein kya chal raha hai', 'general'],
+    // "bug" makes the rules call these debugging, but they ask about recent news
+    ['ok scan the internet and tell me about a recent php bug/vulnerability that put the majority of php running web apps at risk', 'debugging'],
+    ['can you explain in simple terms for what was the latest php bug that put most php apps at risk', 'debugging'],
+    ['no i am talking about the php bug that has been in news in the last month', 'debugging'],
+    ['Any recent CVE in OpenSSL?', 'technical_analysis'],
+    ['check the web for Node 26 release notes', 'coding'],
+    ['find online the best laptops under 60000', 'general'],
   ] as const)('searches: %s', (q, task) => {
     expect(needsWebSearch(q, task)).toBe(true);
   });
@@ -30,6 +37,11 @@ describe('needsWebSearch', () => {
     ['Implement a search bar in React', 'coding'],
     ['Mujhe ek motivational quote do', 'casual'],
     ['Kal ka plan banane mein help karo', 'general'],
+    // The user's own code, not news
+    ['I have a new bug in my app since version 2, how do I debug it?', 'debugging'],
+    ['Fix the security vulnerability in this login code', 'debugging'],
+    ['My recent release crashes with TypeError', 'debugging'],
+    ['Explain what a zero-day vulnerability is', 'general'],
   ] as const)('does not search: %s', (q, task) => {
     expect(needsWebSearch(q, task)).toBe(false);
   });
