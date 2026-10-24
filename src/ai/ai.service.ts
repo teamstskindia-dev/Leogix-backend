@@ -30,7 +30,14 @@ import { QuotaService, type QuotaSubject } from '../quota/quota.service.js';
 import { ConversationMemoryService } from './conversation-memory.service.js';
 import { UserMemoryService } from './user-memory.service.js';
 import { findLeak, identityReply, isIdentityQuestion, LeakGuard, sanitizeAnswer } from './identity-guard.js';
-import { currentDateLine, isMultiPart, needsWebSearch, WEB_ANSWER_GUIDE } from './web-search.js';
+import {
+  currentDateLine,
+  isMultiPart,
+  needsWebSearch,
+  WEB_ANSWER_GUIDE,
+  WEB_ON_DEMAND_GUIDE,
+  WEB_UNAVAILABLE_GUIDE,
+} from './web-search.js';
 import { toProviderMessages } from './message-format.js';
 
 const DEFAULT_TITLE = 'New Chat';
@@ -86,6 +93,8 @@ export interface PreparedChat {
   // Only set when the chat is persisted (logged-in user + conversationId)
   conversationId?: string;
   titlePromise?: Promise<string | undefined>;
+  // Whose daily web-search allowance a search the model chooses to run counts against
+  quotaSubject: QuotaSubject;
 }
 
 export type StreamEvent =
@@ -341,6 +350,7 @@ export class AiService {
       track,
       userText: promptText,
       fixedReply: isIdentityQuestion(lastMessage.content) ? identityReply(lastMessage.content) : undefined,
+      quotaSubject,
     };
 
     // Long-term memory (all chats): what Leo knows about this user, e.g. the name they want to be called
@@ -373,6 +383,16 @@ export class AiService {
         await this.quota.consumeSearch(quotaSubject);
       } else {
         decision.notice ??= "Today's live web searches are used up, so this answer is from what Leo already knows.";
+        prepared.messages.push({ role: 'system', content: WEB_UNAVAILABLE_GUIDE });
+      }
+    } else if (!prepared.fixedReply) {
+      // Everything else: the model decides itself whether the question needs current information
+      // (no keyword list can cover every way people ask). Counted only when it actually searches.
+      if (await this.quota.canSearch(quotaSubject)) {
+        decision.webSearchOnDemand = true;
+        prepared.messages.push({ role: 'system', content: WEB_ON_DEMAND_GUIDE });
+      } else {
+        prepared.messages.push({ role: 'system', content: WEB_UNAVAILABLE_GUIDE });
       }
     }
 
@@ -509,6 +529,7 @@ export class AiService {
       throw this.toHttpError(err);
     }
     this.tracker.record(prepared.track, decision, { status: 'success', result });
+    this.countSearchIfUsed(prepared, result);
     const reply = sanitizeAnswer(result.content, prepared.userText).content;
 
     if (prepared.conversationId) {
@@ -525,6 +546,12 @@ export class AiService {
       notice: decision.notice,
       requestId: decision.requestId,
     };
+  }
+
+  /** A search the model chose to run counts against the daily allowance (forced ones were counted up front). */
+  private countSearchIfUsed(prepared: PreparedChat, result: GenerationResult, gotSources = false) {
+    if (!prepared.decision.webSearchOnDemand || !(result.usage.webSearches || gotSources)) return;
+    void this.quota.consumeSearch(prepared.quotaSubject).catch((err: Error) => this.logger.warn(`Could not count web search: ${err.message}`));
   }
 
   private trackFailure(prepared: PreparedChat, err: unknown, startedAt = Date.now()) {
@@ -612,6 +639,7 @@ export class AiService {
     if (result) {
       const leaked = answerGuard.tripped;
       this.tracker.record(prepared.track, decision, { status: result.aborted && !leaked ? 'aborted' : 'success', result });
+      this.countSearchIfUsed(prepared, result, sources.length > 0);
       if (prepared.conversationId && shown) {
         // Search answers may carry 【source】 markers; the sources are stored separately
         await this.saveAssistantMessage(prepared.conversationId, shown.replace(/【[^】]*】/g, ''), result, sources);

@@ -131,6 +131,19 @@ describe('Hybrid routing: Leo’s layers for simple requests, Auto Router for ha
     expect(result).toMatchObject({ actualCostUsd: 0.0004, costSource: 'provider' });
   });
 
+  it('on-demand web search: the model gets the search tool, capped at one search, and the count is reported', async () => {
+    const { decision, config, registry, optimizer } = await route(HARD_CODE);
+    const client = new OpenRouterClient(loadOpenRouterSettings({ OPENROUTER_API_KEY: 'k' }));
+    const create = vi.fn().mockResolvedValue({ model: 'x/y', choices: [{ message: { content: 'ok' }, finish_reason: 'stop' }], usage: { prompt_tokens: 10, completion_tokens: 5, cost: 0.008, server_tool_use_details: { web_search_requests: 1, tool_calls_executed: 1 } } });
+    (client as any).client = { chat: { completions: { create } } };
+    const result = await new LlmGatewayService(config, client, registry, optimizer).complete({ ...decision, webSearchOnDemand: true }, [{ role: 'user', content: 'x' }]);
+    const body = create.mock.calls[0][0];
+    expect(body.tools).toEqual([expect.objectContaining({ type: 'openrouter:web_search', parameters: expect.objectContaining({ max_uses: 1 }) })]);
+    expect(body.max_tool_calls).toBe(1);
+    expect(body.plugins).not.toContainEqual(expect.objectContaining({ id: 'web' }));
+    expect(result.usage.webSearches).toBe(1);
+  });
+
   it('never guesses a cost for the Auto Router when the provider reports none', async () => {
     const { decision, config, registry, optimizer, client } = await route(HARD);
     client.complete.mockResolvedValue({ content: 'Plan…', finishReason: 'stop', servedModel: 'google/gemini-3.8-flash', usage: { inputTokens: 5, outputTokens: 3 } });

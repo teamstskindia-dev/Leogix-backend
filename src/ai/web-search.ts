@@ -7,7 +7,30 @@ import type { TaskType } from '../llm/llm.types.js';
  */
 
 // The user explicitly asks to look something up
-const ASKS_TO_SEARCH = /\b(search|google|look\s*up|browse|check online|web pe|web par|internet pe|internet par|online check|search kar(?:o|ke|ke batao)?|dhoondh(?:o|kar)?)\b/i;
+const ASKS_TO_SEARCH = new RegExp(
+  [
+    String.raw`\b(search|google|look\s*up|browse|check online|web pe|web par|internet pe|internet par|internet se|online check|search kar(?:o|ke|ke batao)?|dhoondh(?:o|kar)?)\b`,
+    // "scan the internet", "check the web", "find online", "from the internet"
+    String.raw`\b(scan|check|find|look|go|surf)\b.{0,15}\b(the )?(internet|web|online)\b`,
+    String.raw`\b(on|from|across) the (internet|web)\b`,
+  ].join('|'),
+  'i',
+);
+
+// Recent happenings in tech and the world ("recent php vulnerability", "bug in the news last
+// month"): a lookup even when the rules call the task debugging or coding
+const RECENT = /\b(recent(ly)?|latest|newest|this (week|month|year)|last (week|month|few (days|weeks|months))|in (the )?news|news (me|mein|main)|abhi aaya|haal hi)\b/i;
+const NEWSWORTHY = new RegExp(
+  [
+    String.raw`\b(cve(-\d+)?|vulnerabilit(y|ies)|security (flaw|bug|issue|advisory|patch|update)|exploit(s|ed)?|zero[- ]day|0[- ]day|breach|hack(ed)?|outage|release[sd]?|version|launch(ed)?|announce(d|ment)?)\b`,
+    // Something that hit many people: "put most php apps at risk", "affected millions"
+    String.raw`\b(at risk|majority of|millions of|most (sites|websites|apps|servers|users)|affect(s|ed|ing)? (most|many|millions|all))\b`,
+    String.raw`\b(in (the )?news|news (me|mein|main))\b`,
+  ].join('|'),
+  'i',
+);
+// About the user's own project ("my recent release crashes"): that's debugging, not news
+const OWN_WORK = /\b(my|our|mera|meri|mere|hamara|hamari|this code|in this)\b/i;
 
 // Clearly about something that changes over time: enough on its own
 const LIVE_TOPIC = new RegExp(
@@ -31,8 +54,9 @@ export function needsWebSearch(text: string, taskType: TaskType): boolean {
   const t = text.trim();
   if (t.length < 4) return false;
   if (ASKS_TO_SEARCH.test(t) && !/\b(search (?:algorithm|bar|function|engine optimi[sz]ation)|binary search)\b/i.test(t)) return true;
-  if (!SEARCH_TASKS.includes(taskType)) return false;
   if (NOT_A_LOOKUP.test(t)) return false;
+  if (RECENT.test(t) && NEWSWORTHY.test(t) && !OWN_WORK.test(t)) return true;
+  if (!SEARCH_TASKS.includes(taskType)) return false;
   return LIVE_TOPIC.test(t) || (NOW.test(t) && LOOKUP_THING.test(t));
 }
 
@@ -65,6 +89,16 @@ export function currentDateLine(timeZone?: string, now = new Date()): string {
 export function isMultiPart(text: string): boolean {
   return /\b(and|aur|vs\.?|versus|dono|both)\b|[,&]/i.test(text.replace(/\b(and so on|rock and roll)\b/gi, ''));
 }
+
+/** The model has the search tool and decides itself (no keyword rule asked for a search). */
+export const WEB_ON_DEMAND_GUIDE = `You have a web search tool for this message. Decide yourself whether to use it:
+- Search when the answer depends on anything that may have changed or happened after your training: news and current events, recent or latest releases, versions, bugs, vulnerabilities, CVEs, outages, prices, rates, scores, results, schedules, laws and policies, or anything "recent", "this week/month/year" or "in the news". Also search whenever the user asks you to search, check online or look something up, in any words or language.
+- Don't search for timeless knowledge, explanations of concepts, coding help on the user's own code, writing, maths or casual chat.
+- When you search, answer from the results with dates and versions, and say if the results don't cover something.
+- Never tell the user you can't browse or search the internet.`;
+
+/** No search is possible for this message (daily allowance used up): answer anyway, honestly. */
+export const WEB_UNAVAILABLE_GUIDE = `Live web search isn't available for this message. If the question needs current information, still give the most useful answer from what you know, say clearly that it may be out of date and from when your knowledge is, and name where to check the latest (official site, release notes, CVE database). Don't refuse and don't just send the user elsewhere.`;
 
 /** Extra instructions when the model gets web results. */
 export const WEB_ANSWER_GUIDE = `This message needs current information, so use the web search results.

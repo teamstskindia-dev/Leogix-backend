@@ -170,6 +170,8 @@ export interface RoutingDecision {
   webSearch?: boolean;
   // The question asks about several things ("laravel and nestjs"): let the model search each one
   webSearchMultiPart?: boolean;
+  // No search was forced, but the model gets the search tool and decides itself (one search at most)
+  webSearchOnDemand?: boolean;
   // Same id for every message of a chat: OpenRouter keeps the chat on the same model and server
   sessionId?: string;
 }
@@ -197,6 +199,8 @@ export interface UsageRecord {
   inputTokens?: number;
   outputTokens?: number;
   providerCostUsd?: number;
+  // Web searches the model ran through the search tool in this request
+  webSearches?: number;
 }
 
 export type ProviderErrorKind = 'rate_limited' | 'model_unavailable' | 'context_length' | 'timeout' | 'auth' | 'server' | 'aborted' | 'unknown';

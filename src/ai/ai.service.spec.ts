@@ -276,7 +276,7 @@ describe('AiService.generateChat', () => {
     });
     const res = await service.generateChat({ prompt: 'hello' });
     expect(gateway.complete).toHaveBeenCalledTimes(1);
-    expect(gateway.complete.mock.calls[0][0]).toEqual(fakeDecision);
+    expect(gateway.complete.mock.calls[0][0]).toMatchObject(fakeDecision);
     expect(res.reply).toBe('Hi!');
     expect(tracker.record.mock.calls[0][2].status).toBe('success');
   });
@@ -307,11 +307,37 @@ describe('AiService.generateChat', () => {
     expect(quota.consumeSearch).not.toHaveBeenCalled();
   });
 
-  it('does not search for ordinary questions', async () => {
+  it('ordinary questions: no forced search, the model gets the search tool and decides itself', async () => {
     const { service, quota } = makeService();
     const prepared = await service.prepareChat({ prompt: 'Explain photosynthesis simply' });
     expect(prepared.decision.webSearch).toBeFalsy();
-    expect(quota.canSearch).not.toHaveBeenCalled();
+    expect(prepared.decision.webSearchOnDemand).toBe(true);
+    expect(prepared.messages[0].content).toContain('You have a web search tool for this message');
+    // Nothing is counted up front
+    expect(quota.consumeSearch).not.toHaveBeenCalled();
+  });
+
+  it('counts a search only when the model actually ran one', async () => {
+    const { service, gateway, quota } = makeService();
+    const answer = (webSearches?: number) => ({
+      content: 'Answer', candidate: fakeDecision.selected, usage: { inputTokens: 10, outputTokens: 2, webSearches },
+      latencyMs: 5, finishReason: 'stop', validation: 'passed', retryCount: 0, fallbackCount: 0, aborted: false,
+    });
+    gateway.complete.mockResolvedValueOnce(answer(undefined));
+    await service.generateChat({ prompt: 'Explain photosynthesis simply' });
+    expect(quota.consumeSearch).not.toHaveBeenCalled();
+
+    gateway.complete.mockResolvedValueOnce(answer(1));
+    await service.generateChat({ prompt: 'koi recent php issue jo sabko affect kare?' });
+    expect(quota.consumeSearch).toHaveBeenCalledTimes(1);
+  });
+
+  it('with today’s searches used up: no tool, and the model answers from what it knows instead of refusing', async () => {
+    const { service, quota } = makeService();
+    quota.canSearch.mockResolvedValue(false);
+    const prepared = await service.prepareChat({ prompt: 'Explain photosynthesis simply' });
+    expect(prepared.decision.webSearchOnDemand).toBeFalsy();
+    expect(prepared.messages[0].content).toContain("Live web search isn't available");
   });
 
   it('answers questions about itself with the fixed reply, without calling any model', async () => {
