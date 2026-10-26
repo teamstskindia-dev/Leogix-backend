@@ -2,7 +2,6 @@ import { Injectable, OnModuleInit, OnModuleDestroy, Logger } from '@nestjs/commo
 import { PrismaClient } from '@prisma/client';
 
 // The first connection can be slow (e.g. Supabase's IPv6-only direct host often takes 6s+ on a
-// cold network path, longer than Prisma's 5s connect timeout), so a failed start is retried
 const CONNECT_ATTEMPTS = 5;
 const RETRY_DELAY_MS = 2000;
 
