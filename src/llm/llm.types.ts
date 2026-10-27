@@ -81,6 +81,9 @@ export interface ModelSpec {
   reasoning: boolean; // reasoning-capable (thinking) model
   // Thinking can't be switched off (e.g. gpt-oss): 'none' is sent as the lowest effort instead
   reasoningAlwaysOn?: boolean;
+  // Thinking is off unless asked for (Claude): 'none' sends no reasoning setting at all, because
+  // an explicit "reasoning disabled" made Haiku write its notes into the reply now and then
+  reasoningOptional?: boolean;
   supportsJson: boolean;
   multimodal: boolean;
   // Task-specific quality on a 1..10 scale. Editorial defaults, meant to be replaced

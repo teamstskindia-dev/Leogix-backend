@@ -1,3 +1,4 @@
+
 import {
   Injectable,
   Logger,
@@ -22,7 +23,18 @@ import { ModelRegistryService } from '../llm/model-registry.service.js';
 import { RoutingError } from '../llm/layers/cost-optimizer.service.js';
 import { estimateTokens } from '../llm/layers/prompt-classifier.service.js';
 import { OpenRouterClient, type ChatMessageParam } from '../llm/openrouter.client.js';
-import { AttachmentsService, type ModelInput, type TurnWithFiles } from '../uploads/attachments.service.js';
+import { AttachmentsService, type ModelInput, type PublicAttachment, type TurnWithFiles } from '../uploads/attachments.service.js';
+import { blockedImageReply, ImageBlockedError, ImageGenerationService } from '../images/image-generation.service.js';
+import { isImageEditRequest, isImageRequest } from '../images/image-intent.js';
+import type { ImageOptions, ImagePlan } from '../images/image-generation.service.js';
+
+/** "Creating a wide illustration…": what the user sees while the picture is made. */
+export function imageProgressLabel(plan: Pick<ImagePlan, 'style' | 'aspectRatio'>): string {
+  if (plan.style === 'edit') return 'Editing your picture…';
+  const shape = { '1:1': 'square', '16:9': 'wide', '9:16': 'tall', '4:3': 'landscape', '3:4': 'portrait' }[plan.aspectRatio];
+  const kind = { photo: 'photo', text: 'design with text', illustration: 'illustration', logo: 'logo' }[plan.style];
+  return `Creating a ${shape} ${kind}…`;
+}
 import { isFreeModel, ROUTING_CONFIG, type RoutingConfig } from '../llm/config/routing.config.js';
 import type { RoutingDecision, UserTier, WebSource } from '../llm/llm.types.js';
 import type { Prisma } from '@prisma/client';
@@ -39,6 +51,7 @@ import {
   WEB_UNAVAILABLE_GUIDE,
 } from './web-search.js';
 import { toProviderMessages } from './message-format.js';
+import { PreambleFilter, stripPreamble } from './preamble-filter.js';
 
 const DEFAULT_TITLE = 'New Chat';
 // Title for chats that start with a greeting; replaced once the user asks something real
@@ -50,7 +63,12 @@ const ENHANCE_GUIDE = `You turn a user's rough message into a clear, well-struct
 
 Facts stay exactly as given:
 - Keep every fact the user gave (names, dates, times, company, reasons, numbers) and their goal. Never invent new facts or details.
+- Understand Hindi and Hinglish words by their real meaning and keep it: "registaan / ragistaan / रेगिस्तान" = desert (not Rajasthan), "pahad" = mountains, "samundar" = sea, "gaon" = village, "chai ki tapri" = roadside tea stall. Never turn an ordinary word into a place, person or brand name.
 - Use the recent conversation only to make references like "this", "iska", "ye wala" explicit.
+
+Don't guess a task the user didn't ask for:
+- If the draft says what to do (write, explain, compare, plan, code, make an image…), keep exactly that task.
+- If it only describes a scene, character or object and doesn't say what to do with it, it is a picture to create: write it as "Create an image of …" with the scene described clearly (who, where, what is happening, mood). Never turn it into a story, essay, poem or post, and don't add a word count.
 
 Make it a strong prompt:
 - State the task clearly at the start (e.g. "Write a formal half-day leave application to my manager").
@@ -74,7 +92,15 @@ Improved: Aaj ki date ke important current affairs batao: India aur duniya ki to
 Draft: compare iphone 16 and pixel 9
 Improved: Compare the iPhone 16 and Pixel 9 across camera, battery, performance, software updates and price, in a table, then tell me which is better for which kind of user.
 
+Draft: In ragistaan have tea stall old man given tea to 4 person
+Improved: Create an image of an old man at a small tea stall in the desert, serving tea to four people. Show sand dunes around the stall, warm golden evening light, and a friendly, peaceful mood.
+
 Output only the improved prompt. No preface, labels or quotes.`;
+
+// "Create image" mode in the composer: the draft is always a picture to create
+const ENHANCE_IMAGE_NOTE = `
+
+The user is in "Create image" mode: the improved prompt describes the picture to create. Start with "Create an image of", then the subject, setting, what is happening, colours, lighting, mood and art style (photo, watercolour, 3D, cartoon…) when the user gave or clearly implied one. Words that must appear in the picture go in double quotes. 2 to 4 sentences.`;
 const GREETING = /^(hi+|hello+|hey+|hola|namaste|good\s+(morning|afternoon|evening)|wassup|yo|kaise\s+ho)[\s!.?]*$/i;
 const SYSTEM_PROMPT_TOKENS = estimateTokens(SYSTEM_PROMPT);
 
@@ -97,15 +123,36 @@ export interface PreparedChat {
   quotaSubject: QuotaSubject;
 }
 
+/** A request to create (or change) a picture instead of answering in text. */
+export interface PreparedImage {
+  image: {
+    userId: string;
+    // Pictures to change, as data URLs (attached now, or the one Leo just made)
+    references: string[];
+    // Style / shape the user picked in the "Create image" panel
+    options?: ImageOptions;
+  };
+  track: TrackContext;
+  // What the user asked for (planned into the image prompt)
+  userText: string;
+  conversationId?: string;
+  titlePromise?: Promise<string | undefined>;
+  quotaSubject: QuotaSubject;
+}
+
+/** Either a text answer or a picture. */
+export type Prepared = PreparedChat | PreparedImage;
+
 export type StreamEvent =
   // Sent to the browser as-is, so it never names the model or routing (that stays server-side)
   | { type: 'meta'; attempt: number; notice?: string }
   | { type: 'chunk'; content: string }
   | { type: 'reasoning'; content: string }
   | { type: 'title'; title: string }
-  // Live web search: shown while results are fetched, then the pages the answer used
-  | { type: 'status'; status: 'searching' }
+  // Live web search / image creation: shown while it runs; then the pages used, or the pictures
+  | { type: 'status'; status: 'searching' | 'generating_image' | 'thinking'; label?: string }
   | { type: 'sources'; sources: WebSource[] }
+  | { type: 'images'; images: PublicAttachment[] }
   // The answer was still cut off at the length limit after the follow-up calls
   | { type: 'truncated' };
 
@@ -134,6 +181,7 @@ export class AiService {
     private readonly memory: ConversationMemoryService,
     private readonly userMemory: UserMemoryService,
     private readonly attachments: AttachmentsService,
+    private readonly images: ImageGenerationService,
   ) {}
 
   getAvailableModels() {
@@ -156,6 +204,8 @@ export class AiService {
   private heuristicTitle(clean: string) {
     const stripped = clean
       .replace(/^(can you please |can you |could you |please |how to |what is |explain |tell me about )/i, '')
+      // "create an image of a red panda…" → "A red panda…"
+      .replace(/^(?:generate|create|make|draw|design|paint|give me|show me)\s+(?:me\s+)?(?:an?\s+)?(?:image|picture|photo|pic|illustration|drawing|painting)\s+(?:of\s+)?/i, '')
       .trim();
     const firstWords = stripped.split(/\s+/).slice(0, 4).join(' ');
     const fallback = firstWords.charAt(0).toUpperCase() + firstWords.slice(1);
@@ -167,7 +217,11 @@ export class AiService {
    * "Enhance prompt": rewrites what the user typed into a clearer, more specific request, in the
    * same language. One small call to a strong, cheap model; nothing is stored.
    */
-  async enhancePrompt(text: string, history: { role: string; content: string }[] = []): Promise<{ prompt: string }> {
+  async enhancePrompt(
+    text: string,
+    history: { role: string; content: string }[] = [],
+    mode?: 'image',
+  ): Promise<{ prompt: string }> {
     const original = text.trim();
     if (!this.client.isConfigured()) throw new ServiceUnavailableException('This is not available right now.');
     // The last few turns let "iska plan do" / "make it shorter" become a complete request
@@ -183,7 +237,7 @@ export class AiService {
         temperature: 0.3,
         timeoutMs: 20_000,
         messages: [
-          { role: 'system', content: ENHANCE_GUIDE },
+          { role: 'system', content: ENHANCE_GUIDE + (mode === 'image' ? ENHANCE_IMAGE_NOTE : '') },
           {
             role: 'user',
             content:
@@ -213,7 +267,7 @@ export class AiService {
     }
   }
 
-  async generateSmartTitle(promptText: string, requestId = randomUUID()): Promise<string> {
+  async generateSmartTitle(promptText: string, requestId: string = randomUUID()): Promise<string> {
     const clean = promptText.trim();
     if (!clean) return DEFAULT_TITLE;
 
@@ -402,12 +456,50 @@ export class AiService {
       return prepared;
     }
 
-    const userId = user.id;
-    const conversationId = dto.conversationId;
+    const saved = await this.saveUserTurn({
+      dto,
+      userId: user.id,
+      conversationId: dto.conversationId,
+      quotaSubject,
+      content: lastMessage.content,
+      attachmentIds: lastAttachmentIds,
+      promptText,
+      requestId,
+      modelId: decision.selected.model.id,
+      fixedTitle: prepared.fixedReply ? ABOUT_TITLE : undefined,
+    });
+    prepared.conversationId = dto.conversationId;
+    prepared.titlePromise = saved.titlePromise;
+
+    // Older parts of a long chat reach the model through its running summary
+    const memory = this.memory.contextMessage(saved.summary);
+    if (memory) prepared.messages.splice(1, 0, memory);
+
+    prepared.messages = toProviderMessages(prepared.messages);
+    return prepared;
+  }
+
+  /**
+   * Stores the user's message in their chat (creating the chat the first time), counts it against
+   * the daily limit, and starts the chat title in the background so the answer isn't delayed.
+   */
+  private async saveUserTurn(p: {
+    dto: ChatRequestDto;
+    userId: string;
+    conversationId: string;
+    quotaSubject: QuotaSubject;
+    content: string;
+    attachmentIds: string[];
+    promptText: string;
+    requestId: string;
+    modelId: string;
+    fixedTitle?: string;
+  }): Promise<{ summary: string | null; titlePromise?: Promise<string | undefined> }> {
+    const { dto, userId, conversationId } = p;
     // upsert avoids a create race when two requests for a new conversation arrive together
     const conversation = await this.prisma.conversation.upsert({
       where: { id: conversationId },
-      create: { id: conversationId, title: DEFAULT_TITLE, model: decision.selected.model.id, userId },
+      create: { id: conversationId, title: DEFAULT_TITLE, model: p.modelId, userId },
       update: {},
     });
 
@@ -415,42 +507,175 @@ export class AiService {
       throw new NotFoundException('Conversation not found');
     }
 
-    await this.quota.consume(quotaSubject);
+    await this.quota.consume(p.quotaSubject);
 
     const savedUserMessageId = dto.regenerate
-      ? await this.prepareRegeneration(conversationId, lastMessage.content)
-      : (await this.prisma.message.create({ data: { conversationId, role: 'user', content: lastMessage.content } })).id;
+      ? await this.prepareRegeneration(conversationId, p.content)
+      : (await this.prisma.message.create({ data: { conversationId, role: 'user', content: p.content } })).id;
     // The files now belong to this message, so the chat shows them when reopened
-    if (savedUserMessageId) await this.attachments.linkToMessage(userId, lastAttachmentIds, savedUserMessageId);
-
-    prepared.conversationId = conversationId;
-
-    // Older parts of a long chat reach the model through its running summary
-    const memory = this.memory.contextMessage(conversation.summary);
-    if (memory) prepared.messages.splice(1, 0, memory);
+    if (savedUserMessageId) await this.attachments.linkToMessage(userId, p.attachmentIds, savedUserMessageId);
 
     const needsTitle =
       conversation.title === DEFAULT_TITLE ||
-      (conversation.title === GREETING_TITLE && !GREETING.test(promptText.trim()));
-    if (needsTitle && !dto.regenerate) {
-      // Runs in parallel with the main completion so the first token is not delayed
-      const titleSource = prepared.fixedReply ? Promise.resolve(ABOUT_TITLE) : this.generateSmartTitle(promptText, requestId);
-      prepared.titlePromise = titleSource
-        .then(async (title) => {
-          await this.prisma.conversation.update({
-            where: { id: conversationId },
-            data: { title },
-          });
-          return title;
-        })
-        .catch((err: any) => {
-          this.logger.warn(`Could not save conversation title: ${err.message}`);
-          return undefined;
+      (conversation.title === GREETING_TITLE && !GREETING.test(p.promptText.trim()));
+    if (!needsTitle || dto.regenerate) return { summary: conversation.summary };
+
+    const titleSource = p.fixedTitle ? Promise.resolve(p.fixedTitle) : this.generateSmartTitle(p.promptText, p.requestId);
+    const titlePromise = titleSource
+      .then(async (title) => {
+        await this.prisma.conversation.update({
+          where: { id: conversationId },
+          data: { title },
         });
+        return title;
+      })
+      .catch((err: any) => {
+        this.logger.warn(`Could not save conversation title: ${err.message}`);
+        return undefined;
+      });
+    return { summary: conversation.summary, titlePromise };
+  }
+
+  /**
+   * Entry point for a chat message: a request to create or change a picture goes to image
+   * creation, everything else to a text answer (prepareChat).
+   */
+  async prepare(dto: ChatRequestDto, user?: AuthUser, clientIp?: string): Promise<Prepared> {
+    const image = await this.imageRequest(dto, user);
+    return image ? await this.prepareImage(dto, user, clientIp, image) : await this.prepareChat(dto, user, clientIp);
+  }
+
+  /**
+   * Whether this message asks for a picture: the "Create image" mode, words like "make an image
+   * of…" / "logo banao", or a change to a picture attached now or just created ("make it darker").
+   */
+  private async imageRequest(dto: ChatRequestDto, user?: AuthUser): Promise<{ attached: string[]; previous: boolean } | null> {
+    const last = dto.messages?.at(-1) ?? (dto.prompt ? { role: 'user' as const, content: dto.prompt } : undefined);
+    if (!last || last.role !== 'user') return null;
+    const text = last.content ?? '';
+    const attached = last.attachmentIds ?? [];
+
+    if (dto.mode === 'image' || isImageRequest(text)) return { attached, previous: false };
+    if (attached.length && isImageEditRequest(text)) return { attached, previous: false };
+    // "make it darker" right after Leo made a picture in this chat
+    if (!attached.length && user && dto.conversationId && isImageEditRequest(text)) {
+      const previous = await this.attachments.latestGeneratedImages(user.id, dto.conversationId);
+      if (previous.length) return { attached: [], previous: true };
+    }
+    return null;
+  }
+
+  private async prepareImage(
+    dto: ChatRequestDto,
+    user: AuthUser | undefined,
+    clientIp: string | undefined,
+    request: { attached: string[]; previous: boolean },
+  ): Promise<PreparedImage> {
+    const requestId = randomUUID();
+    const userTier = userTierOf(user);
+    const quotaSubject: QuotaSubject = { tier: userTier, userId: user?.id, ip: clientIp };
+    // Pictures are saved to the user's account, so guests are asked to log in (checkImage says so)
+    await this.quota.checkImage(quotaSubject);
+    if (!user) throw new ForbiddenException('Log in to create images with Leo.');
+    if (!this.images.isConfigured()) throw new ServiceUnavailableException('Image creation is not available right now.');
+    await this.quota.check(quotaSubject);
+
+    const text = (dto.messages?.at(-1)?.content ?? dto.prompt ?? '').trim();
+    const files = request.attached.length ? await this.attachments.findOwned(user.id, request.attached) : new Map();
+    const toEdit = request.previous && dto.conversationId
+      ? await this.attachments.latestGeneratedImages(user.id, dto.conversationId)
+      : [...files.values()];
+    const references = toEdit.length ? await this.attachments.imageDataUrls(toEdit) : [];
+    const promptText = text || 'Create an image from the attached picture';
+
+    const prepared: PreparedImage = {
+      image: { userId: user.id, references, options: dto.imageOptions },
+      track: { requestId, userId: user.id, conversationId: dto.conversationId, userTier },
+      userText: promptText,
+      quotaSubject,
+    };
+    if (!dto.conversationId) {
+      await this.quota.consume(quotaSubject);
+      return prepared;
+    }
+    const saved = await this.saveUserTurn({
+      dto,
+      userId: user.id,
+      conversationId: dto.conversationId,
+      quotaSubject,
+      content: text,
+      attachmentIds: request.attached,
+      promptText,
+      requestId,
+      modelId: 'image',
+    });
+    prepared.conversationId = dto.conversationId;
+    prepared.titlePromise = saved.titlePromise;
+    return prepared;
+  }
+
+  /**
+   * Plans and creates the picture, saves it with Leo's reply, and streams progress: a
+   * "generating_image" status first, then the picture, then a short line in the user's language.
+   */
+  async *streamImage(prepared: PreparedImage, signal?: AbortSignal): AsyncGenerator<StreamEvent> {
+    const { track, quotaSubject } = prepared;
+    const { userId, references } = prepared.image;
+    const startedAt = Date.now();
+    yield { type: 'status', status: 'generating_image' };
+
+    const plan = await this.images.plan(prepared.userText, references.length, track.requestId, track.userTier, prepared.image.options);
+    const toTry = this.images.modelsToTry(plan, track.userTier);
+    const usage = { style: plan.style, method: plan.method, candidates: toTry.map((m) => m.id), estCostUsd: toTry[0]?.estCostUsd ?? 0 };
+    // Tell the user what is being made ("Creating a wide illustration…"), never which model
+    if (!plan.blocked) yield { type: 'status', status: 'generating_image', label: imageProgressLabel(plan) };
+
+    let reply = plan.reply;
+    let created: PublicAttachment | undefined;
+    let model: string | undefined;
+    if (plan.blocked) {
+      this.tracker.recordImage(track, { ...usage, reason: 'blocked by the planner', latencyMs: Date.now() - startedAt, status: 'rejected', errorKind: 'blocked', fallbackCount: 0 });
+    } else {
+      try {
+        const image = await this.images.generate(plan, track.userTier, references, signal);
+        created = await this.attachments.createGenerated(userId, image.data, image.mediaType, `leo-${plan.style}-${new Date().toISOString().slice(0, 10)}`);
+        model = image.model.id;
+        await this.quota.consumeImage(quotaSubject);
+        this.tracker.recordImage(track, {
+          ...usage,
+          finalModel: image.model.id,
+          reason: `${plan.style} ${plan.aspectRatio} (${plan.method}): ${image.model.name}`,
+          costUsd: image.costUsd,
+          latencyMs: image.latencyMs,
+          status: 'success',
+          fallbackCount: image.fallbackCount,
+        });
+      } catch (err) {
+        const blocked = err instanceof ImageBlockedError;
+        // The admin log keeps what the provider said ("Seedream blocked this request through content moderation")
+        const reason = (blocked && err.detail) || (err as Error).message;
+        this.tracker.recordImage(track, { ...usage, reason: reason.slice(0, 300), latencyMs: Date.now() - startedAt, status: blocked ? 'rejected' : 'failed', errorKind: blocked ? 'blocked' : 'image_failed', fallbackCount: 0 });
+        if (!blocked) throw err;
+        // Explain why (usually a copyrighted character) and suggest an original one, in the user's language
+        reply = blockedImageReply(prepared.userText);
+      }
     }
 
-    prepared.messages = toProviderMessages(prepared.messages);
-    return prepared;
+    if (created) yield { type: 'images', images: [created] };
+    yield { type: 'chunk', content: reply };
+
+    if (prepared.conversationId) {
+      try {
+        const message = await this.prisma.message.create({
+          data: { conversationId: prepared.conversationId, role: 'assistant', content: reply, model },
+        });
+        if (created) await this.attachments.linkToMessage(userId, [created.id], message.id);
+      } catch (dbErr: any) {
+        this.logger.warn(`Could not save the image reply: ${dbErr.message}`);
+      }
+    }
+    const title = await prepared.titlePromise;
+    if (title && !signal?.aborted) yield { type: 'title', title };
   }
 
   /**
@@ -508,7 +733,19 @@ export class AiService {
   }
 
   async generateChat(dto: ChatRequestDto, user?: AuthUser, clientIp?: string) {
-    const prepared = await this.prepareChat(dto, user, clientIp);
+    const ready = await this.prepare(dto, user, clientIp);
+    if ('image' in ready) {
+      let reply = '';
+      let images: PublicAttachment[] = [];
+      let title: string | undefined;
+      for await (const ev of this.streamImage(ready)) {
+        if (ev.type === 'chunk') reply += ev.content;
+        else if (ev.type === 'images') images = ev.images;
+        else if (ev.type === 'title') title = ev.title;
+      }
+      return { reply, images, conversationId: ready.conversationId, title, requestId: ready.track.requestId };
+    }
+    const prepared = ready;
     const { decision } = prepared;
 
     if (prepared.fixedReply) {
@@ -530,7 +767,7 @@ export class AiService {
     }
     this.tracker.record(prepared.track, decision, { status: 'success', result });
     this.countSearchIfUsed(prepared, result);
-    const reply = sanitizeAnswer(result.content, prepared.userText).content;
+    const reply = sanitizeAnswer(stripPreamble(result.content), prepared.userText).content;
 
     if (prepared.conversationId) {
       await this.saveAssistantMessage(prepared.conversationId, reply, result);
@@ -591,8 +828,14 @@ export class AiService {
     const stopModel = new AbortController();
     const streamSignal = signal ? AbortSignal.any([signal, stopModel.signal]) : stopModel.signal;
 
+    // A note the model sometimes writes to itself before the answer is dropped
+    const preamble = new PreambleFilter();
+
     const sources: WebSource[] = [];
     if (decision.webSearch) yield { type: 'status', status: 'searching' };
+    // Harder questions show "Thinking" (with a timer) even when the model shares no thinking text,
+    // like ChatGPT; simple ones only show the typing indicator
+    else if (decision.showThinking) yield { type: 'status', status: 'thinking' };
 
     let result: GenerationResult | undefined;
     try {
@@ -611,7 +854,8 @@ export class AiService {
           // A new attempt (after a fallback) tells the UI to drop the failed attempt's thinking
           yield { type: 'meta', attempt: ++attempt, notice: decision.notice };
         } else if (ev.type === 'delta') {
-          const safe = answerGuard.push(ev.content);
+          const text = preamble.push(ev.content);
+          const safe = text ? answerGuard.push(text) : '';
           if (safe) yield { type: 'chunk', content: safe };
           if (answerGuard.tripped && !stopModel.signal.aborted) stopModel.abort();
         } else if (ev.type === 'reasoning') {
@@ -626,6 +870,9 @@ export class AiService {
       throw this.toHttpError(err);
     }
 
+    const held = preamble.flush();
+    const heldSafe = held ? answerGuard.push(held) : '';
+    if (heldSafe) yield { type: 'chunk', content: heldSafe };
     const rest = answerGuard.flush();
     if (rest) yield { type: 'chunk', content: rest };
     let shown = answerGuard.text;

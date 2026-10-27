@@ -139,6 +139,49 @@ export class AttachmentsService {
     return toPublic(row);
   }
 
+  /** Stores an image Leo created, as an attachment of the user (linked to Leo's reply afterwards). */
+  async createGenerated(userId: string, data: Buffer, mimeType: string, name: string): Promise<PublicAttachment> {
+    const id = randomUUID();
+    const ext = IMAGE_TYPES[mimeType] ?? 'png';
+    const storagePath = `${userId}/generated/${id}.${ext}`;
+    try {
+      await this.storage.put(storagePath, data, mimeType);
+    } catch (err) {
+      this.logger.error(`Saving a generated image failed: ${(err as Error).message}`);
+      throw new ServiceUnavailableException('The image was created but could not be saved. Please try again.');
+    }
+    const row = await this.prisma.attachment.create({
+      data: { id, userId, kind: 'image', name: `${name}.${ext}`, mimeType, size: data.length, storagePath },
+    });
+    return toPublic(row);
+  }
+
+  /** Pictures as data URLs, e.g. to send to an image model for editing. Unreadable files are skipped. */
+  async imageDataUrls(files: Attachment[]): Promise<string[]> {
+    const images = files.filter((f) => f.kind === 'image');
+    const loaded = await Promise.all(
+      images.map(async (f) => {
+        try {
+          return `data:${f.mimeType};base64,${(await this.storage.get(f.storagePath)).toString('base64')}`;
+        } catch (err) {
+          this.logger.warn(`Could not load ${f.storagePath} for editing: ${(err as Error).message}`);
+          return undefined;
+        }
+      }),
+    );
+    return loaded.filter((u): u is string => !!u);
+  }
+
+  /** The pictures in the latest assistant reply of a chat (to edit "this image" Leo just made). */
+  async latestGeneratedImages(userId: string, conversationId: string): Promise<Attachment[]> {
+    const message = await this.prisma.message.findFirst({
+      where: { conversationId, role: 'assistant', conversation: { userId } },
+      orderBy: { createdAt: 'desc' },
+      select: { attachments: true },
+    });
+    return (message?.attachments ?? []).filter((a) => a.kind === 'image' && a.userId === userId);
+  }
+
   /** The user's own attachments, in the order asked for. Unknown or someone else's ids are rejected. */
   async findOwned(userId: string, ids: string[]): Promise<Map<string, Attachment>> {
     const unique = [...new Set(ids)];

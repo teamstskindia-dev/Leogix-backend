@@ -106,7 +106,7 @@ export class AiController {
   @Post('enhance')
   @HttpCode(200)
   async enhance(@Body() dto: EnhancePromptDto) {
-    return await this.aiService.enhancePrompt(dto.prompt, dto.history);
+    return await this.aiService.enhancePrompt(dto.prompt, dto.history, dto.mode);
   }
 
   @UseGuards(OptionalJwtAuthGuard)
@@ -123,7 +123,7 @@ export class AiController {
     @Req() req: AuthenticatedRequest,
   ) {
     // Validation, ownership and routing errors are thrown here, before SSE headers, so they keep a real HTTP status
-    const prepared = await this.aiService.prepareChat(dto, req.user ?? undefined, req.ip);
+    const prepared = await this.aiService.prepare(dto, req.user ?? undefined, req.ip);
 
     // Stop generating (and paying for) tokens once the client goes away
     const abortController = new AbortController();
@@ -135,7 +135,7 @@ export class AiController {
     res.setHeader('Cache-Control', 'no-cache, no-transform');
     res.setHeader('Connection', 'keep-alive');
     res.setHeader('X-Accel-Buffering', 'no');
-    res.setHeader('X-Request-Id', prepared.decision.requestId);
+    res.setHeader('X-Request-Id', prepared.track.requestId);
     res.flushHeaders?.();
 
     const send = (payload: Record<string, unknown>) => {
@@ -143,7 +143,12 @@ export class AiController {
     };
 
     try {
-      for await (const event of this.aiService.streamChat(prepared, abortController.signal)) {
+      // A picture request streams its progress and the image; everything else a text answer
+      const events =
+        'image' in prepared
+          ? this.aiService.streamImage(prepared, abortController.signal)
+          : this.aiService.streamChat(prepared, abortController.signal);
+      for await (const event of events) {
         if (event.type === 'title') {
           send({ title: event.title });
         } else if (event.type === 'meta') {
@@ -152,9 +157,11 @@ export class AiController {
         } else if (event.type === 'reasoning') {
           send({ reasoning: event.content });
         } else if (event.type === 'status') {
-          send({ status: event.status });
+          send({ status: event.status, ...(event.label ? { label: event.label } : {}) });
         } else if (event.type === 'sources') {
           send({ sources: event.sources });
+        } else if (event.type === 'images') {
+          send({ images: event.images });
         } else if (event.type === 'truncated') {
           send({ truncated: true });
         } else {

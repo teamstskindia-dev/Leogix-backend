@@ -121,7 +121,9 @@ export const MODEL_CATALOG: ModelSpec[] = [
     maxOutputTokens: 64_000,
     latency: 'fast',
     reliability: 0.98,
-    reasoning: false,
+    // Optional thinking (off for simple messages, on for harder ones): it streams a summary of it
+    reasoning: true,
+    reasoningOptional: true,
     supportsJson: true,
     multimodal: true,
     quality: q(8, 8, 8, 8, 8, 8, 7, 9, 9, 8, 8),
@@ -206,6 +208,7 @@ export const MODEL_CATALOG: ModelSpec[] = [
     latency: 'medium',
     reliability: 0.98,
     reasoning: true,
+    reasoningOptional: true,
     supportsJson: true,
     multimodal: true,
     quality: q(9, 9, 10, 10, 9, 9, 9, 10, 9, 9, 10),
