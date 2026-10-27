@@ -15,6 +15,20 @@ export function answeredBy(result: Pick<GenerationResult, 'candidate' | 'servedM
   return result.candidate.model.autoRouter && result.servedModel ? result.servedModel : result.candidate.model.id;
 }
 
+export interface ImageUsage {
+  style: string;
+  method: 'llm' | 'rules';
+  candidates: string[];
+  finalModel?: string;
+  reason: string;
+  estCostUsd: number;
+  costUsd?: number;
+  latencyMs: number;
+  status: 'success' | 'failed' | 'rejected';
+  errorKind?: string;
+  fallbackCount: number;
+}
+
 export type TrackOutcome =
   | { status: 'success' | 'aborted'; result: GenerationResult }
   | { status: 'failed'; errorKind: string; retryCount: number; fallbackCount: number; finalModel?: string; latencyMs: number }
@@ -90,6 +104,46 @@ export class UsageTrackerService {
 
     void this.prisma.llmRequestLog.create({ data: row }).catch((err: any) => {
       this.logger.warn(`Could not persist usage record ${row.requestId}: ${err?.message}`);
+    });
+  }
+
+  /**
+   * One created (or failed) image, in the same table as chat answers, so the admin page shows its
+   * model and price next to everything else. taskType "image_generation", complexity = the style.
+   */
+  recordImage(ctx: TrackContext, r: ImageUsage) {
+    const row = {
+      requestId: ctx.requestId,
+      userId: ctx.userId ?? null,
+      conversationId: ctx.conversationId ?? null,
+      userTier: ctx.userTier,
+      taskType: 'image_generation',
+      complexity: r.style,
+      classificationMethod: r.method,
+      classificationConfidence: r.method === 'llm' ? 0.75 : 0.5,
+      candidateModels: r.candidates,
+      selectedModel: r.candidates[0] ?? 'none',
+      finalModel: r.finalModel ?? null,
+      selectionReason: r.reason,
+      withinPolicy: true,
+      estInputTokens: 0,
+      estOutputTokens: 0,
+      estCostUsd: r.estCostUsd,
+      pricingSource: 'catalog',
+      actualInputTokens: null,
+      actualOutputTokens: null,
+      actualCostUsd: r.costUsd ?? null,
+      costSource: r.costUsd !== undefined ? 'provider' : null,
+      latencyMs: r.latencyMs,
+      validation: null,
+      retryCount: 0,
+      fallbackCount: r.fallbackCount,
+      status: r.status,
+      errorKind: r.errorKind ?? null,
+    };
+    this.logger.log(JSON.stringify({ event: 'image_generation', requestId: row.requestId, status: row.status, style: r.style, model: row.finalModel, costUsd: row.actualCostUsd, latencyMs: row.latencyMs }));
+    void this.prisma.llmRequestLog.create({ data: row }).catch((err: any) => {
+      this.logger.warn(`Could not persist image usage ${row.requestId}: ${err?.message}`);
     });
   }
 

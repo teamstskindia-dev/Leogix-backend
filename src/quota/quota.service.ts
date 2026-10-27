@@ -13,6 +13,7 @@ export interface QuotaSubject {
 export interface QuotaConfig {
   dailyMessages: Record<UserTier, number>; // 0 = unlimited
   dailySearches: Record<UserTier, number>; // live web searches per day (about $0.001 each with Parallel fast); 0 = none
+  dailyImages: Record<UserTier, number>; // generated images per day (about $0.01-0.05 each); 0 = none
   proMonthlyBudgetUsd: number; // 0 = unlimited
   timeZone: string;
 }
@@ -49,6 +50,12 @@ export function loadQuotaConfig(get: (key: string) => string | undefined): Quota
       guest: num(get('QUOTA_GUEST_DAILY_SEARCHES'), 3),
       free: num(get('QUOTA_FREE_DAILY_SEARCHES'), 15),
       pro: num(get('QUOTA_PRO_DAILY_SEARCHES'), 100),
+    },
+    // Guests can't create images: they are saved to the account's storage
+    dailyImages: {
+      guest: 0,
+      free: num(get('QUOTA_FREE_DAILY_IMAGES'), 5),
+      pro: num(get('QUOTA_PRO_DAILY_IMAGES'), 50),
     },
     proMonthlyBudgetUsd: num(get('QUOTA_PRO_MONTHLY_BUDGET_USD'), 5),
     timeZone: get('QUOTA_TIMEZONE') || 'Asia/Kolkata',
@@ -96,11 +103,11 @@ export class QuotaService {
   }
 
   /** Guests are keyed by a salted hash of their IP: raw IPs are never stored. */
-  private counterKey(subject: QuotaSubject, kind: 'message' | 'search' = 'message') {
+  private counterKey(subject: QuotaSubject, kind: 'message' | 'search' | 'image' = 'message') {
     const who = subject.userId
       ? `user:${subject.userId}`
       : `guest:${createHash('sha256').update(`${this.ipSalt}:${subject.ip ?? 'unknown'}`).digest('hex').slice(0, 32)}`;
-    return `${kind === 'search' ? 'search:' : ''}${who}:${this.dayStamp()}`;
+    return `${kind === 'message' ? '' : `${kind}:`}${who}:${this.dayStamp()}`;
   }
 
   private dailyLimit(subject: QuotaSubject) {
@@ -157,6 +164,33 @@ export class QuotaService {
     await this.prisma.usageCounter.upsert({ where: { key }, create: { key, count: 1 }, update: { count: { increment: 1 } } });
   }
 
+  private async imagesToday(subject: QuotaSubject) {
+    const row = await this.prisma.usageCounter.findUnique({ where: { key: this.counterKey(subject, 'image') } });
+    return row?.count ?? 0;
+  }
+
+  /** Throws when this user can't create another image today (guests can't create images at all). */
+  async checkImage(subject: QuotaSubject): Promise<void> {
+    const limit = this.config.dailyImages[subject.tier];
+    if (limit > 0 && (await this.imagesToday(subject)) < limit) return;
+    const message =
+      limit <= 0
+        ? subject.tier === 'guest'
+          ? 'Log in to create images with Leo.'
+          : "Image creation isn't included in your plan."
+        : `You've created all ${limit} images for today. Your limit resets at midnight.`;
+    throw new HttpException(
+      { statusCode: 429, code: 'image_quota_exceeded', scope: subject.tier, limit, resetsAt: this.nextResetIso(), message },
+      HttpStatus.TOO_MANY_REQUESTS,
+    );
+  }
+
+  /** Counts one image, once it was actually created (failed generations are not billed or counted). */
+  async consumeImage(subject: QuotaSubject): Promise<void> {
+    const key = this.counterKey(subject, 'image');
+    await this.prisma.usageCounter.upsert({ where: { key }, create: { key, count: 1 }, update: { count: { increment: 1 } } });
+  }
+
   /** Counts one message. Called after routing succeeded, right before generation. */
   async consume(subject: QuotaSubject): Promise<void> {
     const key = this.counterKey(subject);
@@ -186,9 +220,12 @@ export class QuotaService {
       subject.tier === 'pro' && subject.userId && this.config.proMonthlyBudgetUsd > 0
         ? { spentUsd: Number((await this.monthSpendUsd(subject.userId)).toFixed(4)), budgetUsd: this.config.proMonthlyBudgetUsd }
         : undefined;
+    const imageLimit = this.config.dailyImages[subject.tier];
+    const imagesUsed = imageLimit > 0 ? await this.imagesToday(subject) : 0;
     return {
       tier: subject.tier,
       daily: { used, limit: limit > 0 ? limit : null, remaining: limit > 0 ? Math.max(0, limit - used) : null },
+      images: { used: imagesUsed, limit: imageLimit, remaining: Math.max(0, imageLimit - imagesUsed) },
       resetsAt: this.nextResetIso(),
       monthly,
     };

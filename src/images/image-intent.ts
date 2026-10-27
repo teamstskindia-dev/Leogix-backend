@@ -1,0 +1,59 @@
+import type { AspectRatio, ImageStyle } from './image-models.js';
+
+// Things a picture can be
+const PICTURE = String.raw`(?:image|images|picture|pictures|pic|pics|photo|photos|photograph|illustration|logo|logos|poster|wallpaper|artwork|drawing|sketch|thumbnail|banner|icon|sticker|avatar|portrait|painting|meme|cartoon|graphic|flyer|invitation card|greeting card|card design|tasveer|tasvir|chitra|photu|foto)`;
+// Asking to create one, in English or Hinglish
+const CREATE = String.raw`(?:generate|create|make|draw|design|paint|render|produce|illustrate|imagine|give me|show me|send me)`;
+const HINGLISH_CREATE = String.raw`(?:banao|bana do|banado|bana de|banade|bnao|bna do|bna de|banake do|bana ke do|bana kar do|banakar do|create karo|generate karo|design karo|chahiye|dikhao|bhejo)`;
+
+const CREATE_REQUEST = [
+  // "create an image of a cat", "make me a logo for my cafe", "generate 16:9 wallpaper"
+  new RegExp(String.raw`\b${CREATE}\b.{0,60}?\b${PICTURE}\b`, 'i'),
+  // "ek cat ki image banao", "logo bana do", "mujhe wallpaper chahiye"
+  new RegExp(String.raw`\b${PICTURE}\b.{0,50}?\b${HINGLISH_CREATE}\b`, 'i'),
+  // "draw a dragon", "paint a sunset over Goa", "sketch my cat"
+  /^\s*(?:please\s+|pls\s+|can you\s+|could you\s+)?(?:draw|paint|sketch|illustrate)\b/i,
+  // "image of a sunset", "picture of a tiger on the moon"
+  new RegExp(String.raw`^\s*(?:an?\s+)?(?:image|picture|photo|illustration|drawing|painting)\s+of\b`, 'i'),
+  // Hindi in Devanagari: "एक बिल्ली की तस्वीर बनाओ"
+  /(?:तस्वीर|फोटो|इमेज|चित्र|लोगो|पोस्टर).{0,30}(?:बनाओ|बना दो|बनाइए|बना के दो)/,
+];
+
+// Asking about or advice on pictures, not asking for one
+const NOT_A_CREATE_REQUEST =
+  /\b(what(?:'s| is) in|describe|explain|analy[sz]e|summari[sz]e|caption|extract|ocr|read (?:the )?text|identify|recogni[sz]e|tell me about (?:this|the|that)|how (?:to|do i|can i|should i)|tips?|tutorial|steps to|prompt for|write (?:a |me a )?prompt|kya hai|kya likha|batao is|samjhao)\b/i;
+
+/** The user asks Leo to create a picture ("make an image of…", "logo banao", "draw a dragon"). */
+export function isImageRequest(text: string): boolean {
+  const t = text.trim();
+  if (t.length < 4 || NOT_A_CREATE_REQUEST.test(t)) return false;
+  return CREATE_REQUEST.some((r) => r.test(t));
+}
+
+// Changing a picture: "remove the background", "make it anime style", "isko ghibli bana do"
+const EDIT_REQUEST =
+  /\b(remove|erase|delete|change|replace|swap|convert|turn (?:it|this|him|her|them|me)|make (?:it|this|him|her|them|me|the)|edit|add|put|insert|colori[sz]e|recolou?r|enhance|upscale|restore|sharpen|blur|retouch|background|bg|ghibli|anime|cartoon(?:ify)?|pixar|style|hata do|hatao|hata de|badlo|badal do|badal de|change karo|isko|isme|ise)\b/i;
+
+/** With a picture attached (or just made): the user asks to change it rather than describe it. */
+export function isImageEditRequest(text: string): boolean {
+  const t = text.trim();
+  if (t.length < 3 || NOT_A_CREATE_REQUEST.test(t)) return false;
+  return EDIT_REQUEST.test(t) || isImageRequest(t);
+}
+
+/** Best guess of the kind of picture from the words alone (used when the planner model is unavailable). */
+export function guessImageStyle(text: string): ImageStyle {
+  if (/\b(logo|icon|sticker|emblem|monogram|brand mark|mascot logo)\b/i.test(text)) return 'logo';
+  if (/\b(poster|thumbnail|banner|flyer|quote|typography|infographic|invitation|greeting card|menu card|business card|certificate|saying|written|text|headline|caption on)\b|["“][^"”]{2,}["”]/i.test(text)) return 'text';
+  if (/\b(anime|cartoon|illustration|painting|watercolou?r|oil paint|sketch|drawing|3d|pixar|ghibli|fantasy|comic|manga|digital art|concept art|pixel art|chibi|clipart)\b/i.test(text)) return 'illustration';
+  return 'photo';
+}
+
+/** Best guess of the shape from the words alone. */
+export function guessAspectRatio(text: string): AspectRatio {
+  if (/\b(9:16|story|stories|reel|reels|status|shorts|phone wallpaper|mobile wallpaper|vertical|tall)\b/i.test(text)) return '9:16';
+  if (/\b(16:9|youtube|thumbnail|banner|landscape|desktop wallpaper|laptop wallpaper|widescreen|cover photo|header|wide)\b/i.test(text)) return '16:9';
+  if (/\b(3:4|poster|flyer|portrait)\b/i.test(text)) return '3:4';
+  if (/\b(4:3)\b/i.test(text)) return '4:3';
+  return '1:1';
+}

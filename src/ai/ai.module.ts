@@ -5,9 +5,10 @@ import { ConversationMemoryService } from './conversation-memory.service.js';
 import { UserMemoryService } from './user-memory.service.js';
 import { TranscribeService } from './transcribe.service.js';
 import { UploadsModule } from '../uploads/uploads.module.js';
+import { ImagesModule } from '../images/images.module.js';
 
 @Module({
-  imports: [UploadsModule],
+  imports: [UploadsModule, ImagesModule],
   controllers: [AiController],
   providers: [AiService, ConversationMemoryService, UserMemoryService, TranscribeService],
   exports: [AiService],

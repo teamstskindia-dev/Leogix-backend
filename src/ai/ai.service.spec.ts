@@ -33,12 +33,14 @@ function makePrisma(existingOwner: string = OWNER.id, title = 'New Chat', summar
 function makeService(prisma = makePrisma(), routeImpl?: () => Promise<any>) {
   const router = { route: vi.fn(routeImpl ?? (async () => ({ ...fakeDecision }))) };
   const gateway = { isConfigured: () => true, complete: vi.fn(), stream: vi.fn() };
-  const tracker = { record: vi.fn() };
+  const tracker = { record: vi.fn(), recordImage: vi.fn() };
   const quota = {
     check: vi.fn(async (subject: { tier: string }) => ({ routingTier: subject.tier })),
     consume: vi.fn().mockResolvedValue(undefined),
     canSearch: vi.fn().mockResolvedValue(true),
     consumeSearch: vi.fn().mockResolvedValue(undefined),
+    checkImage: vi.fn().mockResolvedValue(undefined),
+    consumeImage: vi.fn().mockResolvedValue(undefined),
   };
   const registry = { getModels: () => [] };
   const client = { isConfigured: () => false, complete: vi.fn() };
@@ -53,6 +55,15 @@ function makeService(prisma = makePrisma(), routeImpl?: () => Promise<any>) {
     findOwned: vi.fn(),
     buildModelInput: vi.fn(),
     linkToMessage: vi.fn().mockResolvedValue(undefined),
+    latestGeneratedImages: vi.fn().mockResolvedValue([]),
+    imageDataUrls: vi.fn().mockResolvedValue([]),
+    createGenerated: vi.fn().mockResolvedValue({ id: 'img-1', name: 'leo-photo.png', kind: 'image', mimeType: 'image/png', size: 10 }),
+  };
+  const images = {
+    isConfigured: () => true,
+    plan: vi.fn().mockResolvedValue({ style: 'photo', aspectRatio: '1:1', prompt: 'a cat', reply: "Here's your image!", blocked: false, method: 'llm' }),
+    generate: vi.fn().mockResolvedValue({ data: Buffer.from('x'), mediaType: 'image/png', model: { id: 'google/gemini-nano-banana-2.1', name: 'Nano Banana 2.1' }, costUsd: 0.039, latencyMs: 9000, fallbackCount: 0 }),
+    modelsToTry: vi.fn().mockReturnValue([{ id: 'google/gemini-nano-banana-2.1', estCostUsd: 0.037 }]),
   };
   const service = new AiService(
     prisma as any,
@@ -66,9 +77,10 @@ function makeService(prisma = makePrisma(), routeImpl?: () => Promise<any>) {
     new ConversationMemoryService(prisma as any, client as any, loadRoutingConfig({})),
     userMemory as any,
     attachments as any,
+    images as any,
   );
   vi.spyOn(service, 'generateSmartTitle').mockResolvedValue('Test Title');
-  return { service, router, gateway, tracker, prisma, quota, userMemory, attachments };
+  return { service, router, gateway, tracker, prisma, quota, userMemory, attachments, images };
 }
 
 describe('AiService long-term memory (across chats)', () => {
@@ -436,5 +448,93 @@ describe('AiService quotas and regenerate', () => {
   it('treats a lapsed Pro plan as free', () => {
     expect(userTierOf({ plan: 'pro', planExpiresAt: new Date('2020-01-01') })).toBe('free');
     expect(userTierOf({ plan: 'pro', planExpiresAt: new Date(Date.now() + 86_400_000) })).toBe('pro');
+  });
+});
+
+describe('AiService image creation', () => {
+  const ask = (content: string, extra: Record<string, unknown> = {}) => ({ conversationId: CONV_ID, messages: [{ role: 'user' as const, content }], ...extra });
+  const collect = async (gen: AsyncGenerator<any>) => {
+    const events: any[] = [];
+    for await (const e of gen) events.push(e);
+    return events;
+  };
+
+  it('"create an image of…" creates a picture, saves it with Leo’s reply and counts it', async () => {
+    const prisma = makePrisma(OWNER.id);
+    prisma.message.create.mockResolvedValue({ id: 'msg-1' });
+    const { service, images, attachments, quota, tracker, router } = makeService(prisma);
+
+    const prepared = await service.prepare(ask('create an image of a red panda reading a book'), OWNER as any);
+    expect('image' in prepared).toBe(true);
+    expect(router.route).not.toHaveBeenCalled();
+
+    const events = await collect(service.streamImage(prepared as any));
+    expect(events[0]).toEqual({ type: 'status', status: 'generating_image' });
+    expect(events.find((e) => e.type === 'images').images[0].id).toBe('img-1');
+    expect(events.find((e) => e.type === 'chunk').content).toBe("Here's your image!");
+    expect(images.generate).toHaveBeenCalledWith(expect.objectContaining({ style: 'photo' }), 'free', [], undefined);
+    expect(quota.consumeImage).toHaveBeenCalledTimes(1);
+    expect(tracker.recordImage.mock.calls[0][1]).toMatchObject({ status: 'success', finalModel: 'google/gemini-nano-banana-2.1', costUsd: 0.039 });
+    // The user message, then Leo's reply with the picture linked to it
+    expect(prisma.message.create).toHaveBeenLastCalledWith({ data: expect.objectContaining({ role: 'assistant', content: "Here's your image!" }) });
+    expect(attachments.linkToMessage).toHaveBeenLastCalledWith(OWNER.id, ['img-1'], 'msg-1');
+  });
+
+  it('the "Create image" mode creates a picture whatever the wording', async () => {
+    const { service } = makeService();
+    expect('image' in (await service.prepare(ask('sunset over Goa beach', { mode: 'image' }), OWNER as any))).toBe(true);
+  });
+
+  it('ordinary questions still get a text answer', async () => {
+    const { service } = makeService();
+    const prepared = await service.prepare(ask('what is a mutual fund?'), OWNER as any);
+    expect('decision' in prepared).toBe(true);
+  });
+
+  it('guests are asked to log in, before anything is stored', async () => {
+    const prisma = makePrisma();
+    const { service, quota } = makeService(prisma);
+    quota.checkImage.mockRejectedValue(new HttpException('Log in to create images with Leo.', 429));
+    await expect(service.prepare(ask('make an image of a cat'))).rejects.toBeInstanceOf(HttpException);
+    expect(prisma.message.create).not.toHaveBeenCalled();
+  });
+
+  it('an attached photo + "remove the background" edits that photo', async () => {
+    const { service, attachments, images } = makeService();
+    const FILE = '0b6f6c1e-3c7a-4a52-9d0b-7a1c2e4f5a60';
+    attachments.findOwned.mockResolvedValue(new Map([[FILE, { id: FILE, kind: 'image', name: 'me.jpg' }]]));
+    attachments.imageDataUrls.mockResolvedValue(['data:image/jpeg;base64,AAA']);
+    const prepared = await service.prepare({ conversationId: CONV_ID, messages: [{ role: 'user', content: 'remove the background', attachmentIds: [FILE] }] }, OWNER as any);
+    await collect(service.streamImage(prepared as any));
+    expect(images.plan).toHaveBeenCalledWith('remove the background', 1, expect.any(String), 'free', undefined);
+    expect(images.generate.mock.calls[0][2]).toEqual(['data:image/jpeg;base64,AAA']);
+  });
+
+  it('"make it darker" right after Leo made a picture changes that picture', async () => {
+    const { service, attachments } = makeService();
+    attachments.latestGeneratedImages.mockResolvedValue([{ id: 'img-0', kind: 'image' }]);
+    attachments.imageDataUrls.mockResolvedValue(['data:image/png;base64,BBB']);
+    const prepared = await service.prepare(ask('make it darker'), OWNER as any);
+    expect('image' in prepared).toBe(true);
+    expect((prepared as any).image.references).toEqual(['data:image/png;base64,BBB']);
+  });
+
+  it('a request the planner blocks gets a polite reply and no image model call', async () => {
+    const { service, images, tracker, quota } = makeService();
+    images.plan.mockResolvedValue({ style: 'photo', aspectRatio: '1:1', prompt: '', reply: "I can't create that image.", blocked: true, method: 'llm' });
+    const prepared = await service.prepare(ask('make an image of …'), OWNER as any);
+    const events = await collect(service.streamImage(prepared as any));
+    expect(images.generate).not.toHaveBeenCalled();
+    expect(events.find((e) => e.type === 'chunk').content).toBe("I can't create that image.");
+    expect(quota.consumeImage).not.toHaveBeenCalled();
+    expect(tracker.recordImage.mock.calls[0][1]).toMatchObject({ status: 'rejected' });
+  });
+});
+
+describe('AiService fallback chat titles', () => {
+  it('names an image chat after its subject, not "Create an image of"', () => {
+    const { service } = makeService();
+    expect((service as any).heuristicTitle('create an image of a red panda reading a book')).toBe('A red panda reading');
+    expect((service as any).heuristicTitle('Make me a picture of Goa beach at sunset')).toBe('Goa beach at sunset');
   });
 });

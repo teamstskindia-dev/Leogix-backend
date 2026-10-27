@@ -46,6 +46,18 @@ export class ChatMessageDto {
   attachmentIds?: string[];
 }
 
+// Declared before ChatRequestDto: decorator metadata reads the class when ChatRequestDto is
+// defined, so using it before this line crashes the server at startup
+export class ImageOptionsDto {
+  @IsOptional()
+  @IsIn(['photo', 'text', 'illustration', 'logo'])
+  style?: 'photo' | 'text' | 'illustration' | 'logo';
+
+  @IsOptional()
+  @IsIn(['1:1', '16:9', '9:16', '4:3', '3:4'])
+  aspectRatio?: '1:1' | '16:9' | '9:16' | '4:3' | '3:4';
+}
+
 export class ChatRequestDto {
   @IsString()
   @IsOptional()
@@ -83,6 +95,17 @@ export class ChatRequestDto {
   @IsOptional()
   @IsBoolean()
   regenerate?: boolean;
+
+  // "Create image" chosen in the composer: create a picture from the message, whatever its wording
+  @IsOptional()
+  @IsIn(['image'])
+  mode?: 'image';
+
+  // Style / shape the user picked in the "Create image" panel (Auto when absent)
+  @IsOptional()
+  @ValidateNested()
+  @Type(() => ImageOptionsDto)
+  imageOptions?: ImageOptionsDto;
 }
 
 export class EnhancePromptDto {
@@ -98,6 +121,11 @@ export class EnhancePromptDto {
   @ValidateNested({ each: true })
   @Type(() => ChatMessageDto)
   history?: ChatMessageDto[];
+
+  // "Create image" mode is on: improve the draft as a picture description
+  @IsOptional()
+  @IsIn(['image'])
+  mode?: 'image';
 }
 
 export class TranscribeDto {

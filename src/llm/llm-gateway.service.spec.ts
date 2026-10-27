@@ -325,6 +325,7 @@ describe('Thinking only for complex requests', () => {
     await collect(gateway.stream(decision, messages));
     const sent = client.stream.mock.calls[0][0];
     const model = decision.selected.model;
-    expect(sent.reasoningEffort).toBe(model.reasoning ? (model.reasoningAlwaysOn ? 'low' : 'none') : undefined);
+    // Always-on thinkers get the lowest effort; optional ones (Claude) get no setting at all
+    expect(sent.reasoningEffort).toBe(model.reasoning ? (model.reasoningAlwaysOn ? 'low' : model.reasoningOptional ? undefined : 'none') : undefined);
   });
 });
