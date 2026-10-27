@@ -97,7 +97,9 @@ export class LlmRouterService {
       notice: cost?.notice,
       maxOutputTokens: this.costOptimizer.maxOutputTokens(selected, classification),
       reasoningEffort: this.versionSelector.reasoningEffort(classification),
-      showThinking: classification.complexity !== 'low' || classification.reasoningRequired,
+      // Like Claude / ChatGPT: simple questions (even small logic or maths ones) show a typing
+      // indicator; the "Thinking" block only appears for medium and hard ones
+      showThinking: classification.complexity !== 'low',
       sessionId: req.sessionId,
     };
   }

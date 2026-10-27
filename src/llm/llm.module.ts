@@ -43,6 +43,6 @@ const readEnv = (config: ConfigService) => new Proxy({}, { get: (_t, key: string
     LlmGatewayService,
     UsageTrackerService,
   ],
-  exports: [LlmRouterService, LlmGatewayService, UsageTrackerService, ModelRegistryService, OpenRouterClient, ROUTING_CONFIG],
+  exports: [LlmRouterService, LlmGatewayService, UsageTrackerService, ModelRegistryService, OpenRouterClient, ROUTING_CONFIG, OPENROUTER_SETTINGS],
 })
 export class LlmModule {}

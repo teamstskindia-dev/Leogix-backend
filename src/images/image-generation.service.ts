@@ -1,0 +1,263 @@
+import { HttpException, HttpStatus, Inject, Injectable, Logger, ServiceUnavailableException } from '@nestjs/common';
+import { OpenRouterClient } from '../llm/openrouter.client.js';
+import { OPENROUTER_SETTINGS, type OpenRouterSettings } from '../llm/openrouter.settings.js';
+import { ROUTING_CONFIG, type RoutingConfig } from '../llm/config/routing.config.js';
+import type { UserTier } from '../llm/llm.types.js';
+import {
+  affordableImageModels,
+  ASPECT_RATIOS,
+  closestAspect,
+  findImageModel,
+  IMAGE_STYLES,
+  pickImageModels,
+  type AspectRatio,
+  type ImageModel,
+  type ImageStyle,
+} from './image-models.js';
+import { guessAspectRatio, guessImageStyle } from './image-intent.js';
+
+/** What to create, decided from the user's request before any image model is called. */
+export interface ImagePlan {
+  style: ImageStyle;
+  aspectRatio: AspectRatio;
+  // Detailed English prompt for the image model
+  prompt: string;
+  // Short line shown with the picture, in the user's language
+  reply: string;
+  // Not allowed (sexual content, deepfakes, gore, hate): `reply` explains, nothing is generated
+  blocked: boolean;
+  method: 'llm' | 'rules';
+  // The model the planner judged best for this prompt (within the plan's budget)
+  modelId?: string;
+  // Logos / stickers on a see-through background
+  transparent?: boolean;
+}
+
+/** Choices the user made in the "Create image" panel; they win over the planner's guesses. */
+export interface ImageOptions {
+  style?: Exclude<ImageStyle, 'edit'>;
+  aspectRatio?: AspectRatio;
+}
+
+export interface GeneratedImage {
+  data: Buffer;
+  mediaType: string;
+  model: ImageModel;
+  costUsd?: number;
+  latencyMs: number;
+  // Models tried before this one succeeded
+  fallbackCount: number;
+}
+
+/** The image model refused the request for content reasons: retrying another model won't help. */
+export class ImageBlockedError extends HttpException {
+  constructor(
+    message = "I can't create that image. Please try a different idea.",
+    // What the image provider said, for the admin log (never shown to the user)
+    readonly detail?: string,
+  ) {
+    super({ statusCode: 422, code: 'image_blocked', message }, HttpStatus.UNPROCESSABLE_ENTITY);
+  }
+}
+
+/**
+ * What to tell the user when the image models refuse a request. Most often it names a famous
+ * character or brand (Doraemon, Mickey Mouse, Pikachu, Spider-Man…), which every image provider
+ * blocks for copyright, so say so and suggest an original character instead, in their language.
+ */
+export function blockedImageReply(userText: string): string {
+  if (/[ऀ-ॿ]/.test(userText)) {
+    return 'यह इमेज नहीं बन पाई: इमेज बनाने वाले मॉडल इसे ब्लॉक करते हैं, अक्सर इसलिए कि इसमें कोई मशहूर कॉपीराइट वाला कैरेक्टर या ब्रांड (जैसे डोरेमोन, मिकी माउस) होता है। उसकी जगह अपना खुद का कैरेक्टर बताइए, जैसे "गोल सिर वाली एक प्यारी नीली रोबोट बिल्ली पेड़ पर बैठी हुई", मैं वो बना दूँगा।';
+  }
+  if (HINGLISH.test(userText)) {
+    return 'Ye image nahi ban paayi: image banane wale models ise block kar dete hain, aksar isliye ki isme koi famous copyrighted character ya brand (jaise Doraemon, Mickey Mouse, Pikachu) hota hai. Uski jagah apna original character describe karo, jaise "gol sir wali ek cute neeli robot billi ped par baithi hui", main wo bana dunga.';
+  }
+  return "I couldn't create that one: the image models block it, usually because it shows a famous copyrighted character or brand (like Doraemon, Mickey Mouse or Pikachu), a real person, or adult content. Describe an original character instead, for example \"a cute blue robot cat with a round head sitting in a tree\", and I'll make it.";
+}
+
+const PLANNER_GUIDE = `You plan a picture for an AI image generator. Read the user's request (English, Hindi or Hinglish) and reply with JSON only:
+{"style": "photo|text|illustration|logo", "aspect_ratio": "1:1|16:9|9:16|4:3|3:4", "model": "<id from the list>", "transparent": false, "prompt": "...", "reply": "...", "blocked": false}
+
+- style: "photo" = realistic photos of people, products, food, places, animals; "text" = the picture must show readable words (poster, YouTube thumbnail, quote, banner, card, invitation, infographic, menu); "illustration" = art, anime, cartoon, painting, watercolour, 3D, fantasy, comic; "logo" = logo, icon, sticker, brand mark.
+- aspect_ratio: the shape the user asked for; otherwise 16:9 for YouTube thumbnails, banners, desktop wallpapers and landscapes; 9:16 for stories, reels and phone wallpapers; 3:4 for posters and flyers; else 1:1.
+- prompt: a detailed English prompt for the generator, 40 to 120 words: subject, setting, composition, lighting, colours, mood, and the medium or camera. Keep every detail the user gave. Words that must appear in the picture go in double quotes, copied exactly (keep their language). Don't add any text to the picture that the user didn't ask for.
+- reply: one short friendly sentence to the user, in the same language and script they wrote in (Hinglish stays Hinglish in Latin letters), e.g. "Here's your watercolour red panda!" or "Ye rahi aapki cafe ki logo!". No questions, no description of how it was made.
+- blocked: true only for sexual content or nudity, anything sexual involving someone who may be a minor, realistic pictures meant to deceive about a real person, graphic gore, or hate symbols. Then "prompt" is "" and "reply" politely says you can't create that, in the user's language.
+- model: the id of the image model below that will make the best picture for THIS request: match its "best for" to what the picture needs most (readable words → a text model; a real-looking photo or person → a photo model; art, anime, painting → an illustration model; a logo → a logo model; editing the user's photo → an editing model). When two fit equally, prefer the faster one.
+- transparent: true only for a logo, icon or sticker the user wants on a transparent / no background, or a cut-out of a product.`;
+
+/** The models the planner may choose from, one line each. */
+const modelList = (models: ImageModel[]) =>
+  '\n\nImage models available for this user (id: best for; price; time):\n' +
+  models.map((m) => `- ${m.id}: ${m.bestFor}; $${m.estCostUsd.toFixed(3)}; ~${m.seconds}s`).join('\n');
+
+const OPTIONS_NOTE = (o: ImageOptions) =>
+  `\n\nThe user chose${o.style ? ` the style "${o.style}"` : ''}${o.style && o.aspectRatio ? ' and' : ''}${o.aspectRatio ? ` the shape ${o.aspectRatio}` : ''}: use exactly that.`;
+
+const EDIT_NOTE = (n: number) =>
+  `\n\nThe user attached ${n} picture(s) to change. Write "prompt" as an instruction for the change only (for example "Remove the background and replace it with a clean white studio background; keep the person, pose and lighting exactly the same."). Use "style": "photo".`;
+
+const HINGLISH = /\b(?:banao|bana do|banade|mujhe|mera|meri|ek|ki|ka|ke|hai|karo|chahiye|aur|wala|wali)\b/i;
+const defaultReply = (text: string) => (/[ऀ-ॿ]/.test(text) ? 'यह रही आपकी इमेज!' : HINGLISH.test(text) ? 'Ye rahi aapki image!' : "Here's your image!");
+
+// An image takes 5-90 seconds depending on the model
+const GENERATION_TIMEOUT_MS = 120_000;
+// The best model plus one backup
+const MAX_ATTEMPTS = 2;
+
+/**
+ * Image generation: a small model reads the request and plans the picture (kind, shape, a detailed
+ * prompt), then the best image model for that kind within the plan's per-image budget creates it
+ * through OpenRouter's Image API, with a backup model if the first one fails.
+ */
+@Injectable()
+export class ImageGenerationService {
+  private readonly logger = new Logger(ImageGenerationService.name);
+  // Overridable in tests
+  fetchImpl: typeof fetch = (...args) => fetch(...args);
+
+  constructor(
+    private readonly client: OpenRouterClient,
+    @Inject(OPENROUTER_SETTINGS) private readonly settings: OpenRouterSettings,
+    @Inject(ROUTING_CONFIG) private readonly routingConfig: RoutingConfig,
+  ) {}
+
+  isConfigured() {
+    return !!this.settings.apiKey;
+  }
+
+  /**
+   * Decides what to create and which model makes it best: a small model reads the request, the
+   * list of image models this plan can use (what each is best at, price, speed) and any choices
+   * the user made, and returns the kind, shape, model and a detailed prompt. Falls back to word
+   * rules and the ranked list when the planner is unavailable.
+   */
+  async plan(text: string, references: number, requestId: string, tier: UserTier = 'free', options: ImageOptions = {}): Promise<ImagePlan> {
+    const guessedStyle: ImageStyle = references ? 'edit' : (options.style ?? guessImageStyle(text));
+    const fallback: ImagePlan = {
+      style: guessedStyle,
+      aspectRatio: options.aspectRatio ?? guessAspectRatio(text),
+      prompt: text.trim(),
+      reply: defaultReply(text),
+      blocked: false,
+      method: 'rules',
+      modelId: pickImageModels(guessedStyle, tier)[0]?.id,
+    };
+    if (!this.client.isConfigured()) return fallback;
+    const choices = affordableImageModels(tier, references > 0);
+    try {
+      const res = await this.client.complete({
+        requestId: `${requestId}:image-plan`,
+        model: process.env.IMAGE_PLANNER_MODEL || this.routingConfig.classifier.llmModel,
+        maxTokens: 600,
+        temperature: 0.3,
+        jsonMode: true,
+        timeoutMs: 10_000,
+        messages: [
+          {
+            role: 'system',
+            content:
+              PLANNER_GUIDE +
+              modelList(choices) +
+              (references ? EDIT_NOTE(references) : '') +
+              (options.style || options.aspectRatio ? OPTIONS_NOTE(options) : ''),
+          },
+          { role: 'user', content: text.slice(0, 2000) },
+        ],
+      });
+      const json = JSON.parse(res.content.slice(res.content.indexOf('{'), res.content.lastIndexOf('}') + 1));
+      const style = references ? 'edit' : (options.style ?? IMAGE_STYLES.find((s) => s === json.style && s !== 'edit') ?? fallback.style);
+      // Only a model this user may use; otherwise the best ranked one for the kind of picture
+      const chosen = choices.find((m) => m.id === json.model);
+      return {
+        style,
+        aspectRatio: options.aspectRatio ?? ASPECT_RATIOS.find((r) => r === json.aspect_ratio) ?? fallback.aspectRatio,
+        prompt: typeof json.prompt === 'string' && json.prompt.trim() ? json.prompt.trim().slice(0, 3000) : fallback.prompt,
+        reply: typeof json.reply === 'string' && json.reply.trim() ? json.reply.trim().slice(0, 300) : fallback.reply,
+        blocked: json.blocked === true,
+        method: 'llm',
+        modelId: chosen?.id ?? pickImageModels(style, tier)[0]?.id,
+        transparent: json.transparent === true,
+      };
+    } catch (err) {
+      this.logger.warn(`[${requestId}] Image planner failed (${(err as Error).message}); using word rules`);
+      return fallback;
+    }
+  }
+
+  /** The planner's model first, then the best backups for the kind of picture (all within budget). */
+  modelsToTry(plan: ImagePlan, tier: UserTier): ImageModel[] {
+    const ranked = pickImageModels(plan.style, tier);
+    const chosen = plan.modelId ? findImageModel(plan.modelId) : undefined;
+    const allowed = chosen && affordableImageModels(tier, plan.style === 'edit').some((m) => m.id === chosen.id);
+    return [...(allowed ? [chosen] : []), ...ranked.filter((m) => m.id !== chosen?.id)].slice(0, MAX_ATTEMPTS);
+  }
+
+  /** Creates the picture with the chosen model, trying one backup on failure. */
+  async generate(plan: ImagePlan, tier: UserTier, references: string[] = [], signal?: AbortSignal): Promise<GeneratedImage> {
+    if (!this.isConfigured()) throw new ServiceUnavailableException('Image creation is not available right now.');
+    const models = this.modelsToTry(plan, tier);
+    const startedAt = Date.now();
+    let lastError: Error = new ServiceUnavailableException('Could not create the image. Please try again.');
+
+    for (let i = 0; i < models.length; i++) {
+      const model = models[i];
+      try {
+        const image = await this.callModel(model, plan, references, signal);
+        return { ...image, model, latencyMs: Date.now() - startedAt, fallbackCount: i };
+      } catch (err) {
+        if (err instanceof ImageBlockedError || signal?.aborted) throw err;
+        lastError = err as Error;
+        this.logger.warn(`Image model ${model.id} failed: ${lastError.message}${i + 1 < models.length ? '; trying the backup' : ''}`);
+      }
+    }
+    throw lastError instanceof HttpException ? lastError : new ServiceUnavailableException('Could not create the image right now. Please try again.');
+  }
+
+  private async callModel(model: ImageModel, plan: ImagePlan, references: string[], signal?: AbortSignal) {
+    const timeout = AbortSignal.timeout(GENERATION_TIMEOUT_MS);
+    const res = await this.fetchImpl(`${this.settings.baseUrl}/images`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${this.settings.apiKey}`,
+        'Content-Type': 'application/json',
+        'X-Title': this.settings.appName,
+        ...(this.settings.appUrl ? { 'HTTP-Referer': this.settings.appUrl } : {}),
+      },
+      body: JSON.stringify({
+        model: model.id,
+        prompt: plan.prompt,
+        // The closest shape this model supports (e.g. 16:9 → 3:2)
+        aspect_ratio: closestAspect(model, plan.aspectRatio),
+        ...model.params,
+        ...(plan.transparent && model.transparent ? { background: 'transparent' } : {}),
+        ...(references.length && model.acceptsImages
+          ? { input_references: references.map((url) => ({ type: 'image_url', image_url: { url } })) }
+          : {}),
+      }),
+      signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+    });
+    const body: any = await res.json().catch(() => ({}));
+    if (!res.ok || body?.error) {
+      const message = String(body?.error?.message ?? `HTTP ${res.status}`);
+      // Content filters: the same request would be refused by any other model too
+      // (not "not allowed": a parameter error like "aspect_ratio not allowed" is worth a backup model)
+      if (/safety|moderation|content polic|inappropriate|violat|nsfw|prohibited|copyright|trademark/i.test(message)) {
+        throw new ImageBlockedError(undefined, `${model.id}: ${message}`.slice(0, 300));
+      }
+      if (res.status === 401 || res.status === 402) {
+        this.logger.error(`OpenRouter auth/billing error on images: ${message}`);
+        throw new ServiceUnavailableException('Image creation is temporarily unavailable.');
+      }
+      throw new Error(message.slice(0, 300));
+    }
+    const first = body?.data?.[0];
+    if (typeof first?.b64_json !== 'string' || !first.b64_json) throw new Error('No image in the response');
+    const cost = Number(body?.usage?.cost);
+    return {
+      data: Buffer.from(first.b64_json, 'base64'),
+      mediaType: typeof first.media_type === 'string' && /^image\/(png|jpeg|webp)$/.test(first.media_type) ? first.media_type : 'image/png',
+      costUsd: Number.isFinite(cost) ? cost : undefined,
+    };
+  }
+}

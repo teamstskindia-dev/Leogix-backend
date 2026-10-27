@@ -106,7 +106,9 @@ export class LlmGatewayService {
       reasoningEffort: candidate.model.reasoning
         ? decision.reasoningEffort === 'none' && candidate.model.reasoningAlwaysOn
           ? 'low'
-          : decision.reasoningEffort
+          : decision.reasoningEffort === 'none' && candidate.model.reasoningOptional
+            ? undefined
+            : decision.reasoningEffort
         : undefined,
       jsonMode: decision.classification.responseFormat === 'json',
       providerPreferences: candidate.model.providerPreferences,

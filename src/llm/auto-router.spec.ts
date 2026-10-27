@@ -151,3 +151,36 @@ describe('Hybrid routing: Leo’s layers for simple requests, Auto Router for ha
     expect(result).toMatchObject({ costSource: 'unknown', actualCostUsd: undefined });
   });
 });
+
+describe('When the "Thinking" block is shown', () => {
+  const decide = async (prompt: string) =>
+    (await makeRoutingStack().router.route({ requestId: 'r', messages: [userMsg(prompt)], systemPromptTokens: SYSTEM_TOKENS, userTier: 'free' }));
+
+  it('simple questions, even small maths or logic, only show the typing indicator', async () => {
+    for (const prompt of ['hello', 'what is 25 * 4', 'what is a mutual fund']) {
+      const d = await decide(prompt);
+      expect(d.classification.complexity).toBe('low');
+      expect(d.showThinking).toBe(false);
+    }
+  });
+
+  it('Claude gets no reasoning setting for simple questions (an explicit "off" made it write notes into replies)', async () => {
+    const stack = makeRoutingStack();
+    const decision = await stack.router.route({ requestId: 'r', messages: [userMsg('hello')], systemPromptTokens: SYSTEM_TOKENS, userTier: 'free', pinnedModelId: 'anthropic/claude-haiku-5.5' });
+    expect(decision.reasoningEffort).toBe('none');
+    stack.client.stream.mockImplementation(async function* () {
+      yield { type: 'delta', content: 'Hi Prem!' };
+      yield { type: 'done', finishReason: 'stop', servedModel: 'x', usage: {} };
+    });
+    const gateway = new LlmGatewayService(stack.config, stack.client as any, stack.registry, stack.optimizer);
+    for await (const _ of gateway.stream(decision, [{ role: 'user', content: 'hello' }])) void _;
+    expect(stack.client.stream.mock.calls[0][0].reasoningEffort).toBeUndefined();
+  });
+
+  it('harder questions show the model thinking', async () => {
+    const d = await decide(HARD);
+    expect(d.classification.complexity).toBe('high');
+    expect(d.showThinking).toBe(true);
+    expect(d.reasoningEffort).toBe('high');
+  });
+});
