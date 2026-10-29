@@ -17,6 +17,11 @@ describe('isImageRequest', () => {
     'Diwali ka poster design karo',
     'mujhe ek phone wallpaper chahiye mountains wala',
     'एक बिल्ली की तस्वीर बनाओ',
+    // Polite requests that say what to make are still requests
+    'can you generate an image of a cat',
+    'could you make a logo for my cafe',
+    'can u create a cute panda image',
+    'can you draw a dragon',
   ])('creates: %s', (q) => expect(isImageRequest(q)).toBe(true));
 
   it.each([
@@ -28,15 +33,22 @@ describe('isImageRequest', () => {
     'is image me kya likha hai',
     'explain how image compression works',
     'make a list of 5 healthy breakfasts',
+    // Asking whether Leo can, not asking it to
+    'can u generate image tell me 1 word yes or no',
+    'can you generate images?',
+    'are you able to create pictures',
+    'do you make logos?',
+    'kya tum image generate kar sakte ho',
+    'can you draw?',
   ])('does not create: %s', (q) => expect(isImageRequest(q)).toBe(false));
 });
 
 describe('isImageEditRequest (with a picture attached or just made)', () => {
-  it.each(['remove the background', 'make it anime style', 'isko ghibli style bana do', 'change the shirt colour to red', 'make it darker'])(
+  it.each(['remove the background', 'make it anime style', 'isko ghibli style bana do', 'change the shirt colour to red', 'make it darker', 'can you make it night time?'])(
     'edits: %s',
     (q) => expect(isImageEditRequest(q)).toBe(true),
   );
-  it.each(['what is in this photo?', 'describe it', 'who is this person', 'kya likha hai isme'])('does not edit: %s', (q) =>
+  it.each(['can you edit images?', 'what is in this photo?', 'describe it', 'who is this person', 'kya likha hai isme'])('does not edit: %s', (q) =>
     expect(isImageEditRequest(q)).toBe(false),
   );
 });

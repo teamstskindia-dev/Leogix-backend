@@ -23,11 +23,44 @@ const CREATE_REQUEST = [
 const NOT_A_CREATE_REQUEST =
   /\b(what(?:'s| is) in|describe|explain|analy[sz]e|summari[sz]e|caption|extract|ocr|read (?:the )?text|identify|recogni[sz]e|tell me about (?:this|the|that)|how (?:to|do i|can i|should i)|tips?|tutorial|steps to|prompt for|write (?:a |me a )?prompt|kya hai|kya likha|batao is|samjhao)\b/i;
 
+// Asking whether Leo can, not asking it to: "can u generate image? yes or no", "do you make logos?"
+const ABILITY =
+  /\b(?:can|could|will|would)\s+(?:you|u|leo)\b|\b(?:are|r)\s+(?:you|u)\s+able\b|\bdo(?:es)?\s+(?:you|u|leo)\s+(?:support|offer|have|do|make|create|generate|draw|edit)\b|\bis it possible\b|\b(?:sakte|sakti|sakta)\b|\bpossible hai\b/i;
+const YES_OR_NO = /\b(?:yes or no|yes\/no|one word|1 word|haa?n ya naa?(?:hi)?)\b/i;
+// "of a cat", "for my cafe", a quoted text: the user says what to make
+const SUBJECT = /\b(?:of|for|with|showing|where|about|jisme)\b|["“]/i;
+// Words that only ask about the ability; anything left over describes the picture
+const ABILITY_WORDS = new Set(
+  `can could will would you u leo are r able to do does support edit offer have is it possible please pls also too really even any
+  kya tum aap bhi sakte sakti sakta hai ho kar karo me an a the generate create make draw design paint render produce
+  illustrate imagine give show send image images picture pictures pic pics photo photos illustration illustrations logo
+  logos poster posters drawing drawings art artwork ai tasveer photu`.split(/\s+/),
+);
+
+function asksIfLeoCan(t: string): boolean {
+  if (!ABILITY.test(t)) return false;
+  if (YES_OR_NO.test(t)) return true;
+  if (SUBJECT.test(t)) return false;
+  return t.toLowerCase().split(/[^a-z0-9]+/).every((w) => !w || ABILITY_WORDS.has(w));
+}
+
 /** The user asks Leo to create a picture ("make an image of…", "logo banao", "draw a dragon"). */
 export function isImageRequest(text: string): boolean {
   const t = text.trim();
-  if (t.length < 4 || NOT_A_CREATE_REQUEST.test(t)) return false;
+  if (t.length < 4 || NOT_A_CREATE_REQUEST.test(t) || asksIfLeoCan(t)) return false;
   return CREATE_REQUEST.some((r) => r.test(t));
+}
+
+// Words that may be about a picture, worth asking the intent model about ("realistic sa bana ke
+// do", "image generate krke do bhai"); the model makes the actual call
+const PICTURE_HINT = new RegExp(
+  String.raw`\b(?:${PICTURE}|img|banner|design|realistic|render|visual|look like|dikhe|dikhao|dikhna)\b|(?:तस्वीर|फोटो|इमेज|चित्र|लोगो|पोस्टर|बैनर)`,
+  'i',
+);
+
+/** The message might be asking for a picture in words the rules don't recognise. */
+export function mentionsPictures(text: string): boolean {
+  return PICTURE_HINT.test(text);
 }
 
 // Changing a picture: "remove the background", "make it anime style", "isko ghibli bana do"
@@ -37,7 +70,7 @@ const EDIT_REQUEST =
 /** With a picture attached (or just made): the user asks to change it rather than describe it. */
 export function isImageEditRequest(text: string): boolean {
   const t = text.trim();
-  if (t.length < 3 || NOT_A_CREATE_REQUEST.test(t)) return false;
+  if (t.length < 3 || NOT_A_CREATE_REQUEST.test(t) || asksIfLeoCan(t)) return false;
   return EDIT_REQUEST.test(t) || isImageRequest(t);
 }
 

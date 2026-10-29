@@ -20,7 +20,17 @@ import { AttachmentsService, MAX_UPLOAD_BYTES, type UploadedFileData } from './a
 
 // Shown in the page itself (images, PDFs); everything else downloads as plain text, so an
 // uploaded .html file can never run as a page on our domain
-const INLINE_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/gif', 'application/pdf']);
+const INLINE_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/gif', 'application/pdf', 'video/mp4', 'video/webm', 'video/quicktime']);
+
+/** "bytes=0-1023" → the part of a file a video player asks for (Safari won't play a video without this). */
+export function byteRange(header: string | undefined, size: number): { start: number; end: number } | 'invalid' | undefined {
+  const m = header && /^bytes=(\d*)-(\d*)$/.exec(header.trim());
+  if (!m || (!m[1] && !m[2])) return undefined;
+  // "bytes=-500" = the last 500 bytes
+  const start = m[1] ? Number(m[1]) : Math.max(0, size - Number(m[2]));
+  const end = m[1] && m[2] ? Math.min(Number(m[2]), size - 1) : size - 1;
+  return start > end || start >= size ? 'invalid' : { start, end };
+}
 
 /** Chat attachments (logged-in users only). */
 @Controller('uploads')
@@ -44,6 +54,23 @@ export class UploadsController {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Content-Security-Policy', 'sandbox');
     res.setHeader('Cache-Control', 'private, max-age=86400');
+    if (!row.mimeType.startsWith('video/')) {
+      res.send(data);
+      return;
+    }
+    // Videos: answer the player's byte-range requests so it can play and seek
+    res.setHeader('Accept-Ranges', 'bytes');
+    const range = byteRange(req.headers.range, data.length);
+    if (range === 'invalid') {
+      res.status(416).setHeader('Content-Range', `bytes */${data.length}`);
+      res.end();
+      return;
+    }
+    if (range) {
+      res.status(206).setHeader('Content-Range', `bytes ${range.start}-${range.end}/${data.length}`);
+      res.send(data.subarray(range.start, range.end + 1));
+      return;
+    }
     res.send(data);
   }
 

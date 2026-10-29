@@ -33,5 +33,9 @@ describe('AppController', () => {
       expect(health.status).toBe('ok');
       expect(health.database).toBe('connected');
     });
+
+    it('should report the process alive without touching the database', () => {
+      expect(appController.getLive().status).toBe('ok');
+    });
   });
 });

@@ -25,8 +25,55 @@ import { estimateTokens } from '../llm/layers/prompt-classifier.service.js';
 import { OpenRouterClient, type ChatMessageParam } from '../llm/openrouter.client.js';
 import { AttachmentsService, type ModelInput, type PublicAttachment, type TurnWithFiles } from '../uploads/attachments.service.js';
 import { blockedImageReply, ImageBlockedError, ImageGenerationService } from '../images/image-generation.service.js';
-import { isImageEditRequest, isImageRequest } from '../images/image-intent.js';
+import { isImageEditRequest, isImageRequest, mentionsPictures } from '../images/image-intent.js';
 import type { ImageOptions, ImagePlan } from '../images/image-generation.service.js';
+import {
+  blockedVideoReply,
+  failedVideoReply,
+  VideoBlockedError,
+  VideoGenerationService,
+  videoPendingReply,
+  type VideoOptions,
+  type VideoPlan,
+} from '../videos/video-generation.service.js';
+import { isVideoRequest, mentionsVideo } from '../videos/video-intent.js';
+
+// Leo's pictures in this many of its latest replies can still be changed ("usmein products dikhao")
+const RECENT_IMAGE_REPLIES = 3;
+// How often a "still making your video" status is sent while a clip is being made
+const VIDEO_HEARTBEAT_MS = 5_000;
+
+/**
+ * A message that asks for a picture or a video: files to change (or animate), or Leo's own
+ * recent pictures to change (or animate).
+ */
+interface ImageRequest {
+  kind: 'image' | 'video';
+  attached: string[];
+  previous: { id: string; kind: string; userId: string | null }[];
+  // The last few turns, so the planner knows what "bana do" refers to
+  context: string;
+}
+
+/** The turns before the latest message, shortened, as "User: … / Leo: …" lines. */
+export function recentContext(messages: { role: string; content: string }[], turns = 4): string {
+  return messages
+    .slice(0, -1)
+    .slice(-turns)
+    .filter((m) => m.content?.trim())
+    .map((m) => `${m.role === 'user' ? 'User' : 'Leo'}: ${m.content.trim().replace(/\s+/g, ' ').slice(0, 400)}`)
+    .join('\n');
+}
+
+/** "Creating a 5-second wide video…": what the user sees while the clip is made. */
+export function videoProgressLabel(plan: Pick<VideoPlan, 'aspectRatio' | 'seconds'>, fromImage = false): string {
+  if (fromImage) return 'Bringing your picture to life…';
+  const shape = { '16:9': 'wide', '9:16': 'vertical', '1:1': 'square' }[plan.aspectRatio];
+  return `Creating a ${plan.seconds}-second ${shape} video…`;
+}
+
+// Words that point at a picture already in the chat: "isko video bana do", "animate this"
+const REFERS_TO_PICTURE = /\b(?:isko|isse|ise|iska|ye|yeh|this|it|that|same|is (?:photo|image|picture|pic|banner|logo))\b/i;
 
 /** "Creating a wide illustration…": what the user sees while the picture is made. */
 export function imageProgressLabel(plan: Pick<ImagePlan, 'style' | 'aspectRatio'>): string {
@@ -131,6 +178,8 @@ export interface PreparedImage {
     references: string[];
     // Style / shape the user picked in the "Create image" panel
     options?: ImageOptions;
+    // Recent turns, so the planner knows what "bana do" refers to
+    context?: string;
   };
   track: TrackContext;
   // What the user asked for (planned into the image prompt)
@@ -141,7 +190,24 @@ export interface PreparedImage {
 }
 
 /** Either a text answer or a picture. */
-export type Prepared = PreparedChat | PreparedImage;
+/** A request to create a short video clip. */
+export interface PreparedVideo {
+  video: {
+    userId: string;
+    // A picture to bring to life (first frame), as a data URL
+    image?: string;
+    // Shape the user picked in the "Create video" panel
+    options?: VideoOptions;
+    context?: string;
+  };
+  track: TrackContext;
+  userText: string;
+  conversationId?: string;
+  titlePromise?: Promise<string | undefined>;
+  quotaSubject: QuotaSubject;
+}
+
+export type Prepared = PreparedChat | PreparedImage | PreparedVideo;
 
 export type StreamEvent =
   // Sent to the browser as-is, so it never names the model or routing (that stays server-side)
@@ -150,9 +216,10 @@ export type StreamEvent =
   | { type: 'reasoning'; content: string }
   | { type: 'title'; title: string }
   // Live web search / image creation: shown while it runs; then the pages used, or the pictures
-  | { type: 'status'; status: 'searching' | 'generating_image' | 'thinking'; label?: string }
+  | { type: 'status'; status: 'searching' | 'generating_image' | 'generating_video' | 'thinking'; label?: string }
   | { type: 'sources'; sources: WebSource[] }
   | { type: 'images'; images: PublicAttachment[] }
+  | { type: 'videos'; videos: PublicAttachment[] }
   // The answer was still cut off at the length limit after the follow-up calls
   | { type: 'truncated' };
 
@@ -182,6 +249,7 @@ export class AiService {
     private readonly userMemory: UserMemoryService,
     private readonly attachments: AttachmentsService,
     private readonly images: ImageGenerationService,
+    private readonly videos: VideoGenerationService,
   ) {}
 
   getAvailableModels() {
@@ -538,38 +606,110 @@ export class AiService {
 
   /**
    * Entry point for a chat message: a request to create or change a picture goes to image
-   * creation, everything else to a text answer (prepareChat).
+   * creation, a request for a video to video creation, everything else to a text answer.
    */
   async prepare(dto: ChatRequestDto, user?: AuthUser, clientIp?: string): Promise<Prepared> {
-    const image = await this.imageRequest(dto, user);
-    return image ? await this.prepareImage(dto, user, clientIp, image) : await this.prepareChat(dto, user, clientIp);
+    const media = await this.mediaRequest(dto, user);
+    if (media?.kind === 'video') return await this.prepareVideo(dto, user, clientIp, media);
+    if (media) return await this.prepareImage(dto, user, clientIp, media);
+    return await this.prepareChat(dto, user, clientIp);
   }
 
   /**
-   * Whether this message asks for a picture: the "Create image" mode, words like "make an image
-   * of…" / "logo banao", or a change to a picture attached now or just created ("make it darker").
+   * Whether this message asks for a picture or a video: the "Create image" / "Create video" modes,
+   * words like "make an image of…" / "ek reel bana do", a change to a picture attached now or just
+   * created ("make it darker"), or, for wording the rules don't know, a small model's decision.
    */
-  private async imageRequest(dto: ChatRequestDto, user?: AuthUser): Promise<{ attached: string[]; previous: boolean } | null> {
+  private async mediaRequest(dto: ChatRequestDto, user?: AuthUser): Promise<ImageRequest | null> {
     const last = dto.messages?.at(-1) ?? (dto.prompt ? { role: 'user' as const, content: dto.prompt } : undefined);
     if (!last || last.role !== 'user') return null;
     const text = last.content ?? '';
     const attached = last.attachmentIds ?? [];
+    const context = recentContext(dto.messages ?? []);
+    const recentPictures = async (lookback = 1) =>
+      user && dto.conversationId ? await this.attachments.latestGeneratedImages(user.id, dto.conversationId, lookback) : [];
 
-    if (dto.mode === 'image' || isImageRequest(text)) return { attached, previous: false };
-    if (attached.length && isImageEditRequest(text)) return { attached, previous: false };
-    // "make it darker" right after Leo made a picture in this chat
-    if (!attached.length && user && dto.conversationId && isImageEditRequest(text)) {
-      const previous = await this.attachments.latestGeneratedImages(user.id, dto.conversationId);
-      if (previous.length) return { attached: [], previous: true };
+    // Videos first: "make a short video of the picture" is a video, not a picture
+    if (dto.mode === 'video' || (dto.mode !== 'image' && isVideoRequest(text))) {
+      // "isko video bana do" right after Leo made a picture: bring that picture to life
+      const previous = !attached.length && REFERS_TO_PICTURE.test(text) ? await recentPictures(RECENT_IMAGE_REPLIES) : [];
+      return { kind: 'video', attached, previous, context };
     }
+    if (dto.mode === 'image' || isImageRequest(text)) return { kind: 'image', attached, previous: [], context };
+    if (attached.length && isImageEditRequest(text)) return { kind: 'image', attached, previous: [], context };
+    if (attached.length || !user) return null;
+    // "make it darker" right after Leo made a picture in this chat
+    if (dto.conversationId && isImageEditRequest(text)) {
+      const previous = await recentPictures();
+      if (previous.length) return { kind: 'image', attached: [], previous, context };
+    }
+
+    // Wording the rules don't know ("ek realistic sa bana ke do", "image generate krke do bhai"):
+    // when the message mentions pictures or videos, or Leo made a picture in the last few replies,
+    // a small model decides
+    const recent = await recentPictures(RECENT_IMAGE_REPLIES);
+    if (!recent.length && !mentionsPictures(text) && !mentionsVideo(text)) return null;
+    const intent = await this.images.intent(text, context, recent.length > 0, randomUUID());
+    if (intent === 'edit') return { kind: 'image', attached: [], previous: recent, context };
+    if (intent === 'create') return { kind: 'image', attached: [], previous: [], context };
+    if (intent === 'animate') return { kind: 'video', attached: [], previous: recent, context };
+    if (intent === 'video') return { kind: 'video', attached: [], previous: [], context };
     return null;
+  }
+
+  private async prepareVideo(
+    dto: ChatRequestDto,
+    user: AuthUser | undefined,
+    clientIp: string | undefined,
+    request: ImageRequest,
+  ): Promise<PreparedVideo> {
+    const requestId = randomUUID();
+    const userTier = userTierOf(user);
+    const quotaSubject: QuotaSubject = { tier: userTier, userId: user?.id, ip: clientIp };
+    // Videos are saved to the user's account, so guests are asked to log in (checkVideo says so)
+    await this.quota.checkVideo(quotaSubject);
+    if (!user) throw new ForbiddenException('Log in to create videos with Leo.');
+    if (!this.videos.isConfigured()) throw new ServiceUnavailableException('Video creation is not available right now.');
+    await this.quota.check(quotaSubject);
+
+    const text = (dto.messages?.at(-1)?.content ?? dto.prompt ?? '').trim();
+    // The first picture attached now (or the one Leo just made) becomes the first frame
+    const files = request.attached.length ? await this.attachments.findOwned(user.id, request.attached) : new Map();
+    const pictures = request.previous.length ? request.previous : [...files.values()];
+    const [image] = pictures.length ? await this.attachments.imageDataUrls(pictures.slice(0, 1)) : [];
+    const promptText = text || 'Bring the attached picture to life';
+
+    const prepared: PreparedVideo = {
+      video: { userId: user.id, image, options: dto.videoOptions, context: request.context },
+      track: { requestId, userId: user.id, conversationId: dto.conversationId, userTier },
+      userText: promptText,
+      quotaSubject,
+    };
+    if (!dto.conversationId) {
+      await this.quota.consume(quotaSubject);
+      return prepared;
+    }
+    const saved = await this.saveUserTurn({
+      dto,
+      userId: user.id,
+      conversationId: dto.conversationId,
+      quotaSubject,
+      content: text,
+      attachmentIds: request.attached,
+      promptText,
+      requestId,
+      modelId: 'video',
+    });
+    prepared.conversationId = dto.conversationId;
+    prepared.titlePromise = saved.titlePromise;
+    return prepared;
   }
 
   private async prepareImage(
     dto: ChatRequestDto,
     user: AuthUser | undefined,
     clientIp: string | undefined,
-    request: { attached: string[]; previous: boolean },
+    request: ImageRequest,
   ): Promise<PreparedImage> {
     const requestId = randomUUID();
     const userTier = userTierOf(user);
@@ -582,14 +722,12 @@ export class AiService {
 
     const text = (dto.messages?.at(-1)?.content ?? dto.prompt ?? '').trim();
     const files = request.attached.length ? await this.attachments.findOwned(user.id, request.attached) : new Map();
-    const toEdit = request.previous && dto.conversationId
-      ? await this.attachments.latestGeneratedImages(user.id, dto.conversationId)
-      : [...files.values()];
+    const toEdit = request.previous.length ? request.previous : [...files.values()];
     const references = toEdit.length ? await this.attachments.imageDataUrls(toEdit) : [];
     const promptText = text || 'Create an image from the attached picture';
 
     const prepared: PreparedImage = {
-      image: { userId: user.id, references, options: dto.imageOptions },
+      image: { userId: user.id, references, options: dto.imageOptions, context: request.context },
       track: { requestId, userId: user.id, conversationId: dto.conversationId, userTier },
       userText: promptText,
       quotaSubject,
@@ -624,7 +762,7 @@ export class AiService {
     const startedAt = Date.now();
     yield { type: 'status', status: 'generating_image' };
 
-    const plan = await this.images.plan(prepared.userText, references.length, track.requestId, track.userTier, prepared.image.options);
+    const plan = await this.images.plan(prepared.userText, references.length, track.requestId, track.userTier, prepared.image.options, prepared.image.context);
     const toTry = this.images.modelsToTry(plan, track.userTier);
     const usage = { style: plan.style, method: plan.method, candidates: toTry.map((m) => m.id), estCostUsd: toTry[0]?.estCostUsd ?? 0 };
     // Tell the user what is being made ("Creating a wide illustration…"), never which model
@@ -674,6 +812,86 @@ export class AiService {
         this.logger.warn(`Could not save the image reply: ${dbErr.message}`);
       }
     }
+    const title = await prepared.titlePromise;
+    if (title && !signal?.aborted) yield { type: 'title', title };
+  }
+
+  /**
+   * Plans the clip, then makes it in a job that does not depend on this request: a clip takes
+   * 30 seconds to a few minutes, longer than some proxies keep a stream open, so if the user
+   * leaves, the video is still finished and saved with Leo's reply (which meanwhile says it is
+   * being made). While the user waits, a "generating_video" status is repeated every few seconds.
+   */
+  async *streamVideo(prepared: PreparedVideo, signal?: AbortSignal): AsyncGenerator<StreamEvent> {
+    const { track, quotaSubject } = prepared;
+    const { userId, image } = prepared.video;
+    const startedAt = Date.now();
+    yield { type: 'status', status: 'generating_video' };
+
+    const plan = await this.videos.plan(prepared.userText, !!image, track.requestId, track.userTier, prepared.video.options, prepared.video.context);
+    const toTry = this.videos.modelsToTry(plan, track.userTier, !!image);
+    const usage = { style: `${plan.aspectRatio} ${plan.seconds}s`, method: plan.method, candidates: toTry.map((m) => m.id), estCostUsd: toTry[0] ? toTry[0].usdPerSecond * plan.seconds : 0 };
+
+    if (plan.blocked) {
+      this.tracker.recordVideo(track, { ...usage, reason: 'blocked by the planner', latencyMs: Date.now() - startedAt, status: 'rejected', errorKind: 'blocked', fallbackCount: 0 });
+      yield { type: 'chunk', content: plan.reply };
+      if (prepared.conversationId) await this.saveAssistantMessage(prepared.conversationId, plan.reply);
+      const title = await prepared.titlePromise;
+      if (title && !signal?.aborted) yield { type: 'title', title };
+      return;
+    }
+
+    const label = videoProgressLabel(plan, !!image);
+    yield { type: 'status', status: 'generating_video', label };
+    // Counted now so several videos can't be started at once; given back if it fails
+    await this.quota.consumeVideo(quotaSubject);
+    // Saved first, so a chat reopened before the clip is ready says it is being made
+    const pending = prepared.conversationId
+      ? await this.prisma.message
+          .create({ data: { conversationId: prepared.conversationId, role: 'assistant', content: videoPendingReply(prepared.userText), model: 'video' } })
+          .catch((err: Error) => this.logger.warn(`Could not save the video placeholder: ${err.message}`))
+      : undefined;
+
+    const job = (async (): Promise<{ created?: PublicAttachment; reply: string }> => {
+      try {
+        const video = await this.videos.generate(plan, track.userTier, image);
+        const created = await this.attachments.createGenerated(userId, video.data, video.mediaType, `leo-video-${new Date().toISOString().slice(0, 10)}`);
+        this.tracker.recordVideo(track, {
+          ...usage,
+          style: `${plan.aspectRatio} ${video.seconds}s`,
+          finalModel: video.model.id,
+          reason: `${plan.aspectRatio} ${video.seconds}s${image ? ' from a picture' : ''}${plan.audio ? ' with sound' : ''} (${plan.method}): ${video.model.name}`,
+          costUsd: video.costUsd,
+          latencyMs: video.latencyMs,
+          status: 'success',
+          fallbackCount: video.fallbackCount,
+        });
+        if (pending) {
+          await this.prisma.message.update({ where: { id: pending.id }, data: { content: plan.reply, model: video.model.id } });
+          await this.attachments.linkToMessage(userId, [created.id], pending.id);
+        }
+        return { created, reply: plan.reply };
+      } catch (err) {
+        const blocked = err instanceof VideoBlockedError;
+        const reason = (blocked && err.detail) || (err as Error).message;
+        this.tracker.recordVideo(track, { ...usage, reason: reason.slice(0, 300), latencyMs: Date.now() - startedAt, status: blocked ? 'rejected' : 'failed', errorKind: blocked ? 'blocked' : 'video_failed', fallbackCount: 0 });
+        await this.quota.refundVideo(quotaSubject).catch(() => undefined);
+        const reply = blocked ? blockedVideoReply(prepared.userText) : failedVideoReply(prepared.userText);
+        if (pending) await this.prisma.message.update({ where: { id: pending.id }, data: { content: reply } }).catch(() => undefined);
+        return { reply };
+      }
+    })();
+
+    // Keep the stream alive (and the user informed) until the clip is ready or the user leaves
+    let result: { created?: PublicAttachment; reply: string } | undefined;
+    while (!result) {
+      result = await Promise.race([job, new Promise<undefined>((r) => setTimeout(r, VIDEO_HEARTBEAT_MS))]);
+      if (signal?.aborted) return;
+      if (!result) yield { type: 'status', status: 'generating_video', label };
+    }
+
+    if (result.created) yield { type: 'videos', videos: [result.created] };
+    yield { type: 'chunk', content: result.reply };
     const title = await prepared.titlePromise;
     if (title && !signal?.aborted) yield { type: 'title', title };
   }
@@ -744,6 +962,17 @@ export class AiService {
         else if (ev.type === 'title') title = ev.title;
       }
       return { reply, images, conversationId: ready.conversationId, title, requestId: ready.track.requestId };
+    }
+    if ('video' in ready) {
+      let reply = '';
+      let videos: PublicAttachment[] = [];
+      let title: string | undefined;
+      for await (const ev of this.streamVideo(ready)) {
+        if (ev.type === 'chunk') reply += ev.content;
+        else if (ev.type === 'videos') videos = ev.videos;
+        else if (ev.type === 'title') title = ev.title;
+      }
+      return { reply, videos, conversationId: ready.conversationId, title, requestId: ready.track.requestId };
     }
     const prepared = ready;
     const { decision } = prepared;
