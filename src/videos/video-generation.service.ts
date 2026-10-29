@@ -1,0 +1,315 @@
+import { HttpException, HttpStatus, Inject, Injectable, Logger, ServiceUnavailableException } from '@nestjs/common';
+import { OpenRouterClient } from '../llm/openrouter.client.js';
+import { OPENROUTER_SETTINGS, type OpenRouterSettings } from '../llm/openrouter.settings.js';
+import { ROUTING_CONFIG, type RoutingConfig } from '../llm/config/routing.config.js';
+import type { UserTier } from '../llm/llm.types.js';
+import {
+  affordableVideoModels,
+  closestDuration,
+  closestVideoAspect,
+  findVideoModel,
+  maxVideoSeconds,
+  VIDEO_ASPECT_RATIOS,
+  VIDEO_MODELS,
+  videoCostUsd,
+  type VideoAspectRatio,
+  type VideoModel,
+} from './video-models.js';
+import { guessVideoAspect, guessVideoSeconds, wantsSound } from './video-intent.js';
+
+/** What to film, decided from the user's request before any video model is called. */
+export interface VideoPlan {
+  aspectRatio: VideoAspectRatio;
+  // Length asked for, in seconds (each model makes the closest length it supports)
+  seconds: number;
+  // Sound (speech, music, ambience) wanted
+  audio: boolean;
+  // Detailed English prompt for the video model
+  prompt: string;
+  // Short line shown with the video, in the user's language
+  reply: string;
+  // Not allowed: `reply` explains, nothing is generated
+  blocked: boolean;
+  method: 'llm' | 'rules';
+  modelId?: string;
+}
+
+/** Choices the user made in the "Create video" panel; they win over the planner's guesses. */
+export interface VideoOptions {
+  aspectRatio?: VideoAspectRatio;
+}
+
+export interface GeneratedVideo {
+  data: Buffer;
+  mediaType: string;
+  model: VideoModel;
+  seconds: number;
+  costUsd?: number;
+  latencyMs: number;
+  fallbackCount: number;
+}
+
+/** The video model refused the request for content reasons: another model won't help. */
+export class VideoBlockedError extends HttpException {
+  constructor(
+    message = "I can't create that video. Please try a different idea.",
+    // What the provider said, for the admin log (never shown to the user)
+    readonly detail?: string,
+  ) {
+    super({ statusCode: 422, code: 'video_blocked', message }, HttpStatus.UNPROCESSABLE_ENTITY);
+  }
+}
+
+const HINGLISH = /\b(?:banao|bana do|banade|mujhe|mera|meri|ek|ki|ka|ke|hai|karo|chahiye|aur|wala|wali)\b/i;
+const pickLanguage = (text: string, en: string, hinglish: string, hindi: string) =>
+  /[ऀ-ॿ]/.test(text) ? hindi : HINGLISH.test(text) ? hinglish : en;
+
+/** When the video models refuse a request: say why (often a famous character or a real person) in the user's language. */
+export function blockedVideoReply(userText: string): string {
+  return pickLanguage(
+    userText,
+    "I couldn't create that video: the video models block it, usually because it shows a famous copyrighted character or brand, a real person, or adult content. Describe an original scene instead and I'll make it.",
+    'Ye video nahi ban paaya: video banane wale models ise block kar dete hain, aksar isliye ki isme koi famous copyrighted character, brand ya asli insaan hota hai. Apna original scene describe karo, main wo bana dunga.',
+    'यह वीडियो नहीं बन पाया: वीडियो बनाने वाले मॉडल इसे ब्लॉक करते हैं, अक्सर इसलिए कि इसमें कोई मशहूर कॉपीराइट वाला कैरेक्टर, ब्रांड या असली इंसान होता है। अपना खुद का सीन बताइए, मैं वो बना दूँगा।',
+  );
+}
+
+/** Saved as Leo's reply while the clip is being made, so a reopened chat says what is happening. */
+export function videoPendingReply(userText: string): string {
+  return pickLanguage(
+    userText,
+    'Your video is being created. It usually takes 1–2 minutes; open this chat again in a moment to watch it.',
+    'Aapka video ban raha hai. Isme aam taur par 1–2 minute lagte hain; thodi der baad ye chat dobara kholo.',
+    'आपका वीडियो बन रहा है। इसमें आम तौर पर 1–2 मिनट लगते हैं; थोड़ी देर बाद यह चैट फिर से खोलिए।',
+  );
+}
+
+/** When the clip could not be made (the allowance is given back). */
+export function failedVideoReply(userText: string): string {
+  return pickLanguage(
+    userText,
+    "Sorry, the video couldn't be created this time. It wasn't counted against your daily limit; please try again.",
+    'Maaf kijiye, is baar video nahi ban paaya. Ye aapki daily limit mein nahi gina gaya; dobara try karo.',
+    'माफ़ कीजिए, इस बार वीडियो नहीं बन पाया। यह आपकी रोज़ की सीमा में नहीं गिना गया; फिर से कोशिश कीजिए।',
+  );
+}
+
+const PLANNER_GUIDE = `You plan a short video clip for an AI video generator. Read the user's request (English, Hindi or Hinglish) and reply with JSON only:
+{"aspect_ratio": "16:9|9:16|1:1", "seconds": 5, "audio": false, "model": "<id from the list>", "prompt": "...", "reply": "...", "blocked": false}
+
+- aspect_ratio: the shape the user asked for; otherwise 9:16 for reels, shorts, stories, status and phone videos; 1:1 for square posts; else 16:9.
+- seconds: the length the user asked for; otherwise 5.
+- audio: true only when the user wants sound: someone speaking or singing, dialogue, music, sound effects or ambient noise.
+- prompt: a detailed English prompt for the generator, 40 to 100 words: the subject, what moves and how (the action from start to end), the camera (static, slow pan, push-in, drone, tracking), the setting, lighting, mood and style (realistic, cinematic, anime, 3D cartoon). Keep every detail the user gave. Words someone must say go in double quotes, copied exactly (keep their language). One continuous shot, no scene cuts.
+- reply: one short friendly sentence to the user, in the same language and script they wrote in (Hinglish stays Hinglish in Latin letters), e.g. "Here's your video of the kitten playing!" or "Ye raha aapka video!". No questions.
+- blocked: true only for sexual content or nudity, anything sexual involving someone who may be a minor, realistic videos meant to deceive about a real person, graphic gore, or hate symbols. Then "prompt" is "" and "reply" politely says you can't create that, in the user's language.
+- model: the id of the video model below that will make the best clip for THIS request: match its "best for" to what the clip needs most (sound or speech → a model with sound; anime or cartoon → an animation model; cinematic product or travel shots → a cinematic model). When two fit equally, prefer the faster and cheaper one.`;
+
+const modelList = (models: VideoModel[], seconds: number) =>
+  '\n\nVideo models available for this user (id: best for; price for this clip; time):\n' +
+  models.map((m) => `- ${m.id}: ${m.bestFor}; ~$${videoCostUsd(m, seconds).toFixed(2)}; ~${m.seconds}s`).join('\n');
+
+const IMAGE_NOTE = '\n\nThe clip starts from the picture the user gave: describe the motion and camera that bring THAT picture to life; don\'t describe a different scene.';
+const CONTEXT_NOTE = (context: string) =>
+  `\n\nThe conversation so far, for context only. The video is for the user's LAST message: take names, places, products and details it refers to from here.\n<conversation>\n${context}\n</conversation>`;
+
+const defaultReply = (text: string) => pickLanguage(text, "Here's your video!", 'Ye raha aapka video!', 'यह रहा आपका वीडियो!');
+
+// One clip takes 30 seconds to a few minutes
+const POLL_INTERVAL_MS = 5_000;
+const JOB_TIMEOUT_MS = 8 * 60_000;
+// The best model plus one backup
+const MAX_ATTEMPTS = 2;
+
+/**
+ * Video generation: a small model plans the clip (shape, length, sound, a detailed prompt and the
+ * best model for it within the plan's budget), then OpenRouter's asynchronous Video API makes it:
+ * submit the job, poll until it is done, download the MP4.
+ */
+@Injectable()
+export class VideoGenerationService {
+  private readonly logger = new Logger(VideoGenerationService.name);
+  // Overridable in tests
+  fetchImpl: typeof fetch = (...args) => fetch(...args);
+  pollIntervalMs = POLL_INTERVAL_MS;
+
+  constructor(
+    private readonly client: OpenRouterClient,
+    @Inject(OPENROUTER_SETTINGS) private readonly settings: OpenRouterSettings,
+    @Inject(ROUTING_CONFIG) private readonly routingConfig: RoutingConfig,
+  ) {}
+
+  isConfigured() {
+    return !!this.settings.apiKey;
+  }
+
+  async plan(
+    text: string,
+    fromImage: boolean,
+    requestId: string,
+    tier: UserTier = 'free',
+    options: VideoOptions = {},
+    context?: string,
+  ): Promise<VideoPlan> {
+    const seconds = Math.min(guessVideoSeconds(text) ?? 5, maxVideoSeconds(tier));
+    const audio = wantsSound(text);
+    const fallback: VideoPlan = {
+      aspectRatio: options.aspectRatio ?? guessVideoAspect(text),
+      seconds,
+      audio,
+      prompt: text.trim(),
+      reply: defaultReply(text),
+      blocked: false,
+      method: 'rules',
+    };
+    fallback.modelId = this.modelsToTry(fallback, tier, fromImage)[0]?.id;
+    if (!this.client.isConfigured()) return fallback;
+    const choices = affordableVideoModels(tier, seconds, fromImage);
+    try {
+      const res = await this.client.complete({
+        requestId: `${requestId}:video-plan`,
+        model: process.env.VIDEO_PLANNER_MODEL || process.env.IMAGE_PLANNER_MODEL || this.routingConfig.classifier.llmModel,
+        maxTokens: 600,
+        temperature: 0.3,
+        jsonMode: true,
+        timeoutMs: 10_000,
+        messages: [
+          {
+            role: 'system',
+            content:
+              PLANNER_GUIDE +
+              modelList(choices, seconds) +
+              (fromImage ? IMAGE_NOTE : '') +
+              (options.aspectRatio ? `\n\nThe user chose the shape ${options.aspectRatio}: use exactly that.` : '') +
+              (context ? CONTEXT_NOTE(context) : ''),
+          },
+          { role: 'user', content: text.slice(0, 2000) },
+        ],
+      });
+      const json = JSON.parse(res.content.slice(res.content.indexOf('{'), res.content.lastIndexOf('}') + 1));
+      const asked = Number(json.seconds);
+      const plan: VideoPlan = {
+        aspectRatio: options.aspectRatio ?? VIDEO_ASPECT_RATIOS.find((r) => r === json.aspect_ratio) ?? fallback.aspectRatio,
+        seconds: Number.isFinite(asked) && asked >= 1 ? Math.min(Math.round(asked), maxVideoSeconds(tier)) : seconds,
+        audio: json.audio === true || audio,
+        prompt: typeof json.prompt === 'string' && json.prompt.trim() ? json.prompt.trim().slice(0, 3000) : fallback.prompt,
+        reply: typeof json.reply === 'string' && json.reply.trim() ? json.reply.trim().slice(0, 300) : fallback.reply,
+        blocked: json.blocked === true,
+        method: 'llm',
+      };
+      // Only a model this user may use; otherwise the best default for the clip
+      const chosen = affordableVideoModels(tier, plan.seconds, fromImage).find((m) => m.id === json.model);
+      plan.modelId = chosen?.id ?? this.modelsToTry(plan, tier, fromImage)[0]?.id;
+      return plan;
+    } catch (err) {
+      this.logger.warn(`[${requestId}] Video planner failed (${(err as Error).message}); using word rules`);
+      return fallback;
+    }
+  }
+
+  /**
+   * The planner's model first, then a backup: the model with sound when sound was asked for,
+   * otherwise the fastest one (all within the plan's budget).
+   */
+  modelsToTry(plan: VideoPlan, tier: UserTier, fromImage = false): VideoModel[] {
+    const affordable = affordableVideoModels(tier, plan.seconds, fromImage);
+    const preferred: VideoModel[] = plan.audio ? [VIDEO_MODELS.veoLite, VIDEO_MODELS.grokLite] : [VIDEO_MODELS.grokLite, VIDEO_MODELS.veoLite];
+    const ranked = [...preferred, ...affordable].filter((m) => affordable.some((a) => a.id === m.id));
+    const chosen = plan.modelId ? findVideoModel(plan.modelId) : undefined;
+    const ordered = [...(chosen && affordable.some((m) => m.id === chosen.id) ? [chosen] : []), ...ranked];
+    return ordered.filter((m, i) => ordered.findIndex((o) => o.id === m.id) === i).slice(0, MAX_ATTEMPTS);
+  }
+
+  /** Makes the clip with the chosen model, trying one backup when a model fails. */
+  async generate(plan: VideoPlan, tier: UserTier, image?: string, onStatus?: (status: string) => void): Promise<GeneratedVideo> {
+    if (!this.isConfigured()) throw new ServiceUnavailableException('Video creation is not available right now.');
+    const models = this.modelsToTry(plan, tier, !!image);
+    const startedAt = Date.now();
+    let lastError: Error = new ServiceUnavailableException('Could not create the video. Please try again.');
+
+    for (let i = 0; i < models.length; i++) {
+      const model = models[i];
+      const seconds = closestDuration(model, plan.seconds, maxVideoSeconds(tier));
+      try {
+        const video = await this.callModel(model, plan, seconds, image, onStatus);
+        return { ...video, model, seconds, latencyMs: Date.now() - startedAt, fallbackCount: i };
+      } catch (err) {
+        if (err instanceof VideoBlockedError) throw err;
+        lastError = err as Error;
+        this.logger.warn(`Video model ${model.id} failed: ${lastError.message}${i + 1 < models.length ? '; trying the backup' : ''}`);
+      }
+    }
+    throw lastError instanceof HttpException ? lastError : new ServiceUnavailableException('Could not create the video right now. Please try again.');
+  }
+
+  private headers() {
+    return {
+      Authorization: `Bearer ${this.settings.apiKey}`,
+      'Content-Type': 'application/json',
+      'X-Title': this.settings.appName,
+      ...(this.settings.appUrl ? { 'HTTP-Referer': this.settings.appUrl } : {}),
+    };
+  }
+
+  private failure(model: VideoModel, status: number, message: string): Error {
+    // Content filters: the same request would be refused by any other model too
+    if (/safety|moderation|content polic|inappropriate|violat|nsfw|prohibited|copyright|trademark|celebrit|public figure/i.test(message)) {
+      return new VideoBlockedError(undefined, `${model.id}: ${message}`.slice(0, 300));
+    }
+    if (status === 401 || status === 402) {
+      this.logger.error(`OpenRouter auth/billing error on videos: ${message}`);
+      return new ServiceUnavailableException('Video creation is temporarily unavailable.');
+    }
+    return new Error(message.slice(0, 300));
+  }
+
+  private async callModel(model: VideoModel, plan: VideoPlan, seconds: number, image?: string, onStatus?: (status: string) => void) {
+    const submit = await this.fetchImpl(`${this.settings.baseUrl}/videos`, {
+      method: 'POST',
+      headers: this.headers(),
+      body: JSON.stringify({
+        model: model.id,
+        prompt: plan.prompt,
+        duration: seconds,
+        resolution: model.resolution,
+        aspect_ratio: closestVideoAspect(model, plan.aspectRatio),
+        ...(model.audio ? { generate_audio: plan.audio } : {}),
+        ...(image && model.acceptsImage ? { frame_images: [{ type: 'image_url', image_url: { url: image }, frame_type: 'first_frame' }] } : {}),
+      }),
+      signal: AbortSignal.timeout(60_000),
+    });
+    const job: any = await submit.json().catch(() => ({}));
+    if (!submit.ok || !job?.id) throw this.failure(model, submit.status, String(job?.error?.message ?? job?.error ?? `HTTP ${submit.status}`));
+
+    const deadline = Date.now() + JOB_TIMEOUT_MS;
+    while (Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, this.pollIntervalMs));
+      const poll = await this.fetchImpl(`${this.settings.baseUrl}/videos/${encodeURIComponent(job.id)}`, {
+        headers: this.headers(),
+        signal: AbortSignal.timeout(30_000),
+      }).catch(() => undefined);
+      // A failed poll is retried on the next round
+      if (!poll?.ok) continue;
+      const state: any = await poll.json().catch(() => ({}));
+      if (typeof state.status === 'string') onStatus?.(state.status);
+      if (state.status === 'completed') {
+        const content = await this.fetchImpl(`${this.settings.baseUrl}/videos/${encodeURIComponent(job.id)}/content?index=0`, {
+          headers: this.headers(),
+          signal: AbortSignal.timeout(120_000),
+        });
+        if (!content.ok) throw new Error(`Video download failed (HTTP ${content.status})`);
+        const type = content.headers.get('content-type') ?? '';
+        const cost = Number(state.usage?.cost);
+        return {
+          data: Buffer.from(await content.arrayBuffer()),
+          mediaType: /^video\/(mp4|webm|quicktime)$/.test(type) ? type : 'video/mp4',
+          costUsd: Number.isFinite(cost) ? cost : undefined,
+        };
+      }
+      if (['failed', 'cancelled', 'expired'].includes(state.status)) {
+        throw this.failure(model, 200, String(state.error?.message ?? state.error ?? state.status));
+      }
+    }
+    throw new Error(`Video job ${job.id} took longer than ${JOB_TIMEOUT_MS / 60_000} minutes`);
+  }
+}

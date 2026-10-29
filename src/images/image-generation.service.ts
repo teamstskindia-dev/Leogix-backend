@@ -97,6 +97,19 @@ const OPTIONS_NOTE = (o: ImageOptions) =>
 const EDIT_NOTE = (n: number) =>
   `\n\nThe user attached ${n} picture(s) to change. Write "prompt" as an instruction for the change only (for example "Remove the background and replace it with a clean white studio background; keep the person, pose and lighting exactly the same."). Use "style": "photo".`;
 
+const CONTEXT_NOTE = (context: string) =>
+  `\n\nThe conversation so far, for context only. The picture is for the user's LAST message: take names, places, products and details it refers to from here.\n<conversation>\n${context}\n</conversation>`;
+
+const INTENT_GUIDE = `You decide whether the user's LAST message asks Ask Leo to make a picture or a video now. The app creates them itself; you only decide. Reply with JSON only: {"action": "create" | "edit" | "video" | "animate" | "none"}
+- "create": they want a new picture made now, in any wording or language ("image generate krke do bhai", "ek banner bana do", "realistic sa bana ke do", "show me how it would look"), including a picture described earlier in the chat.
+- "edit": they want a change to a picture Leo already made ("make it realistic", "usmein products bhi dikhao", "background dark karo", "text bada karo").
+- "video": they want a new video, clip, reel or animation made now ("iska ek chhota video bana do", "show it moving", "ek reel chahiye").
+- "animate": they want the picture Leo already made turned into a video ("isko video bana do", "make it move", "animate this").
+- "none": everything else: questions (also "can you make images / videos?"), text answers, documents, Excel / PDF / Word / PowerPoint files, code, video scripts, advice about pictures or videos, or writing a prompt for them to use elsewhere.`;
+
+/** What a message asks for: a new picture, a change to Leo's last picture, a video, or a text answer. */
+export type ImageIntent = 'create' | 'edit' | 'video' | 'animate' | 'none';
+
 const HINGLISH = /\b(?:banao|bana do|banade|mujhe|mera|meri|ek|ki|ka|ke|hai|karo|chahiye|aur|wala|wali)\b/i;
 const defaultReply = (text: string) => (/[ऀ-ॿ]/.test(text) ? 'यह रही आपकी इमेज!' : HINGLISH.test(text) ? 'Ye rahi aapki image!' : "Here's your image!");
 
@@ -132,7 +145,15 @@ export class ImageGenerationService {
    * the user made, and returns the kind, shape, model and a detailed prompt. Falls back to word
    * rules and the ranked list when the planner is unavailable.
    */
-  async plan(text: string, references: number, requestId: string, tier: UserTier = 'free', options: ImageOptions = {}): Promise<ImagePlan> {
+  async plan(
+    text: string,
+    references: number,
+    requestId: string,
+    tier: UserTier = 'free',
+    options: ImageOptions = {},
+    // Recent turns of the chat, so "image generate krke do" knows what was being discussed
+    context?: string,
+  ): Promise<ImagePlan> {
     const guessedStyle: ImageStyle = references ? 'edit' : (options.style ?? guessImageStyle(text));
     const fallback: ImagePlan = {
       style: guessedStyle,
@@ -160,7 +181,8 @@ export class ImageGenerationService {
               PLANNER_GUIDE +
               modelList(choices) +
               (references ? EDIT_NOTE(references) : '') +
-              (options.style || options.aspectRatio ? OPTIONS_NOTE(options) : ''),
+              (options.style || options.aspectRatio ? OPTIONS_NOTE(options) : '') +
+              (context ? CONTEXT_NOTE(context) : ''),
           },
           { role: 'user', content: text.slice(0, 2000) },
         ],
@@ -182,6 +204,36 @@ export class ImageGenerationService {
     } catch (err) {
       this.logger.warn(`[${requestId}] Image planner failed (${(err as Error).message}); using word rules`);
       return fallback;
+    }
+  }
+
+  /**
+   * For wording the word rules can't place ("ek realistic sa bana ke do", "image generate krke do
+   * bhai"): a small model reads the message with the recent chat and says whether it asks for a
+   * new picture, a change to Leo's last picture, or a text answer. Any failure means a text answer.
+   */
+  async intent(text: string, context: string, hasRecentImage: boolean, requestId: string): Promise<ImageIntent> {
+    if (!this.client.isConfigured()) return 'none';
+    try {
+      const res = await this.client.complete({
+        requestId: `${requestId}:image-intent`,
+        model: this.routingConfig.classifier.llmModel,
+        maxTokens: 30,
+        temperature: 0,
+        jsonMode: true,
+        timeoutMs: 6_000,
+        messages: [
+          { role: 'system', content: INTENT_GUIDE + (hasRecentImage ? '\n\nLeo made a picture earlier in this chat.' : '\n\nLeo has not made a picture in this chat yet, so "edit" and "animate" are not possible.') },
+          { role: 'user', content: `${context ? `<conversation>\n${context}\n</conversation>\n\n` : ''}LAST message: ${text.slice(0, 1000)}` },
+        ],
+      });
+      const action = /"action"\s*:\s*"(create|edit|video|animate|none)"/.exec(res.content)?.[1] as ImageIntent | undefined;
+      if (action === 'edit' && !hasRecentImage) return 'create';
+      if (action === 'animate' && !hasRecentImage) return 'video';
+      return action ?? 'none';
+    } catch (err) {
+      this.logger.warn(`[${requestId}] Image intent check failed (${(err as Error).message}); answering in text`);
+      return 'none';
     }
   }
 

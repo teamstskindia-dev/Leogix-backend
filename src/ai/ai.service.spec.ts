@@ -33,7 +33,7 @@ function makePrisma(existingOwner: string = OWNER.id, title = 'New Chat', summar
 function makeService(prisma = makePrisma(), routeImpl?: () => Promise<any>) {
   const router = { route: vi.fn(routeImpl ?? (async () => ({ ...fakeDecision }))) };
   const gateway = { isConfigured: () => true, complete: vi.fn(), stream: vi.fn() };
-  const tracker = { record: vi.fn(), recordImage: vi.fn() };
+  const tracker = { record: vi.fn(), recordImage: vi.fn(), recordVideo: vi.fn() };
   const quota = {
     check: vi.fn(async (subject: { tier: string }) => ({ routingTier: subject.tier })),
     consume: vi.fn().mockResolvedValue(undefined),
@@ -41,6 +41,9 @@ function makeService(prisma = makePrisma(), routeImpl?: () => Promise<any>) {
     consumeSearch: vi.fn().mockResolvedValue(undefined),
     checkImage: vi.fn().mockResolvedValue(undefined),
     consumeImage: vi.fn().mockResolvedValue(undefined),
+    checkVideo: vi.fn().mockResolvedValue(undefined),
+    consumeVideo: vi.fn().mockResolvedValue(undefined),
+    refundVideo: vi.fn().mockResolvedValue(undefined),
   };
   const registry = { getModels: () => [] };
   const client = { isConfigured: () => false, complete: vi.fn() };
@@ -64,6 +67,13 @@ function makeService(prisma = makePrisma(), routeImpl?: () => Promise<any>) {
     plan: vi.fn().mockResolvedValue({ style: 'photo', aspectRatio: '1:1', prompt: 'a cat', reply: "Here's your image!", blocked: false, method: 'llm' }),
     generate: vi.fn().mockResolvedValue({ data: Buffer.from('x'), mediaType: 'image/png', model: { id: 'google/gemini-nano-banana-2.1', name: 'Nano Banana 2.1' }, costUsd: 0.039, latencyMs: 9000, fallbackCount: 0 }),
     modelsToTry: vi.fn().mockReturnValue([{ id: 'google/gemini-nano-banana-2.1', estCostUsd: 0.037 }]),
+    intent: vi.fn().mockResolvedValue('none'),
+  };
+  const videos = {
+    isConfigured: () => true,
+    plan: vi.fn().mockResolvedValue({ aspectRatio: '16:9', seconds: 5, audio: false, prompt: 'a kitten', reply: "Here's your video!", blocked: false, method: 'llm' }),
+    modelsToTry: vi.fn().mockReturnValue([{ id: 'x-ai/grok-imagine-video-1.5-lite', usdPerSecond: 0.03 }]),
+    generate: vi.fn().mockResolvedValue({ data: Buffer.from('v'), mediaType: 'video/mp4', model: { id: 'x-ai/grok-imagine-video-1.5-lite', name: 'Grok Lite' }, seconds: 5, costUsd: 0.15, latencyMs: 30000, fallbackCount: 0 }),
   };
   const service = new AiService(
     prisma as any,
@@ -78,9 +88,10 @@ function makeService(prisma = makePrisma(), routeImpl?: () => Promise<any>) {
     userMemory as any,
     attachments as any,
     images as any,
+    videos as any,
   );
   vi.spyOn(service, 'generateSmartTitle').mockResolvedValue('Test Title');
-  return { service, router, gateway, tracker, prisma, quota, userMemory, attachments, images };
+  return { service, router, gateway, tracker, prisma, quota, userMemory, attachments, images, videos };
 }
 
 describe('AiService long-term memory (across chats)', () => {
@@ -506,7 +517,7 @@ describe('AiService image creation', () => {
     attachments.imageDataUrls.mockResolvedValue(['data:image/jpeg;base64,AAA']);
     const prepared = await service.prepare({ conversationId: CONV_ID, messages: [{ role: 'user', content: 'remove the background', attachmentIds: [FILE] }] }, OWNER as any);
     await collect(service.streamImage(prepared as any));
-    expect(images.plan).toHaveBeenCalledWith('remove the background', 1, expect.any(String), 'free', undefined);
+    expect(images.plan).toHaveBeenCalledWith('remove the background', 1, expect.any(String), 'free', undefined, '');
     expect(images.generate.mock.calls[0][2]).toEqual(['data:image/jpeg;base64,AAA']);
   });
 
@@ -519,6 +530,53 @@ describe('AiService image creation', () => {
     expect((prepared as any).image.references).toEqual(['data:image/png;base64,BBB']);
   });
 
+  // The chat from the bug report: the rules don't know these words, the intent model does
+  const bannerChat = (last: string) => ({
+    conversationId: CONV_ID,
+    messages: [
+      { role: 'user' as const, content: 'create a modern design banner for my shop guchuu singh electronics' },
+      { role: 'assistant' as const, content: "Here's your modern banner for Guchuu Singh Electronics!" },
+      { role: 'user' as const, content: last },
+    ],
+  });
+
+  it('"ek realistic sa bana ke do…" after a banner: the intent model says edit, and the banner is changed', async () => {
+    const { service, attachments, images } = makeService();
+    attachments.latestGeneratedImages.mockImplementation(async (_u: string, _c: string, lookback = 1) =>
+      lookback > 1 ? [{ id: 'banner', kind: 'image', userId: OWNER.id }] : [],
+    );
+    attachments.imageDataUrls.mockResolvedValue(['data:image/png;base64,BANNER']);
+    images.intent.mockResolvedValue('edit');
+    const prepared = await service.prepare(bannerChat('suno ek kaaam kro , ek dm realistic sa bana ke do and usmein kuch products bhi show krwa do'), OWNER as any);
+    expect('image' in prepared).toBe(true);
+    expect((prepared as any).image.references).toEqual(['data:image/png;base64,BANNER']);
+    expect(images.intent.mock.calls[0][2]).toBe(true);
+  });
+
+  it('"image generate krke do bhai": a new picture, planned with the chat so far', async () => {
+    const { service, images } = makeService();
+    images.intent.mockResolvedValue('create');
+    const prepared = await service.prepare(bannerChat('image generate krke do bhai'), OWNER as any);
+    expect('image' in prepared).toBe(true);
+    await collect(service.streamImage(prepared as any));
+    expect(images.plan.mock.calls[0][5]).toContain('guchuu singh electronics');
+  });
+
+  it('the intent model saying "none" gives a text answer', async () => {
+    const { service, images } = makeService();
+    images.intent.mockResolvedValue('none');
+    const prepared = await service.prepare(ask('banner ke liye 5 tagline ideas do'), OWNER as any);
+    expect('image' in prepared).toBe(false);
+    expect(images.intent).toHaveBeenCalled();
+  });
+
+  it('a message with nothing about pictures, and no recent picture, skips the intent model', async () => {
+    const { service, images } = makeService();
+    const prepared = await service.prepare(ask('what is UPI?'), OWNER as any);
+    expect('image' in prepared).toBe(false);
+    expect(images.intent).not.toHaveBeenCalled();
+  });
+
   it('a request the planner blocks gets a polite reply and no image model call', async () => {
     const { service, images, tracker, quota } = makeService();
     images.plan.mockResolvedValue({ style: 'photo', aspectRatio: '1:1', prompt: '', reply: "I can't create that image.", blocked: true, method: 'llm' });
@@ -528,6 +586,90 @@ describe('AiService image creation', () => {
     expect(events.find((e) => e.type === 'chunk').content).toBe("I can't create that image.");
     expect(quota.consumeImage).not.toHaveBeenCalled();
     expect(tracker.recordImage.mock.calls[0][1]).toMatchObject({ status: 'rejected' });
+  });
+});
+
+describe('AiService video creation', () => {
+  const ask = (content: string, extra: Record<string, unknown> = {}) => ({ conversationId: CONV_ID, messages: [{ role: 'user' as const, content }], ...extra });
+  const collect = async (gen: AsyncGenerator<any>) => {
+    const events: any[] = [];
+    for await (const e of gen) events.push(e);
+    return events;
+  };
+  const withPlaceholder = () => {
+    const prisma = makePrisma() as any;
+    prisma.message.create = vi.fn().mockResolvedValue({ id: 'reply-1' });
+    prisma.message.update = vi.fn().mockResolvedValue({});
+    return prisma;
+  };
+
+  it('"ek reel bana do…" makes a video: status, the clip, then the reply, and the placeholder becomes the reply', async () => {
+    const prisma = withPlaceholder();
+    const { service, quota, attachments, tracker } = makeService(prisma);
+    attachments.createGenerated.mockResolvedValue({ id: 'vid-1', name: 'leo-video.mp4', kind: 'video', mimeType: 'video/mp4', size: 10 });
+    const prepared = await service.prepare(ask('ek reel bana do jisme baarish mein chai ka cup ho'), OWNER as any);
+    expect('video' in prepared).toBe(true);
+    const events = await collect(service.streamVideo(prepared as any));
+    expect(events[0]).toEqual({ type: 'status', status: 'generating_video' });
+    expect(events.find((e) => e.type === 'status' && e.label)?.label).toBe('Creating a 5-second wide video…');
+    expect(events.find((e) => e.type === 'videos').videos[0].id).toBe('vid-1');
+    expect(events.find((e) => e.type === 'chunk').content).toBe("Here's your video!");
+    expect(quota.consumeVideo).toHaveBeenCalledTimes(1);
+    expect(quota.refundVideo).not.toHaveBeenCalled();
+    expect(prisma.message.update).toHaveBeenCalledWith(expect.objectContaining({ where: { id: 'reply-1' }, data: expect.objectContaining({ content: "Here's your video!" }) }));
+    expect(attachments.linkToMessage).toHaveBeenCalledWith(OWNER.id, ['vid-1'], 'reply-1');
+    expect(tracker.recordVideo.mock.calls[0][1]).toMatchObject({ status: 'success', costUsd: 0.15 });
+  });
+
+  it('the "Create video" mode makes a video whatever the wording', async () => {
+    const { service } = makeService();
+    const prepared = await service.prepare(ask('sunset at Goa beach', { mode: 'video' }), OWNER as any);
+    expect('video' in prepared).toBe(true);
+  });
+
+  it('"isko video bana do" right after Leo made a picture starts the clip from that picture', async () => {
+    const { service, attachments, videos } = makeService(withPlaceholder());
+    attachments.latestGeneratedImages.mockResolvedValue([{ id: 'img-0', kind: 'image', userId: OWNER.id }]);
+    attachments.imageDataUrls.mockResolvedValue(['data:image/png;base64,PIC']);
+    const prepared = await service.prepare(ask('isko video bana do'), OWNER as any);
+    expect((prepared as any).video.image).toBe('data:image/png;base64,PIC');
+    await collect(service.streamVideo(prepared as any));
+    expect(videos.generate.mock.calls[0][2]).toBe('data:image/png;base64,PIC');
+  });
+
+  it('a failed video gives the daily allowance back and says so', async () => {
+    const prisma = withPlaceholder();
+    const { service, quota, videos } = makeService(prisma);
+    videos.generate.mockRejectedValue(new Error('provider down'));
+    const prepared = await service.prepare(ask('make a video of a dog surfing'), OWNER as any);
+    const events = await collect(service.streamVideo(prepared as any));
+    expect(quota.refundVideo).toHaveBeenCalledTimes(1);
+    expect(events.find((e) => e.type === 'chunk').content).toMatch(/couldn't be created/);
+    expect(prisma.message.update).toHaveBeenCalledWith(expect.objectContaining({ where: { id: 'reply-1' } }));
+  });
+
+  it('when the user leaves, the clip is still finished and saved to the chat', async () => {
+    const prisma = withPlaceholder();
+    const { service, videos, attachments } = makeService(prisma);
+    let finish!: (v: unknown) => void;
+    videos.generate.mockReturnValue(new Promise((r) => (finish = r)));
+    attachments.createGenerated.mockResolvedValue({ id: 'vid-2', kind: 'video' });
+    const prepared = await service.prepare(ask('make a video of a dog surfing'), OWNER as any);
+    const controller = new AbortController();
+    const gen = service.streamVideo(prepared as any, controller.signal);
+    await gen.next(); // status
+    await gen.next(); // status with the label
+    controller.abort();
+    const left = gen.next(); // the stream ends at the next heartbeat
+    finish({ data: Buffer.from('v'), mediaType: 'video/mp4', model: { id: 'm', name: 'M' }, seconds: 5, latencyMs: 1, fallbackCount: 0 });
+    expect((await left).done).toBe(true);
+    await vi.waitFor(() => expect(attachments.linkToMessage).toHaveBeenCalledWith(OWNER.id, ['vid-2'], 'reply-1'));
+  });
+
+  it('asking whether Leo can make videos gets a text answer', async () => {
+    const { service } = makeService();
+    const prepared = await service.prepare(ask('can you make videos?'), OWNER as any);
+    expect('video' in prepared).toBe(false);
   });
 });
 

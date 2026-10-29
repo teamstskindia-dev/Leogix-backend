@@ -50,6 +50,8 @@ export interface ModelInput {
 }
 
 const IMAGE_TYPES: Record<string, string> = { 'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp', 'image/gif': 'gif' };
+// Videos Leo makes (never uploaded by users)
+const VIDEO_TYPES: Record<string, string> = { 'video/mp4': 'mp4', 'video/webm': 'webm', 'video/quicktime': 'mov' };
 const LEGACY_OFFICE: Record<string, string> = { doc: 'docx', xls: 'xlsx', ppt: 'pptx' };
 
 /** The file really is what it claims to be (magic bytes), so a renamed file can't slip through. */
@@ -142,16 +144,17 @@ export class AttachmentsService {
   /** Stores an image Leo created, as an attachment of the user (linked to Leo's reply afterwards). */
   async createGenerated(userId: string, data: Buffer, mimeType: string, name: string): Promise<PublicAttachment> {
     const id = randomUUID();
-    const ext = IMAGE_TYPES[mimeType] ?? 'png';
+    const kind = mimeType.startsWith('video/') ? 'video' : 'image';
+    const ext = kind === 'video' ? (VIDEO_TYPES[mimeType] ?? 'mp4') : (IMAGE_TYPES[mimeType] ?? 'png');
     const storagePath = `${userId}/generated/${id}.${ext}`;
     try {
       await this.storage.put(storagePath, data, mimeType);
     } catch (err) {
-      this.logger.error(`Saving a generated image failed: ${(err as Error).message}`);
-      throw new ServiceUnavailableException('The image was created but could not be saved. Please try again.');
+      this.logger.error(`Saving a generated ${kind} failed: ${(err as Error).message}`);
+      throw new ServiceUnavailableException(`The ${kind} was created but could not be saved. Please try again.`);
     }
     const row = await this.prisma.attachment.create({
-      data: { id, userId, kind: 'image', name: `${name}.${ext}`, mimeType, size: data.length, storagePath },
+      data: { id, userId, kind, name: `${name}.${ext}`, mimeType, size: data.length, storagePath },
     });
     return toPublic(row);
   }
@@ -173,13 +176,19 @@ export class AttachmentsService {
   }
 
   /** The pictures in the latest assistant reply of a chat (to edit "this image" Leo just made). */
-  async latestGeneratedImages(userId: string, conversationId: string): Promise<Attachment[]> {
-    const message = await this.prisma.message.findFirst({
+  async latestGeneratedImages(userId: string, conversationId: string, lookback = 1): Promise<Attachment[]> {
+    // The pictures of the newest of Leo's last `lookback` replies that has any
+    const messages = await this.prisma.message.findMany({
       where: { conversationId, role: 'assistant', conversation: { userId } },
       orderBy: { createdAt: 'desc' },
+      take: lookback,
       select: { attachments: true },
     });
-    return (message?.attachments ?? []).filter((a) => a.kind === 'image' && a.userId === userId);
+    for (const message of messages) {
+      const images = message.attachments.filter((a) => a.kind === 'image' && a.userId === userId);
+      if (images.length) return images;
+    }
+    return [];
   }
 
   /** The user's own attachments, in the order asked for. Unknown or someone else's ids are rejected. */

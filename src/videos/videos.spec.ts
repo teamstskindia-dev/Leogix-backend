@@ -1,0 +1,127 @@
+import { describe, expect, it, vi } from 'vitest';
+import { guessVideoAspect, guessVideoSeconds, isVideoRequest, wantsSound } from './video-intent.js';
+import { affordableVideoModels, closestDuration, closestVideoAspect, VIDEO_MODELS } from './video-models.js';
+import { VideoBlockedError, VideoGenerationService, type VideoPlan } from './video-generation.service.js';
+import { loadRoutingConfig } from '../llm/config/routing.config.js';
+import { byteRange } from '../uploads/uploads.controller.js';
+
+describe('isVideoRequest', () => {
+  it.each([
+    'make a video of a kitten chasing a ball',
+    'generate a 10 second clip of rain in Mumbai',
+    'ek reel bana do chai aur baarish wali',
+    'cat ka video banao',
+    'video generate krke do bhai',
+    'animate this photo',
+    'video of a sunset at Goa beach',
+    'एक बिल्ली का वीडियो बनाओ',
+  ])('makes a video: %s', (q) => expect(isVideoRequest(q)).toBe(true));
+
+  it.each([
+    'how to edit a video on my phone',
+    'summarize this youtube video',
+    'write a script for my YouTube video',
+    'best video editing app for android',
+    'can you make videos?',
+    'make an image of a cat',
+    'what is a reel?',
+  ])('does not: %s', (q) => expect(isVideoRequest(q)).toBe(false));
+});
+
+describe('word rules for a clip', () => {
+  it('guesses the shape, the length and whether sound is wanted', () => {
+    expect(guessVideoAspect('ek instagram reel bana do')).toBe('9:16');
+    expect(guessVideoAspect('a square clip for my post')).toBe('1:1');
+    expect(guessVideoAspect('a video of the ocean')).toBe('16:9');
+    expect(guessVideoSeconds('make a 10 second video')).toBe(10);
+    expect(guessVideoSeconds('8 sec ka video')).toBe(8);
+    expect(guessVideoSeconds('a video of a cat')).toBeUndefined();
+    expect(wantsSound('a man saying "hello friends"')).toBe(true);
+    expect(wantsSound('music ke saath video')).toBe(true);
+    expect(wantsSound('a silent sunset')).toBe(false);
+  });
+});
+
+describe('video models and budgets', () => {
+  it('a free plan can afford the cheap models only; Pro all of them', () => {
+    const free = affordableVideoModels('free', 5).map((m) => m.id);
+    expect(free).toContain(VIDEO_MODELS.grokLite.id);
+    expect(free).toContain(VIDEO_MODELS.veoLite.id);
+    expect(free).not.toContain(VIDEO_MODELS.seedanceMini.id);
+    expect(affordableVideoModels('pro', 5)).toHaveLength(Object.keys(VIDEO_MODELS).length);
+    expect(affordableVideoModels('guest', 5)).toEqual([]);
+  });
+
+  it('picks the closest length and shape a model supports', () => {
+    expect(closestDuration(VIDEO_MODELS.veoLite, 5, 5)).toBe(4);
+    expect(closestDuration(VIDEO_MODELS.veoLite, 10, 10)).toBe(8);
+    expect(closestDuration(VIDEO_MODELS.grokLite, 10, 5)).toBe(5);
+    expect(closestVideoAspect(VIDEO_MODELS.veoLite, '1:1')).toBe('16:9');
+    expect(closestVideoAspect(VIDEO_MODELS.grokLite, '1:1')).toBe('1:1');
+  });
+});
+
+describe('VideoGenerationService', () => {
+  const settings = { apiKey: 'k', baseUrl: 'https://or.test/api/v1', appName: 'Ask Leo' };
+  const plan: VideoPlan = { aspectRatio: '9:16', seconds: 5, audio: false, prompt: 'a kitten', reply: 'ok', blocked: false, method: 'llm', modelId: VIDEO_MODELS.grokLite.id };
+  const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
+  const make = (fetchImpl: (url: string, init?: RequestInit) => Promise<Response>) => {
+    const svc = new VideoGenerationService({ isConfigured: () => false } as any, settings, loadRoutingConfig({}));
+    svc.fetchImpl = fetchImpl as any;
+    svc.pollIntervalMs = 1;
+    return svc;
+  };
+
+  it('submits the job, polls until it is done and downloads the clip', async () => {
+    const calls: { url: string; body?: any }[] = [];
+    let polls = 0;
+    const svc = make(async (url, init) => {
+      calls.push({ url, body: typeof init?.body === 'string' ? JSON.parse(init.body) : undefined });
+      if (url.endsWith('/videos')) return json({ id: 'job1', status: 'pending' }, 202);
+      if (url.endsWith('/videos/job1')) return json(++polls < 2 ? { status: 'in_progress' } : { status: 'completed', usage: { cost: 0.15 } });
+      return new Response(new Uint8Array([1, 2, 3]), { headers: { 'Content-Type': 'video/mp4' } });
+    });
+    const video = await svc.generate(plan, 'free', 'data:image/png;base64,AAA');
+    expect(video).toMatchObject({ mediaType: 'video/mp4', costUsd: 0.15, seconds: 5, fallbackCount: 0 });
+    expect(video.data.length).toBe(3);
+    expect(calls[0].body).toMatchObject({ model: VIDEO_MODELS.grokLite.id, duration: 5, aspect_ratio: '9:16', resolution: '720p' });
+    expect(calls[0].body.frame_images[0]).toMatchObject({ frame_type: 'first_frame', image_url: { url: 'data:image/png;base64,AAA' } });
+  });
+
+  it('tries the backup model when the first one fails', async () => {
+    const svc = make(async (url, init) => {
+      const body = typeof init?.body === 'string' ? JSON.parse(init.body) : undefined;
+      if (url.endsWith('/videos')) return body.model === VIDEO_MODELS.grokLite.id ? json({ error: { message: 'overloaded' } }, 503) : json({ id: 'job2' }, 202);
+      if (url.endsWith('/videos/job2')) return json({ status: 'completed' });
+      return new Response(new Uint8Array([1]), { headers: { 'Content-Type': 'video/mp4' } });
+    });
+    const video = await svc.generate(plan, 'free');
+    expect(video.model.id).toBe(VIDEO_MODELS.veoLite.id);
+    expect(video.fallbackCount).toBe(1);
+  });
+
+  it('a content-policy refusal is not retried on another model', async () => {
+    const fetchImpl = vi.fn(async (url: string) => {
+      if (url.endsWith('/videos')) return json({ id: 'job3' }, 202);
+      return json({ status: 'failed', error: 'Content policy violation' });
+    });
+    await expect(make(fetchImpl).generate(plan, 'free')).rejects.toBeInstanceOf(VideoBlockedError);
+    expect(fetchImpl.mock.calls.filter(([u]) => u.endsWith('/videos'))).toHaveLength(1);
+  });
+
+  it('with sound wanted, the model that makes sound is tried first', () => {
+    const svc = make(async () => json({}));
+    expect(svc.modelsToTry({ ...plan, audio: true, modelId: undefined }, 'free')[0].id).toBe(VIDEO_MODELS.veoLite.id);
+  });
+});
+
+describe('byteRange (video playback)', () => {
+  it('reads the part of the file a player asks for', () => {
+    expect(byteRange('bytes=0-99', 1000)).toEqual({ start: 0, end: 99 });
+    expect(byteRange('bytes=500-', 1000)).toEqual({ start: 500, end: 999 });
+    expect(byteRange('bytes=-100', 1000)).toEqual({ start: 900, end: 999 });
+    expect(byteRange('bytes=0-5000', 1000)).toEqual({ start: 0, end: 999 });
+    expect(byteRange('bytes=2000-', 1000)).toBe('invalid');
+    expect(byteRange(undefined, 1000)).toBeUndefined();
+  });
+});
