@@ -14,6 +14,7 @@ export interface QuotaConfig {
   dailyMessages: Record<UserTier, number>; // 0 = unlimited
   dailySearches: Record<UserTier, number>; // live web searches per day (about $0.001 each with Parallel fast); 0 = none
   dailyImages: Record<UserTier, number>; // generated images per day (about $0.01-0.05 each); 0 = none
+  dailyVideos: Record<UserTier, number>; // generated video clips per day (about $0.15-0.60 each); 0 = none
   proMonthlyBudgetUsd: number; // 0 = unlimited
   timeZone: string;
 }
@@ -54,8 +55,14 @@ export function loadQuotaConfig(get: (key: string) => string | undefined): Quota
     // Guests can't create images: they are saved to the account's storage
     dailyImages: {
       guest: 0,
-      free: num(get('QUOTA_FREE_DAILY_IMAGES'), 5),
+      free: num(get('QUOTA_FREE_DAILY_IMAGES'), 10),
       pro: num(get('QUOTA_PRO_DAILY_IMAGES'), 50),
+    },
+    // Videos cost 10x an image, so the allowance is small
+    dailyVideos: {
+      guest: 0,
+      free: num(get('QUOTA_FREE_DAILY_VIDEOS'), 1),
+      pro: num(get('QUOTA_PRO_DAILY_VIDEOS'), 10),
     },
     proMonthlyBudgetUsd: num(get('QUOTA_PRO_MONTHLY_BUDGET_USD'), 5),
     timeZone: get('QUOTA_TIMEZONE') || 'Asia/Kolkata',
@@ -103,7 +110,7 @@ export class QuotaService {
   }
 
   /** Guests are keyed by a salted hash of their IP: raw IPs are never stored. */
-  private counterKey(subject: QuotaSubject, kind: 'message' | 'search' | 'image' = 'message') {
+  private counterKey(subject: QuotaSubject, kind: 'message' | 'search' | 'image' | 'video' = 'message') {
     const who = subject.userId
       ? `user:${subject.userId}`
       : `guest:${createHash('sha256').update(`${this.ipSalt}:${subject.ip ?? 'unknown'}`).digest('hex').slice(0, 32)}`;
@@ -191,6 +198,41 @@ export class QuotaService {
     await this.prisma.usageCounter.upsert({ where: { key }, create: { key, count: 1 }, update: { count: { increment: 1 } } });
   }
 
+  private async videosToday(subject: QuotaSubject) {
+    const row = await this.prisma.usageCounter.findUnique({ where: { key: this.counterKey(subject, 'video') } });
+    return row?.count ?? 0;
+  }
+
+  /** Throws when this user can't create another video today (guests can't create videos at all). */
+  async checkVideo(subject: QuotaSubject): Promise<void> {
+    const limit = this.config.dailyVideos[subject.tier];
+    if (limit > 0 && (await this.videosToday(subject)) < limit) return;
+    const message =
+      limit <= 0
+        ? subject.tier === 'guest'
+          ? 'Log in to create videos with Leo.'
+          : "Video creation isn't included in your plan."
+        : `You've created ${limit === 1 ? 'your video' : `all ${limit} videos`} for today. Your limit resets at midnight.`;
+    throw new HttpException(
+      { statusCode: 429, code: 'video_quota_exceeded', scope: subject.tier, limit, resetsAt: this.nextResetIso(), message },
+      HttpStatus.TOO_MANY_REQUESTS,
+    );
+  }
+
+  /**
+   * Counts one video when it starts (a clip takes minutes, so counting at the end would let
+   * several start at once); a video that fails is given back with refundVideo.
+   */
+  async consumeVideo(subject: QuotaSubject): Promise<void> {
+    const key = this.counterKey(subject, 'video');
+    await this.prisma.usageCounter.upsert({ where: { key }, create: { key, count: 1 }, update: { count: { increment: 1 } } });
+  }
+
+  async refundVideo(subject: QuotaSubject): Promise<void> {
+    const key = this.counterKey(subject, 'video');
+    await this.prisma.usageCounter.updateMany({ where: { key, count: { gt: 0 } }, data: { count: { decrement: 1 } } });
+  }
+
   /** Counts one message. Called after routing succeeded, right before generation. */
   async consume(subject: QuotaSubject): Promise<void> {
     const key = this.counterKey(subject);
@@ -222,10 +264,13 @@ export class QuotaService {
         : undefined;
     const imageLimit = this.config.dailyImages[subject.tier];
     const imagesUsed = imageLimit > 0 ? await this.imagesToday(subject) : 0;
+    const videoLimit = this.config.dailyVideos[subject.tier];
+    const videosUsed = videoLimit > 0 ? await this.videosToday(subject) : 0;
     return {
       tier: subject.tier,
       daily: { used, limit: limit > 0 ? limit : null, remaining: limit > 0 ? Math.max(0, limit - used) : null },
       images: { used: imagesUsed, limit: imageLimit, remaining: Math.max(0, imageLimit - imagesUsed) },
+      videos: { used: videosUsed, limit: videoLimit, remaining: Math.max(0, videoLimit - videosUsed) },
       resetsAt: this.nextResetIso(),
       monthly,
     };

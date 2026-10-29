@@ -143,11 +143,13 @@ export class AiController {
     };
 
     try {
-      // A picture request streams its progress and the image; everything else a text answer
+      // A picture or video request streams its progress and the file; everything else a text answer
       const events =
         'image' in prepared
           ? this.aiService.streamImage(prepared, abortController.signal)
-          : this.aiService.streamChat(prepared, abortController.signal);
+          : 'video' in prepared
+            ? this.aiService.streamVideo(prepared, abortController.signal)
+            : this.aiService.streamChat(prepared, abortController.signal);
       for await (const event of events) {
         if (event.type === 'title') {
           send({ title: event.title });
@@ -162,6 +164,8 @@ export class AiController {
           send({ sources: event.sources });
         } else if (event.type === 'images') {
           send({ images: event.images });
+        } else if (event.type === 'videos') {
+          send({ videos: event.videos });
         } else if (event.type === 'truncated') {
           send({ truncated: true });
         } else {

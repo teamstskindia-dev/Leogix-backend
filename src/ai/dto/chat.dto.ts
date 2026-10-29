@@ -58,6 +58,13 @@ export class ImageOptionsDto {
   aspectRatio?: '1:1' | '16:9' | '9:16' | '4:3' | '3:4';
 }
 
+// Shape the user picked in the "Create video" panel
+export class VideoOptionsDto {
+  @IsOptional()
+  @IsIn(['16:9', '9:16', '1:1'])
+  aspectRatio?: '16:9' | '9:16' | '1:1';
+}
+
 export class ChatRequestDto {
   @IsString()
   @IsOptional()
@@ -96,16 +103,21 @@ export class ChatRequestDto {
   @IsBoolean()
   regenerate?: boolean;
 
-  // "Create image" chosen in the composer: create a picture from the message, whatever its wording
+  // "Create image" / "Create video" chosen in the composer: create one from the message, whatever its wording
   @IsOptional()
-  @IsIn(['image'])
-  mode?: 'image';
+  @IsIn(['image', 'video'])
+  mode?: 'image' | 'video';
 
   // Style / shape the user picked in the "Create image" panel (Auto when absent)
   @IsOptional()
   @ValidateNested()
   @Type(() => ImageOptionsDto)
   imageOptions?: ImageOptionsDto;
+
+  @IsOptional()
+  @ValidateNested()
+  @Type(() => VideoOptionsDto)
+  videoOptions?: VideoOptionsDto;
 }
 
 export class EnhancePromptDto {

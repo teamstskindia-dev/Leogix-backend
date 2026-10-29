@@ -6,6 +6,8 @@ import { CreateConversationDto, UpdateConversationDto } from './dto/conversation
 const SEARCH_LIMIT = 30;
 // What the browser may see of a chat: never which model answered, nor the memory summary
 const PUBLIC_CONVERSATION = { id: true, title: true, pinnedAt: true, createdAt: true, updatedAt: true } as const;
+// A video reply still without its clip after this long was lost (e.g. a server restart)
+const VIDEO_PENDING_MS = 10 * 60_000;
 
 /** A short plain-text excerpt of a message around the first matched word. */
 export function snippetAround(content: string, words: string[], before = 40, after = 90) {
@@ -100,6 +102,7 @@ export class ChatService {
             content: true,
             sources: true,
             createdAt: true,
+            model: true,
             attachments: { orderBy: { createdAt: 'asc' }, select: { id: true, name: true, kind: true, mimeType: true, size: true } },
           },
         },
@@ -110,7 +113,16 @@ export class ChatService {
       throw new NotFoundException('Conversation not found');
     }
 
-    return conversation;
+    // The model stays server-side; the page only learns that a video is still being made, so it
+    // can show progress and pick the clip up when it is ready
+    const now = Date.now();
+    return {
+      ...conversation,
+      messages: conversation.messages.map(({ model, ...m }) => ({
+        ...m,
+        ...(model === 'video' && !m.attachments.length && now - m.createdAt.getTime() < VIDEO_PENDING_MS ? { videoPending: true } : {}),
+      })),
+    };
   }
 
   async createConversation(userId: string, data: CreateConversationDto) {

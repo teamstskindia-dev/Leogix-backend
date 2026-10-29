@@ -112,12 +112,21 @@ export class UsageTrackerService {
    * model and price next to everything else. taskType "image_generation", complexity = the style.
    */
   recordImage(ctx: TrackContext, r: ImageUsage) {
+    this.recordMedia('image_generation', ctx, r);
+  }
+
+  /** A video clip: same shape as an image row; `style` holds the shape and length ("16:9 5s"). */
+  recordVideo(ctx: TrackContext, r: ImageUsage) {
+    this.recordMedia('video_generation', ctx, r);
+  }
+
+  private recordMedia(taskType: 'image_generation' | 'video_generation', ctx: TrackContext, r: ImageUsage) {
     const row = {
       requestId: ctx.requestId,
       userId: ctx.userId ?? null,
       conversationId: ctx.conversationId ?? null,
       userTier: ctx.userTier,
-      taskType: 'image_generation',
+      taskType,
       complexity: r.style,
       classificationMethod: r.method,
       classificationConfidence: r.method === 'llm' ? 0.75 : 0.5,
@@ -141,9 +150,9 @@ export class UsageTrackerService {
       status: r.status,
       errorKind: r.errorKind ?? null,
     };
-    this.logger.log(JSON.stringify({ event: 'image_generation', requestId: row.requestId, status: row.status, style: r.style, model: row.finalModel, costUsd: row.actualCostUsd, latencyMs: row.latencyMs }));
+    this.logger.log(JSON.stringify({ event: taskType, requestId: row.requestId, status: row.status, style: r.style, model: row.finalModel, costUsd: row.actualCostUsd, latencyMs: row.latencyMs }));
     void this.prisma.llmRequestLog.create({ data: row }).catch((err: any) => {
-      this.logger.warn(`Could not persist image usage ${row.requestId}: ${err?.message}`);
+      this.logger.warn(`Could not persist ${taskType} usage ${row.requestId}: ${err?.message}`);
     });
   }
 
