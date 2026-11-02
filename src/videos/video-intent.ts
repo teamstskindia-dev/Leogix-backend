@@ -1,4 +1,5 @@
 import type { VideoAspectRatio } from './video-models.js';
+import { asksYesOrNo } from '../images/image-intent.js';
 
 // Things a video can be
 const VIDEO = String.raw`(?:video|videos|clip|clips|reel|reels|short|shorts|animation|animated video|gif|vlog|vdo|vedio|vidoe)`;
@@ -28,10 +29,11 @@ const SUBJECT = /\b(?:of|for|with|showing|where|about|jisme)\b|["“]/i;
 const ABILITY_WORDS = new Set(
   `can could will would you u leo are r able to do does support is it possible please pls also too really even any kya tum aap
   bhi sakte sakti sakta hai ho kar karo me an a the generate create make produce render animate video videos clip clips reel
-  reels animation animations yes or no one word 1`.split(/\s+/),
+  reels animation animations gif gifs yes or no one word 1 tell`.split(/\s+/),
 );
 
 function asksIfLeoCan(t: string): boolean {
+  if (asksYesOrNo(t)) return true;
   if (!ABILITY.test(t) || SUBJECT.test(t)) return false;
   return t.toLowerCase().split(/[^a-z0-9]+/).every((w) => !w || ABILITY_WORDS.has(w));
 }
@@ -41,6 +43,11 @@ export function isVideoRequest(text: string): boolean {
   const t = text.trim();
   if (t.length < 4 || NOT_A_CREATE_REQUEST.test(t) || asksIfLeoCan(t)) return false;
   return CREATE_REQUEST.some((r) => r.test(t));
+}
+
+/** The message asks for a GIF ("gif bana do", "animated gif of…", "जीआईएफ"). */
+export function wantsGif(text: string): boolean {
+  return /\bgifs?\b|जीआईएफ|जिफ/i.test(text);
 }
 
 /** The message mentions video at all: worth asking the intent model about. */

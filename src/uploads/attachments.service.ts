@@ -6,6 +6,7 @@ import { PrismaService } from '../prisma/prisma.service.js';
 import type { ChatMessageParam, ContentPart } from '../llm/openrouter.client.js';
 import { StorageService } from './storage.service.js';
 import { extractText, OFFICE_EXTENSIONS, TEXT_EXTENSIONS } from './extract-text.js';
+import { gifFirstFrame } from '../videos/gif.js';
 
 export const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
 export const MAX_ATTACHMENTS_PER_MESSAGE = 5;
@@ -141,8 +142,12 @@ export class AttachmentsService {
     return toPublic(row);
   }
 
-  /** Stores an image Leo created, as an attachment of the user (linked to Leo's reply afterwards). */
-  async createGenerated(userId: string, data: Buffer, mimeType: string, name: string): Promise<PublicAttachment> {
+  /**
+   * Stores a picture, video or GIF Leo created, as an attachment of the user (linked to Leo's reply
+   * afterwards). `prompt` (what it was made from) is kept so "another one" or "same as a GIF" later
+   * knows what it shows.
+   */
+  async createGenerated(userId: string, data: Buffer, mimeType: string, name: string, prompt?: string): Promise<PublicAttachment> {
     const id = randomUUID();
     const kind = mimeType.startsWith('video/') ? 'video' : 'image';
     const ext = kind === 'video' ? (VIDEO_TYPES[mimeType] ?? 'mp4') : (IMAGE_TYPES[mimeType] ?? 'png');
@@ -154,18 +159,24 @@ export class AttachmentsService {
       throw new ServiceUnavailableException(`The ${kind} was created but could not be saved. Please try again.`);
     }
     const row = await this.prisma.attachment.create({
-      data: { id, userId, kind, name: `${name}.${ext}`, mimeType, size: data.length, storagePath },
+      // For files Leo made, extractedText holds the prompt they were made from
+      data: { id, userId, kind, name: `${name}.${ext}`, mimeType, size: data.length, storagePath, extractedText: prompt?.slice(0, 3000) || null },
     });
     return toPublic(row);
   }
 
-  /** Pictures as data URLs, e.g. to send to an image model for editing. Unreadable files are skipped. */
+  /**
+   * Pictures as data URLs, e.g. to send to an image model for editing. A GIF becomes its first frame
+   * as a PNG (the models don't take GIFs). Unreadable files are skipped.
+   */
   async imageDataUrls(files: Attachment[]): Promise<string[]> {
     const images = files.filter((f) => f.kind === 'image');
     const loaded = await Promise.all(
       images.map(async (f) => {
         try {
-          return `data:${f.mimeType};base64,${(await this.storage.get(f.storagePath)).toString('base64')}`;
+          const data = await this.storage.get(f.storagePath);
+          if (f.mimeType === 'image/gif') return `data:image/png;base64,${(await gifFirstFrame(data)).toString('base64')}`;
+          return `data:${f.mimeType};base64,${data.toString('base64')}`;
         } catch (err) {
           this.logger.warn(`Could not load ${f.storagePath} for editing: ${(err as Error).message}`);
           return undefined;
@@ -185,7 +196,8 @@ export class AttachmentsService {
       select: { attachments: true },
     });
     for (const message of messages) {
-      const images = message.attachments.filter((a) => a.kind === 'image' && a.userId === userId);
+      // A GIF is not a picture an image or video model can start from
+      const images = message.attachments.filter((a) => a.kind === 'image' && a.mimeType !== 'image/gif' && a.userId === userId);
       if (images.length) return images;
     }
     return [];

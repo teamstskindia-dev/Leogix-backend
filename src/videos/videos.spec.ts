@@ -125,3 +125,12 @@ describe('byteRange (video playback)', () => {
     expect(byteRange(undefined, 1000)).toBeUndefined();
   });
 });
+
+describe('questions about what Leo can do never make a video', () => {
+  it.each(['can u generate gif tell me yes or no', 'can you make videos', 'can u make a gif? yes or no', 'can you create a video, one word'])('%s', (text) => {
+    expect(isVideoRequest(text)).toBe(false);
+  });
+  it.each(['make a gif of a dancing cat', 'can you make a video of a dog surfing', 'ek reel bana do'])('still a request: %s', (text) => {
+    expect(isVideoRequest(text)).toBe(true);
+  });
+});

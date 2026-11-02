@@ -25,18 +25,20 @@ import { estimateTokens } from '../llm/layers/prompt-classifier.service.js';
 import { OpenRouterClient, type ChatMessageParam } from '../llm/openrouter.client.js';
 import { AttachmentsService, type ModelInput, type PublicAttachment, type TurnWithFiles } from '../uploads/attachments.service.js';
 import { blockedImageReply, ImageBlockedError, ImageGenerationService } from '../images/image-generation.service.js';
-import { isImageEditRequest, isImageRequest, mentionsPictures } from '../images/image-intent.js';
+import { asksYesOrNo, isImageEditRequest, isImageRequest, mentionsPictures } from '../images/image-intent.js';
 import type { ImageOptions, ImagePlan } from '../images/image-generation.service.js';
 import {
   blockedVideoReply,
   failedVideoReply,
+  gifFallbackReply,
   VideoBlockedError,
   VideoGenerationService,
   videoPendingReply,
   type VideoOptions,
   type VideoPlan,
 } from '../videos/video-generation.service.js';
-import { isVideoRequest, mentionsVideo } from '../videos/video-intent.js';
+import { isVideoRequest, mentionsVideo, wantsGif } from '../videos/video-intent.js';
+import { videoToGif } from '../videos/gif.js';
 
 // Leo's pictures in this many of its latest replies can still be changed ("usmein products dikhao")
 const RECENT_IMAGE_REPLIES = 3;
@@ -53,6 +55,15 @@ interface ImageRequest {
   previous: { id: string; kind: string; userId: string | null }[];
   // The last few turns, so the planner knows what "bana do" refers to
   context: string;
+  // The video is delivered as a looping GIF
+  gif?: boolean;
+}
+
+/** The chat context plus what Leo's latest picture shows, so "same", "another one" or "iska gif" keep its subject. */
+export function withPictureNote(context: string, pictures: { extractedText?: string | null }[]): string {
+  const prompt = pictures.find((p) => p.extractedText?.trim())?.extractedText?.trim();
+  if (!prompt) return context;
+  return `${context}${context ? '\n' : ''}(Leo's latest picture in this chat shows: ${prompt.replace(/\s+/g, ' ').slice(0, 800)})`;
 }
 
 /** The turns before the latest message, shortened, as "User: … / Leo: …" lines. */
@@ -66,7 +77,8 @@ export function recentContext(messages: { role: string; content: string }[], tur
 }
 
 /** "Creating a 5-second wide video…": what the user sees while the clip is made. */
-export function videoProgressLabel(plan: Pick<VideoPlan, 'aspectRatio' | 'seconds'>, fromImage = false): string {
+export function videoProgressLabel(plan: Pick<VideoPlan, 'aspectRatio' | 'seconds'>, fromImage = false, gif = false): string {
+  if (gif) return fromImage ? 'Turning your picture into a GIF…' : 'Creating your GIF…';
   if (fromImage) return 'Bringing your picture to life…';
   const shape = { '16:9': 'wide', '9:16': 'vertical', '1:1': 'square' }[plan.aspectRatio];
   return `Creating a ${plan.seconds}-second ${shape} video…`;
@@ -625,36 +637,54 @@ export class AiService {
     if (!last || last.role !== 'user') return null;
     const text = last.content ?? '';
     const attached = last.attachmentIds ?? [];
-    const context = recentContext(dto.messages ?? []);
-    const recentPictures = async (lookback = 1) =>
-      user && dto.conversationId ? await this.attachments.latestGeneratedImages(user.id, dto.conversationId, lookback) : [];
+    const baseContext = recentContext(dto.messages ?? []);
+    // Leo's pictures in its last few replies (to change, animate or turn into a GIF)
+    const recent = user && dto.conversationId ? await this.attachments.latestGeneratedImages(user.id, dto.conversationId, RECENT_IMAGE_REPLIES) : [];
+    const context = withPictureNote(baseContext, recent);
+    // The picture a change / animation starts from: one attached now, else Leo's latest
+    const fromPicture = (pick: boolean) => (pick && !attached.length ? recent : []);
 
-    // Videos first: "make a short video of the picture" is a video, not a picture
-    if (dto.mode === 'video' || (dto.mode !== 'image' && isVideoRequest(text))) {
-      // "isko video bana do" right after Leo made a picture: bring that picture to life
-      const previous = !attached.length && REFERS_TO_PICTURE.test(text) ? await recentPictures(RECENT_IMAGE_REPLIES) : [];
-      return { kind: 'video', attached, previous, context };
+    // The composer's "Create image" / "Create video" / "Create GIF" modes are explicit
+    if (dto.mode === 'video' || dto.mode === 'gif') {
+      return { kind: 'video', gif: dto.mode === 'gif', attached, previous: fromPicture(REFERS_TO_PICTURE.test(text)), context };
     }
-    if (dto.mode === 'image' || isImageRequest(text)) return { kind: 'image', attached, previous: [], context };
-    if (attached.length && isImageEditRequest(text)) return { kind: 'image', attached, previous: [], context };
-    if (attached.length || !user) return null;
-    // "make it darker" right after Leo made a picture in this chat
-    if (dto.conversationId && isImageEditRequest(text)) {
-      const previous = await recentPictures();
-      if (previous.length) return { kind: 'image', attached: [], previous, context };
-    }
+    if (dto.mode === 'image') return { kind: 'image', attached, previous: [], context };
 
-    // Wording the rules don't know ("ek realistic sa bana ke do", "image generate krke do bhai"):
-    // when the message mentions pictures or videos, or Leo made a picture in the last few replies,
-    // a small model decides
-    const recent = await recentPictures(RECENT_IMAGE_REPLIES);
-    if (!recent.length && !mentionsPictures(text) && !mentionsVideo(text)) return null;
-    const intent = await this.images.intent(text, context, recent.length > 0, randomUUID());
-    if (intent === 'edit') return { kind: 'image', attached: [], previous: recent, context };
-    if (intent === 'create') return { kind: 'image', attached: [], previous: [], context };
-    if (intent === 'animate') return { kind: 'video', attached: [], previous: recent, context };
-    if (intent === 'video') return { kind: 'video', attached: [], previous: [], context };
-    return null;
+    // What the word rules would say; the fallback when the intent model can't be asked
+    const byRules = (): ImageRequest | null => {
+      if (isVideoRequest(text)) return { kind: 'video', gif: wantsGif(text), attached, previous: fromPicture(REFERS_TO_PICTURE.test(text)), context };
+      if (isImageRequest(text)) return { kind: 'image', attached, previous: [], context };
+      if (attached.length && isImageEditRequest(text)) return { kind: 'image', attached, previous: [], context };
+      if (!attached.length && recent.length && isImageEditRequest(text)) return { kind: 'image', attached: [], previous: recent, context };
+      return null;
+    };
+    // "can u generate gif, yes or no" asks about Leo: answered in text, never left to a model's call
+    if (asksYesOrNo(text)) return null;
+    // Guests can't make pictures; the rules route them to the "log in" answer
+    if (!user) return byRules();
+
+    // Logged in: the message's meaning decides (a small model with the recent chat), not word lists,
+    // whenever it could be about pictures, videos or GIFs or follows one of Leo's pictures
+    const rules = byRules();
+    if (!rules && !recent.length && !mentionsPictures(text) && !mentionsVideo(text)) return null;
+    const intent = await this.images.intent(text, context, recent.length > 0 || attached.length > 0, randomUUID());
+    if (intent === null) return rules;
+    switch (intent) {
+      case 'create':
+        return { kind: 'image', attached, previous: [], context };
+      case 'edit':
+        return { kind: 'image', attached, previous: fromPicture(true), context };
+      case 'video':
+        return { kind: 'video', attached, previous: [], context };
+      case 'animate':
+        return { kind: 'video', attached, previous: fromPicture(true), context };
+      case 'gif':
+        return { kind: 'video', gif: true, attached, previous: [], context };
+      case 'animate_gif':
+        return { kind: 'video', gif: true, attached, previous: fromPicture(true), context };
+      default:
+        return null;
+    }
   }
 
   private async prepareVideo(
@@ -680,7 +710,7 @@ export class AiService {
     const promptText = text || 'Bring the attached picture to life';
 
     const prepared: PreparedVideo = {
-      video: { userId: user.id, image, options: dto.videoOptions, context: request.context },
+      video: { userId: user.id, image, options: { aspectRatio: dto.videoOptions?.aspectRatio, ...(request.gif ? { gif: true } : {}) }, context: request.context },
       track: { requestId, userId: user.id, conversationId: dto.conversationId, userTier },
       userText: promptText,
       quotaSubject,
@@ -776,7 +806,7 @@ export class AiService {
     } else {
       try {
         const image = await this.images.generate(plan, track.userTier, references, signal);
-        created = await this.attachments.createGenerated(userId, image.data, image.mediaType, `leo-${plan.style}-${new Date().toISOString().slice(0, 10)}`);
+        created = await this.attachments.createGenerated(userId, image.data, image.mediaType, `leo-${plan.style}-${new Date().toISOString().slice(0, 10)}`, plan.prompt);
         model = image.model.id;
         await this.quota.consumeImage(quotaSubject);
         this.tracker.recordImage(track, {
@@ -841,21 +871,36 @@ export class AiService {
       return;
     }
 
-    const label = videoProgressLabel(plan, !!image);
+    const gif = !!prepared.video.options?.gif;
+    const label = videoProgressLabel(plan, !!image, gif);
     yield { type: 'status', status: 'generating_video', label };
     // Counted now so several videos can't be started at once; given back if it fails
     await this.quota.consumeVideo(quotaSubject);
     // Saved first, so a chat reopened before the clip is ready says it is being made
     const pending = prepared.conversationId
       ? await this.prisma.message
-          .create({ data: { conversationId: prepared.conversationId, role: 'assistant', content: videoPendingReply(prepared.userText), model: 'video' } })
+          .create({ data: { conversationId: prepared.conversationId, role: 'assistant', content: videoPendingReply(prepared.userText, gif), model: 'video' } })
           .catch((err: Error) => this.logger.warn(`Could not save the video placeholder: ${err.message}`))
       : undefined;
 
     const job = (async (): Promise<{ created?: PublicAttachment; reply: string }> => {
       try {
         const video = await this.videos.generate(plan, track.userTier, image);
-        const created = await this.attachments.createGenerated(userId, video.data, video.mediaType, `leo-video-${new Date().toISOString().slice(0, 10)}`);
+        const day = new Date().toISOString().slice(0, 10);
+        let created: PublicAttachment;
+        let reply = plan.reply;
+        if (gif) {
+          try {
+            created = await this.attachments.createGenerated(userId, await videoToGif(video.data), 'image/gif', `leo-gif-${day}`, plan.prompt);
+          } catch (gifErr) {
+            // The clip was made (and paid for): give it as a video rather than nothing
+            this.logger.warn(`[${track.requestId}] GIF conversion failed (${(gifErr as Error).message}); sending the video`);
+            created = await this.attachments.createGenerated(userId, video.data, video.mediaType, `leo-video-${day}`, plan.prompt);
+            reply = gifFallbackReply(prepared.userText);
+          }
+        } else {
+          created = await this.attachments.createGenerated(userId, video.data, video.mediaType, `leo-video-${day}`, plan.prompt);
+        }
         this.tracker.recordVideo(track, {
           ...usage,
           style: `${plan.aspectRatio} ${video.seconds}s`,
@@ -867,10 +912,10 @@ export class AiService {
           fallbackCount: video.fallbackCount,
         });
         if (pending) {
-          await this.prisma.message.update({ where: { id: pending.id }, data: { content: plan.reply, model: video.model.id } });
+          await this.prisma.message.update({ where: { id: pending.id }, data: { content: reply, model: video.model.id } });
           await this.attachments.linkToMessage(userId, [created.id], pending.id);
         }
-        return { created, reply: plan.reply };
+        return { created, reply };
       } catch (err) {
         const blocked = err instanceof VideoBlockedError;
         const reason = (blocked && err.detail) || (err as Error).message;
@@ -890,7 +935,8 @@ export class AiService {
       if (!result) yield { type: 'status', status: 'generating_video', label };
     }
 
-    if (result.created) yield { type: 'videos', videos: [result.created] };
+    // A GIF is shown like a picture; a clip in the video player
+    if (result.created) yield result.created.kind === 'image' ? { type: 'images', images: [result.created] } : { type: 'videos', videos: [result.created] };
     yield { type: 'chunk', content: result.reply };
     const title = await prepared.titlePromise;
     if (title && !signal?.aborted) yield { type: 'title', title };
@@ -966,13 +1012,16 @@ export class AiService {
     if ('video' in ready) {
       let reply = '';
       let videos: PublicAttachment[] = [];
+      // A GIF comes as a picture
+      let images: PublicAttachment[] = [];
       let title: string | undefined;
       for await (const ev of this.streamVideo(ready)) {
         if (ev.type === 'chunk') reply += ev.content;
         else if (ev.type === 'videos') videos = ev.videos;
+        else if (ev.type === 'images') images = ev.images;
         else if (ev.type === 'title') title = ev.title;
       }
-      return { reply, videos, conversationId: ready.conversationId, title, requestId: ready.track.requestId };
+      return { reply, videos, ...(images.length ? { images } : {}), conversationId: ready.conversationId, title, requestId: ready.track.requestId };
     }
     const prepared = ready;
     const { decision } = prepared;
