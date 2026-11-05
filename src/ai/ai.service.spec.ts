@@ -507,6 +507,8 @@ describe('AiService image creation', () => {
     // The user message, then Leo's reply with the picture linked to it
     expect(prisma.message.create).toHaveBeenLastCalledWith({ data: expect.objectContaining({ role: 'assistant', content: "Here's your image!" }) });
     expect(attachments.linkToMessage).toHaveBeenLastCalledWith(OWNER.id, ['img-1'], 'msg-1');
+    // Saved under the id the page is told about (so it can be rated)
+    expect(prisma.message.create.mock.lastCall[0].data.id).toBe((prepared as any).replyId);
   });
 
   it('the "Create image" mode creates a picture whatever the wording', async () => {
