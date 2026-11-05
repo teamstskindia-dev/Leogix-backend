@@ -60,8 +60,10 @@ export class ConversationMemoryService {
     if (!conversation) return false;
 
     const total = await this.prisma.message.count({ where: { conversationId } });
-    // Messages the client no longer sends with each request
-    const outOfWindow = Math.max(0, total - CLIENT_HISTORY_WINDOW);
+    // Messages the client no longer sends with each request, plus the next few about to leave the
+    // window: folded in batches, so without that margin up to SUMMARY_BATCH - 1 messages would be
+    // in neither the window nor the summary for a while
+    const outOfWindow = Math.max(0, total - (CLIENT_HISTORY_WINDOW - SUMMARY_BATCH));
     if (outOfWindow - conversation.summarizedCount < SUMMARY_BATCH) return false;
 
     const toFold = await this.prisma.message.findMany({

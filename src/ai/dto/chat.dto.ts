@@ -103,10 +103,10 @@ export class ChatRequestDto {
   @IsBoolean()
   regenerate?: boolean;
 
-  // "Create image" / "Create video" chosen in the composer: create one from the message, whatever its wording
+  // "Create image" / "Create video" / "Create GIF" chosen in the composer: create one from the message, whatever its wording
   @IsOptional()
-  @IsIn(['image', 'video'])
-  mode?: 'image' | 'video';
+  @IsIn(['image', 'video', 'gif'])
+  mode?: 'image' | 'video' | 'gif';
 
   // Style / shape the user picked in the "Create image" panel (Auto when absent)
   @IsOptional()

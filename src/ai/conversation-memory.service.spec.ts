@@ -29,30 +29,39 @@ function makeService(opts: { total: number; summarizedCount?: number; summary?: 
 
 describe('ConversationMemoryService', () => {
   it('does nothing while the chat still fits in the history the client sends', async () => {
-    const { service, client } = makeService({ total: CLIENT_HISTORY_WINDOW + 3 });
+    const { service, client } = makeService({ total: CLIENT_HISTORY_WINDOW - 1 });
     expect(await service.refresh(CONV)).toBe(false);
     expect(client.complete).not.toHaveBeenCalled();
+  });
+
+  it('leaves no gap: messages just out of the window are already in the summary', async () => {
+    // 3 messages past the window: before, they were in neither the window nor the summary
+    const { service, prisma } = makeService({ total: CLIENT_HISTORY_WINDOW + 3 });
+    expect(await service.refresh(CONV)).toBe(true);
+    const { skip, take } = prisma.message.findMany.mock.calls[0][0];
+    expect(skip).toBe(0);
+    expect(take).toBeGreaterThanOrEqual(3);
   });
 
   it('folds the messages that left the window into the summary', async () => {
     const { service, prisma, client } = makeService({ total: CLIENT_HISTORY_WINDOW + 8, summary: '- Old note' });
     expect(await service.refresh(CONV)).toBe(true);
 
-    expect(prisma.message.findMany.mock.calls[0][0]).toMatchObject({ skip: 0, take: 8 });
+    expect(prisma.message.findMany.mock.calls[0][0]).toMatchObject({ skip: 0, take: 12 });
     const prompt = client.complete.mock.calls[0][0].messages[1].content as string;
     expect(prompt).toContain('- Old note');
     expect(prompt).toContain('User: message 0');
-    expect(prompt).not.toContain(`message ${8}`); // still in the window: not summarized
+    expect(prompt).not.toContain(`message ${12}`); // well inside the window: not summarized yet
     expect(prisma.conversation.updateMany.mock.calls[0][0]).toEqual({
       where: { id: CONV, summarizedCount: 0 },
-      data: { summary: '- User is building a chat app', summarizedCount: 8 },
+      data: { summary: '- User is building a chat app', summarizedCount: 12 },
     });
   });
 
   it('continues from where the last summary stopped', async () => {
     const { service, prisma } = makeService({ total: CLIENT_HISTORY_WINDOW + 20, summarizedCount: 12 });
     await service.refresh(CONV);
-    expect(prisma.message.findMany.mock.calls[0][0]).toMatchObject({ skip: 12, take: 8 });
+    expect(prisma.message.findMany.mock.calls[0][0]).toMatchObject({ skip: 12, take: 12 });
   });
 
   it('is off in free mode', async () => {

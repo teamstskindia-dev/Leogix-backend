@@ -8,6 +8,8 @@ export interface QuotaSubject {
   tier: UserTier;
   userId?: string;
   ip?: string;
+  // On the QUOTA_UNLIMITED_EMAILS list: no daily limits and no monthly budget
+  unlimited?: boolean;
 }
 
 export interface QuotaConfig {
@@ -141,6 +143,7 @@ export class QuotaService {
    * otherwise tells the router which tier to use (Pro over its monthly budget → economy only).
    */
   async check(subject: QuotaSubject): Promise<QuotaDecision> {
+    if (subject.unlimited) return { routingTier: subject.tier };
     const limit = this.dailyLimit(subject);
     if (limit > 0 && (await this.todayCount(subject)) >= limit) {
       throw new QuotaExceededException(subject.tier, limit, this.nextResetIso());
@@ -160,6 +163,7 @@ export class QuotaService {
 
   /** Whether this user may run another live web search today (a search counts once it is used). */
   async canSearch(subject: QuotaSubject): Promise<boolean> {
+    if (subject.unlimited) return true;
     const limit = this.config.dailySearches[subject.tier];
     if (limit <= 0) return false;
     const row = await this.prisma.usageCounter.findUnique({ where: { key: this.counterKey(subject, 'search') } });
@@ -178,6 +182,7 @@ export class QuotaService {
 
   /** Throws when this user can't create another image today (guests can't create images at all). */
   async checkImage(subject: QuotaSubject): Promise<void> {
+    if (subject.unlimited) return;
     const limit = this.config.dailyImages[subject.tier];
     if (limit > 0 && (await this.imagesToday(subject)) < limit) return;
     const message =
@@ -205,6 +210,7 @@ export class QuotaService {
 
   /** Throws when this user can't create another video today (guests can't create videos at all). */
   async checkVideo(subject: QuotaSubject): Promise<void> {
+    if (subject.unlimited) return;
     const limit = this.config.dailyVideos[subject.tier];
     if (limit > 0 && (await this.videosToday(subject)) < limit) return;
     const message =
@@ -256,6 +262,18 @@ export class QuotaService {
 
   /** Usage summary for the UI ("8 of 30 messages left today"). */
   async usage(subject: QuotaSubject) {
+    // Unlimited: no limits to show (0 / null hide the "x left today" lines in the app)
+    if (subject.unlimited) {
+      return {
+        tier: subject.tier,
+        unlimited: true,
+        daily: { used: await this.todayCount(subject), limit: null, remaining: null },
+        images: { used: await this.imagesToday(subject), limit: 0, remaining: 0 },
+        videos: { used: await this.videosToday(subject), limit: 0, remaining: 0 },
+        resetsAt: this.nextResetIso(),
+        monthly: undefined,
+      };
+    }
     const limit = this.dailyLimit(subject);
     const used = await this.todayCount(subject);
     const monthly =

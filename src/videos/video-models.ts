@@ -102,6 +102,7 @@ export function videoBudgetUsd(tier: UserTier, env: Record<string, string | unde
   return 0;
 }
 
+
 /** Longest clip per plan, in seconds. */
 export const maxVideoSeconds = (tier: UserTier) => (tier === 'pro' ? 10 : 5);
 
@@ -111,6 +112,7 @@ export function closestDuration(model: VideoModel, wanted: number, max: number):
   const pool = fits.length ? fits : [Math.min(...model.durations)];
   return pool.reduce((best, d) => (Math.abs(d - wanted) < Math.abs(best - wanted) ? d : best));
 }
+
 
 export const videoCostUsd = (model: VideoModel, seconds: number) => model.usdPerSecond * seconds;
 

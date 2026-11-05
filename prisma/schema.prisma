@@ -166,10 +166,25 @@ model Message {
   sources        Json?
   // Files the user attached to this message
   attachments    Attachment[]
+  // The user's thumbs up / down on this reply
+  feedback       MessageFeedback?
   createdAt      DateTime     @default(now())
 
   @@index([conversationId, createdAt])
   @@map("messages")
+}
+
+// Thumbs up / down on an assistant reply, like ChatGPT: shows which answers miss
+model MessageFeedback {
+  messageId String   @id
+  message   Message  @relation(fields: [messageId], references: [id], onDelete: Cascade)
+  userId    String
+  rating    String   // "up" | "down"
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([rating, createdAt])
+  @@map("message_feedback")
 }
 
 // Things the assistant remembers about a user across all chats (like ChatGPT memory):

@@ -31,7 +31,8 @@ export interface ImageUsage {
 
 export type TrackOutcome =
   | { status: 'success' | 'aborted'; result: GenerationResult }
-  | { status: 'failed'; errorKind: string; retryCount: number; fallbackCount: number; finalModel?: string; latencyMs: number }
+  // errorMessage: what the provider said ("Reasoning is mandatory…"), kept in the admin log
+  | { status: 'failed'; errorKind: string; errorMessage?: string; retryCount: number; fallbackCount: number; finalModel?: string; latencyMs: number }
   | { status: 'rejected'; errorKind: string };
 
 /**
@@ -62,7 +63,9 @@ export class UsageTrackerService {
       candidateModels: decision?.candidates.map((x) => x.model.id) ?? [],
       selectedModel: sel?.model.id ?? 'none',
       finalModel: (result && answeredBy(result)) ?? ('finalModel' in outcome ? (outcome.finalModel ?? null) : null),
-      selectionReason: decision?.reason ?? ('errorKind' in outcome ? outcome.errorKind : ''),
+      selectionReason:
+        (decision?.reason ?? ('errorKind' in outcome ? outcome.errorKind : '')) +
+        ('errorMessage' in outcome && outcome.errorMessage ? ` | error: ${outcome.errorMessage.slice(0, 300)}` : ''),
       withinPolicy: decision?.withinPolicy ?? false,
       estInputTokens: sel?.estimatedInputTokens ?? 0,
       estOutputTokens: sel?.estimatedOutputTokens ?? 0,

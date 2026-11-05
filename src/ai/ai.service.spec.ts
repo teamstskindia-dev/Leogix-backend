@@ -1,5 +1,9 @@
 import { BadRequestException, ForbiddenException, HttpException, NotFoundException } from '@nestjs/common';
-import { AiService, userTierOf } from './ai.service.js';
+import { AiService, userTierOf, withPictureNote } from './ai.service.js';
+
+// GIFs are made from the clip with ffmpeg; the tests decide what the conversion returns
+const gifMock = vi.hoisted(() => ({ videoToGif: vi.fn(async () => Buffer.from('GIF89a')) }));
+vi.mock('../videos/gif.js', () => gifMock);
 import { SYSTEM_PROMPT } from './models.js';
 import { RoutingError } from '../llm/layers/cost-optimizer.service.js';
 import { loadRoutingConfig } from '../llm/config/routing.config.js';
@@ -67,7 +71,7 @@ function makeService(prisma = makePrisma(), routeImpl?: () => Promise<any>) {
     plan: vi.fn().mockResolvedValue({ style: 'photo', aspectRatio: '1:1', prompt: 'a cat', reply: "Here's your image!", blocked: false, method: 'llm' }),
     generate: vi.fn().mockResolvedValue({ data: Buffer.from('x'), mediaType: 'image/png', model: { id: 'google/gemini-nano-banana-2.1', name: 'Nano Banana 2.1' }, costUsd: 0.039, latencyMs: 9000, fallbackCount: 0 }),
     modelsToTry: vi.fn().mockReturnValue([{ id: 'google/gemini-nano-banana-2.1', estCostUsd: 0.037 }]),
-    intent: vi.fn().mockResolvedValue('none'),
+    intent: vi.fn().mockResolvedValue(null),
   };
   const videos = {
     isConfigured: () => true,
@@ -369,11 +373,11 @@ describe('AiService.generateChat', () => {
     const events = [];
     for await (const ev of service.streamChat(prepared)) events.push(ev);
     expect(gateway.stream).not.toHaveBeenCalled();
-    expect(events.map((e: any) => e.content ?? '').join('')).toMatch(/^Main Leo hoon, Ask Leo ka assistant/);
+    expect(events.map((e: any) => e.content ?? '').join('')).toMatch(/^Main Leo hoon, Ask Leo par aapka apna AI saathi/);
 
     const res = await service.generateChat({ prompt: 'Which model are you?' });
     expect(gateway.complete).not.toHaveBeenCalled();
-    expect(res.reply).toMatch(/^I'm Leo, the Ask Leo assistant/);
+    expect(res.reply).toMatch(/^I'm Leo, your personal AI assistant on Ask Leo/);
   });
 
   it('cuts the answer and stops the model as soon as it starts naming itself', async () => {
@@ -417,6 +421,20 @@ describe('AiService.generateChat', () => {
   });
 });
 
+describe('unlimited accounts', () => {
+  const env = process.env.QUOTA_UNLIMITED_EMAILS;
+  afterEach(() => {
+    process.env.QUOTA_UNLIMITED_EMAILS = env;
+  });
+  it('an email on QUOTA_UNLIMITED_EMAILS gets Pro whatever its plan (any letter case); others keep theirs', () => {
+    process.env.QUOTA_UNLIMITED_EMAILS = 'a@x.com, Krishna@Example.com';
+    expect(userTierOf({ plan: 'free', email: 'krishna@example.com' })).toBe('pro');
+    expect(userTierOf({ plan: 'free', email: 'other@example.com' })).toBe('free');
+    process.env.QUOTA_UNLIMITED_EMAILS = '';
+    expect(userTierOf({ plan: 'free', email: 'krishna@example.com' })).toBe('free');
+  });
+});
+
 describe('userTierOf', () => {
   it('maps guests, free and pro users', () => {
     expect(userTierOf(undefined)).toBe('guest');
@@ -439,7 +457,7 @@ describe('AiService quotas and regenerate', () => {
   it('counts a message once the request is routed (guests by IP)', async () => {
     const { service, quota } = makeService();
     await service.prepareChat({ prompt: 'hi' }, undefined, '198.51.100.4');
-    expect(quota.check).toHaveBeenCalledWith({ tier: 'guest', userId: undefined, ip: '198.51.100.4' });
+    expect(quota.check).toHaveBeenCalledWith({ tier: 'guest', userId: undefined, ip: '198.51.100.4', unlimited: false });
     expect(quota.consume).toHaveBeenCalledTimes(1);
   });
 
@@ -489,6 +507,8 @@ describe('AiService image creation', () => {
     // The user message, then Leo's reply with the picture linked to it
     expect(prisma.message.create).toHaveBeenLastCalledWith({ data: expect.objectContaining({ role: 'assistant', content: "Here's your image!" }) });
     expect(attachments.linkToMessage).toHaveBeenLastCalledWith(OWNER.id, ['img-1'], 'msg-1');
+    // Saved under the id the page is told about (so it can be rated)
+    expect(prisma.message.create.mock.lastCall[0].data.id).toBe((prepared as any).replyId);
   });
 
   it('the "Create image" mode creates a picture whatever the wording', async () => {
@@ -560,6 +580,22 @@ describe('AiService image creation', () => {
     expect('image' in prepared).toBe(true);
     await collect(service.streamImage(prepared as any));
     expect(images.plan.mock.calls[0][5]).toContain('guchuu singh electronics');
+  });
+
+  it('the meaning of the message wins over the word rules: a question about making collages is a text answer', async () => {
+    const { service, images } = makeService();
+    images.intent.mockResolvedValue('none');
+    const prepared = await service.prepare({ conversationId: CONV_ID, messages: [{ role: 'user', content: 'how do people create image collages for instagram' }] }, OWNER as any);
+    expect('image' in prepared).toBe(false);
+    expect(images.generate).not.toHaveBeenCalled();
+  });
+
+  it('"ek aur bana do" after a picture: a new picture that knows what the last one showed', async () => {
+    const { service, images, attachments } = makeService();
+    attachments.latestGeneratedImages.mockResolvedValue([{ id: 'img-1', kind: 'image', mimeType: 'image/png', userId: OWNER.id, extractedText: 'A golden retriever puppy in a field of sunflowers' }]);
+    images.intent.mockResolvedValue('create');
+    const prepared: any = await service.prepare({ conversationId: CONV_ID, messages: [{ role: 'user', content: 'ek aur bana do' }] }, OWNER as any);
+    expect(prepared.image.context).toContain('golden retriever');
   });
 
   it('the intent model saying "none" gives a text answer', async () => {
@@ -648,6 +684,84 @@ describe('AiService video creation', () => {
     expect(prisma.message.update).toHaveBeenCalledWith(expect.objectContaining({ where: { id: 'reply-1' } }));
   });
 
+  // The Karwa Chauth chat from the bug report: a picture, then "gif image for this same", then "this is not gif"
+  it('"now create gif image for this same." after a picture: a GIF made from THAT picture, shown as a picture', async () => {
+    const prisma = withPlaceholder();
+    const { service, attachments, videos, images, quota } = makeService(prisma);
+    attachments.latestGeneratedImages.mockResolvedValue([
+      { id: 'img-k', kind: 'image', mimeType: 'image/png', userId: OWNER.id, extractedText: 'A married Indian woman in a red saree looking at the full moon through a sieve on Karwa Chauth night' },
+    ]);
+    attachments.imageDataUrls.mockResolvedValue(['data:image/png;base64,KARWA']);
+    attachments.createGenerated.mockResolvedValue({ id: 'gif-1', name: 'leo-gif.gif', kind: 'image', mimeType: 'image/gif', size: 6 });
+    images.intent.mockResolvedValue('animate_gif');
+    const history = [
+      { role: 'user' as const, content: 'create a karvachoth image beatifull night mode.' },
+      { role: 'assistant' as const, content: "Here's your Karva Chauth night image!" },
+      { role: 'user' as const, content: 'now create gif image for this same.' },
+    ];
+    const prepared: any = await service.prepare({ conversationId: CONV_ID, messages: history }, OWNER as any);
+
+    expect('video' in prepared).toBe(true);
+    expect(prepared.video.options.gif).toBe(true);
+    expect(prepared.video.image).toBe('data:image/png;base64,KARWA');
+    // The planner knows what the picture shows, so the GIF keeps its subject
+    expect(prepared.video.context).toContain('red saree');
+    expect(images.intent.mock.calls[0][2]).toBe(true);
+
+    const events = await collect(service.streamVideo(prepared));
+    expect(events.find((e) => e.type === 'status' && e.label)?.label).toBe('Turning your picture into a GIF…');
+    expect(videos.generate.mock.calls[0][2]).toBe('data:image/png;base64,KARWA');
+    expect(gifMock.videoToGif).toHaveBeenCalled();
+    expect(attachments.createGenerated.mock.calls[0][2]).toBe('image/gif');
+    expect(events.find((e) => e.type === 'images').images[0].id).toBe('gif-1');
+    expect(events.some((e) => e.type === 'videos')).toBe(false);
+    expect(quota.consumeVideo).toHaveBeenCalledTimes(1);
+    expect(images.generate).not.toHaveBeenCalled();
+  });
+
+  // Live bug: this made a 5-second "YES" video and used the day's allowance
+  it('"can u generate gif tell me yes or no" is answered in text, even if the intent model says gif', async () => {
+    const { service, images, videos } = makeService(withPlaceholder());
+    images.intent.mockResolvedValue('gif');
+    const prepared = await service.prepare(ask('can u generate gif tell me yes or no'), OWNER as any);
+    expect('video' in prepared).toBe(false);
+    expect(images.intent).not.toHaveBeenCalled();
+    expect(videos.generate).not.toHaveBeenCalled();
+  });
+
+  it('"gif of a dancing cat": a GIF from the description', async () => {
+    const { service, images } = makeService(withPlaceholder());
+    images.intent.mockResolvedValue('gif');
+    const prepared: any = await service.prepare(ask('make a gif of a dancing cat'), OWNER as any);
+    expect(prepared.video.options.gif).toBe(true);
+    expect(prepared.video.image).toBeUndefined();
+  });
+
+  it('when the intent model is unavailable, the word "gif" still makes a GIF (not a still picture)', async () => {
+    const { service } = makeService(withPlaceholder());
+    const prepared: any = await service.prepare(ask('this is not gif image give me animated image gif.'), OWNER as any);
+    expect('video' in prepared).toBe(true);
+    expect(prepared.video.options.gif).toBe(true);
+  });
+
+  it('the "Create GIF" mode makes a GIF whatever the wording', async () => {
+    const { service } = makeService(withPlaceholder());
+    const prepared: any = await service.prepare(ask('diwali diya with sparkles', { mode: 'gif' }), OWNER as any);
+    expect(prepared.video.options.gif).toBe(true);
+  });
+
+  it('a GIF that cannot be converted is given as the video (already paid for), and says so', async () => {
+    const { service, images, attachments } = makeService(withPlaceholder());
+    images.intent.mockResolvedValue('gif');
+    gifMock.videoToGif.mockRejectedValueOnce(new Error('ffmpeg is not available'));
+    attachments.createGenerated.mockResolvedValue({ id: 'vid-9', kind: 'video', mimeType: 'video/mp4' });
+    const prepared: any = await service.prepare(ask('make a gif of a dancing cat'), OWNER as any);
+    const events = await collect(service.streamVideo(prepared));
+    expect(attachments.createGenerated.mock.calls[0][2]).toBe('video/mp4');
+    expect(events.find((e) => e.type === 'videos').videos[0].id).toBe('vid-9');
+    expect(events.find((e) => e.type === 'chunk').content).toMatch(/couldn't be turned into a GIF/);
+  });
+
   it('when the user leaves, the clip is still finished and saved to the chat', async () => {
     const prisma = withPlaceholder();
     const { service, videos, attachments } = makeService(prisma);
@@ -678,5 +792,15 @@ describe('AiService fallback chat titles', () => {
     const { service } = makeService();
     expect((service as any).heuristicTitle('create an image of a red panda reading a book')).toBe('A red panda reading');
     expect((service as any).heuristicTitle('Make me a picture of Goa beach at sunset')).toBe('Goa beach at sunset');
+  });
+});
+
+describe('withPictureNote', () => {
+  it('adds what Leo\'s latest picture shows to the chat context', () => {
+    expect(withPictureNote('User: hi', [{ extractedText: 'A red  saree\non Karwa Chauth' }])).toBe("User: hi\n(Leo's latest picture in this chat shows: A red saree on Karwa Chauth)");
+  });
+  it('leaves the context alone when no prompt was kept (older pictures)', () => {
+    expect(withPictureNote('User: hi', [{ extractedText: null }])).toBe('User: hi');
+    expect(withPictureNote('', [])).toBe('');
   });
 });
