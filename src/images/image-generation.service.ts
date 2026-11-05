@@ -81,7 +81,7 @@ const PLANNER_GUIDE = `You plan a picture for an AI image generator. Read the us
 - style: "photo" = realistic photos of people, products, food, places, animals; "text" = the picture must show readable words (poster, YouTube thumbnail, quote, banner, card, invitation, infographic, menu); "illustration" = art, anime, cartoon, painting, watercolour, 3D, fantasy, comic; "logo" = logo, icon, sticker, brand mark.
 - aspect_ratio: the shape the user asked for; otherwise 16:9 for YouTube thumbnails, banners, desktop wallpapers and landscapes; 9:16 for stories, reels and phone wallpapers; 3:4 for posters and flyers; else 1:1.
 - prompt: a detailed English prompt for the generator, 40 to 120 words: subject, setting, composition, lighting, colours, mood, and the medium or camera. Keep every detail the user gave. Words that must appear in the picture go in double quotes, copied exactly (keep their language). Don't add any text to the picture that the user didn't ask for.
-- reply: one short friendly sentence to the user, in the same language and script they wrote in (Hinglish stays Hinglish in Latin letters), e.g. "Here's your watercolour red panda!" or "Ye rahi aapki cafe ki logo!". No questions, no description of how it was made.
+- reply: one short friendly sentence to the user, in the same language and script they wrote in (Hinglish stays Hinglish in Latin letters), naming what THIS picture shows (for a request for a red panda painting: "Here's your watercolour red panda!"; in Hinglish: "Ye rahi aapki red panda painting!"). Never name anything that isn't in this picture. No questions, no description of how it was made.
 - blocked: true only for sexual content or nudity, anything sexual involving someone who may be a minor, realistic pictures meant to deceive about a real person, graphic gore, or hate symbols. Then "prompt" is "" and "reply" politely says you can't create that, in the user's language.
 - model: the id of the image model below that will make the best picture for THIS request: match its "best for" to what the picture needs most (readable words → a text model; a real-looking photo or person → a photo model; art, anime, painting → an illustration model; a logo → a logo model; editing the user's photo → an editing model). When two fit equally, prefer the faster one.
 - transparent: true only for a logo, icon or sticker the user wants on a transparent / no background, or a cut-out of a product.`;
@@ -97,18 +97,24 @@ const OPTIONS_NOTE = (o: ImageOptions) =>
 const EDIT_NOTE = (n: number) =>
   `\n\nThe user attached ${n} picture(s) to change. Write "prompt" as an instruction for the change only (for example "Remove the background and replace it with a clean white studio background; keep the person, pose and lighting exactly the same."). Use "style": "photo".`;
 
+// The conversation, plus what Leo's latest picture shows: "another one", "same but at night" and
+// "iska gif bana do" keep the same subject instead of inventing a new one
 const CONTEXT_NOTE = (context: string) =>
-  `\n\nThe conversation so far, for context only. The picture is for the user's LAST message: take names, places, products and details it refers to from here.\n<conversation>\n${context}\n</conversation>`;
+  `\n\nThe conversation so far, for context only. The picture is for the user's LAST message: take names, places, products and details it refers to from here. ` +
+  `When they ask for the same picture again, another one, a variation or "isi jaisa", keep the subject, people, clothes, setting and style of Leo's latest picture and change only what they ask.\n<conversation>\n${context}\n</conversation>`;
 
-const INTENT_GUIDE = `You decide whether the user's LAST message asks Ask Leo to make a picture or a video now. The app creates them itself; you only decide. Reply with JSON only: {"action": "create" | "edit" | "video" | "animate" | "none"}
-- "create": they want a new picture made now, in any wording or language ("image generate krke do bhai", "ek banner bana do", "realistic sa bana ke do", "show me how it would look"), including a picture described earlier in the chat.
-- "edit": they want a change to a picture Leo already made ("make it realistic", "usmein products bhi dikhao", "background dark karo", "text bada karo").
-- "video": they want a new video, clip, reel or animation made now ("iska ek chhota video bana do", "show it moving", "ek reel chahiye").
-- "animate": they want the picture Leo already made turned into a video ("isko video bana do", "make it move", "animate this").
-- "none": everything else: questions (also "can you make images / videos?"), text answers, documents, Excel / PDF / Word / PowerPoint files, code, video scripts, advice about pictures or videos, or writing a prompt for them to use elsewhere.`;
+const INTENT_GUIDE = `You decide what the user's LAST message asks Ask Leo to make now. The app creates pictures, videos and GIFs itself; you only decide, by the meaning of the message in any language or spelling (English, Hindi, Hinglish, typos). Reply with JSON only: {"action": "create" | "edit" | "video" | "animate" | "gif" | "animate_gif" | "none"}
+- "create": a new picture now ("image generate krke do bhai", "ek banner bana do", "realistic sa bana ke do", "show me how it would look", "ek aur bana do"), including a picture described earlier in the chat.
+- "edit": a change to the existing picture ("make it realistic", "usmein products bhi dikhao", "background dark karo", "text bada karo").
+- "video": a new video, clip or reel ("ek chhota video bana do", "ek reel chahiye").
+- "animate": the existing picture turned into a video ("isko video bana do", "make it move", "animate this").
+- "gif": a new GIF or animated sticker made from a description ("a gif of a dancing cat", "happy diwali ka gif bana do").
+- "animate_gif": the existing picture turned into a GIF or animated image ("is image ka gif bana do", "convert this to gif", "same ka animated gif", "this is not a gif, make it animated").
+- "none": everything else: questions (also "can you make images / videos / gifs?"), text answers, documents, Excel / PDF / Word / PowerPoint files, code, video scripts, advice about pictures or videos, or writing a prompt for them to use elsewhere.
+A GIF is always "gif" or "animate_gif", never "create" or "edit": a still picture is not a GIF.`;
 
-/** What a message asks for: a new picture, a change to Leo's last picture, a video, or a text answer. */
-export type ImageIntent = 'create' | 'edit' | 'video' | 'animate' | 'none';
+/** What a message asks for: a new picture, a change to the existing picture, a video, a GIF, or a text answer. */
+export type ImageIntent = 'create' | 'edit' | 'video' | 'animate' | 'gif' | 'animate_gif' | 'none';
 
 const HINGLISH = /\b(?:banao|bana do|banade|mujhe|mera|meri|ek|ki|ka|ke|hai|karo|chahiye|aur|wala|wali)\b/i;
 const defaultReply = (text: string) => (/[ऀ-ॿ]/.test(text) ? 'यह रही आपकी इमेज!' : HINGLISH.test(text) ? 'Ye rahi aapki image!' : "Here's your image!");
@@ -208,12 +214,13 @@ export class ImageGenerationService {
   }
 
   /**
-   * For wording the word rules can't place ("ek realistic sa bana ke do", "image generate krke do
-   * bhai"): a small model reads the message with the recent chat and says whether it asks for a
-   * new picture, a change to Leo's last picture, or a text answer. Any failure means a text answer.
+   * What a message asks for, decided by its meaning rather than by word lists: a small model reads
+   * it with the recent chat and says new picture, change to the existing picture, video, GIF or a
+   * text answer. `hasPicture`: Leo made a picture recently or the user attached one now.
+   * Returns null when the model can't be asked (the word rules decide then).
    */
-  async intent(text: string, context: string, hasRecentImage: boolean, requestId: string): Promise<ImageIntent> {
-    if (!this.client.isConfigured()) return 'none';
+  async intent(text: string, context: string, hasPicture: boolean, requestId: string): Promise<ImageIntent | null> {
+    if (!this.client.isConfigured()) return null;
     try {
       const res = await this.client.complete({
         requestId: `${requestId}:image-intent`,
@@ -223,17 +230,24 @@ export class ImageGenerationService {
         jsonMode: true,
         timeoutMs: 6_000,
         messages: [
-          { role: 'system', content: INTENT_GUIDE + (hasRecentImage ? '\n\nLeo made a picture earlier in this chat.' : '\n\nLeo has not made a picture in this chat yet, so "edit" and "animate" are not possible.') },
+          {
+            role: 'system',
+            content:
+              INTENT_GUIDE +
+              (hasPicture
+                ? '\n\nThere is an existing picture: one Leo made earlier in this chat or one the user attached.'
+                : '\n\nThere is no existing picture in this chat, so "edit", "animate" and "animate_gif" are not possible.'),
+          },
           { role: 'user', content: `${context ? `<conversation>\n${context}\n</conversation>\n\n` : ''}LAST message: ${text.slice(0, 1000)}` },
         ],
       });
-      const action = /"action"\s*:\s*"(create|edit|video|animate|none)"/.exec(res.content)?.[1] as ImageIntent | undefined;
-      if (action === 'edit' && !hasRecentImage) return 'create';
-      if (action === 'animate' && !hasRecentImage) return 'video';
-      return action ?? 'none';
+      const action = /"action"\s*:\s*"(create|edit|video|animate|gif|animate_gif|none)"/.exec(res.content)?.[1] as ImageIntent | undefined;
+      if (!action) return null;
+      if (hasPicture) return action;
+      return action === 'edit' ? 'create' : action === 'animate' ? 'video' : action === 'animate_gif' ? 'gif' : action;
     } catch (err) {
-      this.logger.warn(`[${requestId}] Image intent check failed (${(err as Error).message}); answering in text`);
-      return 'none';
+      this.logger.warn(`[${requestId}] Image intent check failed (${(err as Error).message}); using the word rules`);
+      return null;
     }
   }
 

@@ -37,9 +37,14 @@ const ABILITY_WORDS = new Set(
   logos poster posters drawing drawings art artwork ai tasveer photu`.split(/\s+/),
 );
 
+/** "can u generate gif, tell me yes or no": a question about Leo, whatever it mentions. Never makes anything. */
+export function asksYesOrNo(t: string): boolean {
+  return ABILITY.test(t) && YES_OR_NO.test(t);
+}
+
 function asksIfLeoCan(t: string): boolean {
   if (!ABILITY.test(t)) return false;
-  if (YES_OR_NO.test(t)) return true;
+  if (asksYesOrNo(t)) return true;
   if (SUBJECT.test(t)) return false;
   return t.toLowerCase().split(/[^a-z0-9]+/).every((w) => !w || ABILITY_WORDS.has(w));
 }

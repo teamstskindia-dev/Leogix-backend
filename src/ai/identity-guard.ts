@@ -79,17 +79,34 @@ export function isIdentityQuestion(text: string): boolean {
   return IDENTITY_QUESTIONS.some((q) => q.test(t));
 }
 
-const HINGLISH = /\b(?:kya|kaun|kaunsa|konsa|kaunse|kon|tum|tumhe|tumhara|tumko|aap|aapka|aapko|kisne|banaya|bnaya|hai|ho|hoon|hu|mujhe|batao|bata|kaise|kis|ye|yeh|nahi|apna|apne|tera|tu)\b/i;
+/** "Who are you", "what can you do", "apna introduction do": the chat is about Leo itself. */
+const ABOUT_LEO = [
+  rx(String.raw`^\s*(?:hi+|hello+|hey+)?[\s,!]*(?:who|what)\s+(?:are|r)\s+(?:you|u|leo)\b[\s?!.]*$`),
+  rx(String.raw`\bwhat\s+(?:all\s+)?(?:can|do)\s+(?:you|u|leo)\s+do\b`),
+  rx(String.raw`\b(?:introduce|tell me about)\s+(?:yourself|urself)\b|\byour\s+(?:features|capabilities|abilities)\b`),
+  rx(String.raw`\b(?:tum|aap|ap|tu)\s+(?:kaun|kon)\s+(?:ho|hai|hain|h)\b`),
+  rx(String.raw`\b(?:tum|aap|ap|tu)\s+(?:kya\s+kya|kya)\s+(?:kar|kr)\s+(?:sakte|sakti|sakta|skte)\b`),
+  rx(String.raw`\b(?:apna|apni|khud\s+ka)\s+(?:introduction|intro|parichay)\b`),
+  /(तुम|आप)\s+(कौन|क्या\s+क्या\s+कर)/,
+];
+
+export function asksAboutLeo(text: string): boolean {
+  const t = text.trim();
+  return t.length <= 80 && ABOUT_LEO.some((q) => q.test(t));
+}
+
+const HINGLISH =/\b(?:kya|kaun|kaunsa|konsa|kaunse|kon|tum|tumhe|tumhara|tumko|aap|aapka|aapko|kisne|banaya|bnaya|hai|ho|hoon|hu|mujhe|batao|bata|kaise|kis|ye|yeh|nahi|apna|apne|tera|tu)\b/i;
 
 /** Fixed answer for anything about what the assistant is, in the user's language. */
 export function identityReply(userText = ''): string {
+  // Warm and short: it can also end an answer whose self-description was cut (see LeakGuard)
   if (/[ऀ-ॿ]/.test(userText)) {
-    return 'मैं Leo हूँ, Ask Leo का असिस्टेंट। मैं यह जानकारी साझा नहीं कर सकता कि मुझे कैसे बनाया गया है या मैं किस पर चलता हूँ, लेकिन किसी और काम में ज़रूर मदद कर सकता हूँ। बताइए, क्या करना है?';
+    return 'मैं Leo हूँ, Ask Leo पर आपका अपना AI साथी 👋 मैं कैसे बना हूँ, ये थोड़ा राज़ है, पर मैं क्या कर सकता हूँ वो बिल्कुल नहीं: लिखना, समझाना, प्लान बनाना, कोडिंग, आज की खबरें ढूँढना, आपकी फ़ोटो और PDF पढ़ना, और इमेज, वीडियो व GIF बनाना भी। बताइए, किससे शुरू करें?';
   }
   if (HINGLISH.test(userText)) {
-    return 'Main Leo hoon, Ask Leo ka assistant. Mujhe kaise banaya gaya hai ya main kis par chalta hoon, ye details main share nahi kar sakta. Lekin kisi aur kaam mein zaroor madad kar sakta hoon. Bataiye, kya karna hai?';
+    return 'Main Leo hoon, Ask Leo par aapka apna AI saathi 👋 Main kaise bana hoon ye thoda secret hai, par main kya kar sakta hoon wo bilkul nahi: likhna, samjhana, planning, coding, aaj ki news dhoondhna, aapki photos aur PDFs padhna, aur images, videos aur GIFs banana bhi. Bataiye, kahan se shuru karein?';
   }
-  return "I'm Leo, the Ask Leo assistant. I can't share details about how I'm built or what powers me, but I'm happy to help with anything else. What would you like to do?";
+  return "I'm Leo, your personal AI assistant on Ask Leo 👋 How I'm built is my little secret, but what I can do isn't: write and explain, plan, code, find today's news, read your photos and PDFs, and even create images, videos and GIFs. Where shall we start?";
 }
 
 /**

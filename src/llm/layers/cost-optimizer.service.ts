@@ -105,7 +105,15 @@ export class CostOptimizerService {
     );
 
     if (affordableQualified.length > 0) {
-      const [selected, ...fallbacks] = affordableQualified;
+      const [selected, ...qualifiedBackups] = affordableQualified;
+      // Only one model clears the bar (e.g. maths on a photo): the best affordable one below it is
+      // the backup, so a failure of the first still gets the user an answer
+      const fallbacks = qualifiedBackups.length
+        ? qualifiedBackups
+        : candidates
+            .filter((x) => x !== selected && x.estimatedCostUsd <= budgetUsd)
+            .sort((a, b) => b.taskQuality - a.taskQuality || a.estimatedCostUsd - b.estimatedCostUsd)
+            .slice(0, 1);
       return {
         selected,
         fallbacks,

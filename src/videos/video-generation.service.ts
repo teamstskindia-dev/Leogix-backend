@@ -37,6 +37,8 @@ export interface VideoPlan {
 /** Choices the user made in the "Create video" panel; they win over the planner's guesses. */
 export interface VideoOptions {
   aspectRatio?: VideoAspectRatio;
+  // The clip becomes a looping GIF: short, silent, one smooth motion
+  gif?: boolean;
 }
 
 export interface GeneratedVideo {
@@ -75,12 +77,30 @@ export function blockedVideoReply(userText: string): string {
 }
 
 /** Saved as Leo's reply while the clip is being made, so a reopened chat says what is happening. */
-export function videoPendingReply(userText: string): string {
+export function videoPendingReply(userText: string, gif = false): string {
+  if (gif) {
+    return pickLanguage(
+      userText,
+      'Your GIF is being created. It usually takes about a minute; open this chat again in a moment to see it.',
+      'Aapka GIF ban raha hai. Isme aam taur par ek minute lagta hai; thodi der baad ye chat dobara kholo.',
+      'आपका GIF बन रहा है। इसमें आम तौर पर एक मिनट लगता है; थोड़ी देर बाद यह चैट फिर से खोलिए।',
+    );
+  }
   return pickLanguage(
     userText,
     'Your video is being created. It usually takes 1–2 minutes; open this chat again in a moment to watch it.',
     'Aapka video ban raha hai. Isme aam taur par 1–2 minute lagte hain; thodi der baad ye chat dobara kholo.',
     'आपका वीडियो बन रहा है। इसमें आम तौर पर 1–2 मिनट लगते हैं; थोड़ी देर बाद यह चैट फिर से खोलिए।',
+  );
+}
+
+/** The clip was made but could not be turned into a GIF: it is given as a video instead. */
+export function gifFallbackReply(userText: string): string {
+  return pickLanguage(
+    userText,
+    "Here's your animation as a short video (it couldn't be turned into a GIF this time).",
+    'Ye raha aapka animation, chhote video ke roop mein (is baar GIF mein convert nahi ho paaya).',
+    'यह रहा आपका एनिमेशन, छोटे वीडियो के रूप में (इस बार GIF में नहीं बदल पाया)।',
   );
 }
 
@@ -111,9 +131,18 @@ const modelList = (models: VideoModel[], seconds: number) =>
 
 const IMAGE_NOTE = '\n\nThe clip starts from the picture the user gave: describe the motion and camera that bring THAT picture to life; don\'t describe a different scene.';
 const CONTEXT_NOTE = (context: string) =>
-  `\n\nThe conversation so far, for context only. The video is for the user's LAST message: take names, places, products and details it refers to from here.\n<conversation>\n${context}\n</conversation>`;
+  `\n\nThe conversation so far, for context only. The video is for the user's LAST message: take names, places, products and details it refers to from here. ` +
+  `When it is about Leo's latest picture ("same", "isko", "this"), keep that picture's subject, people, clothes, setting and style.\n<conversation>\n${context}\n</conversation>`;
 
-const defaultReply = (text: string) => pickLanguage(text, "Here's your video!", 'Ye raha aapka video!', 'यह रहा आपका वीडियो!');
+const GIF_NOTE =
+  '\n\nThis clip becomes a looping GIF: "seconds" is 4 unless the user asked for a length; "audio" is false. Describe one simple, smooth, continuous motion with the subject staying in frame, a steady or gently moving camera, no cuts and no text, so it loops well. "reply" calls it a GIF.';
+
+const defaultReply = (text: string, gif = false) =>
+  gif ? pickLanguage(text, "Here's your GIF!", 'Ye raha aapka GIF!', 'यह रहा आपका GIF!') : pickLanguage(text, "Here's your video!", 'Ye raha aapka video!', 'यह रहा आपका वीडियो!');
+
+// GIFs stay short: they loop, and a longer one gets slow to load
+const GIF_SECONDS = 4;
+const MAX_GIF_SECONDS = 6;
 
 // One clip takes 30 seconds to a few minutes
 const POLL_INTERVAL_MS = 5_000;
@@ -151,14 +180,15 @@ export class VideoGenerationService {
     options: VideoOptions = {},
     context?: string,
   ): Promise<VideoPlan> {
-    const seconds = Math.min(guessVideoSeconds(text) ?? 5, maxVideoSeconds(tier));
-    const audio = wantsSound(text);
+    const gif = !!options.gif;
+    const seconds = Math.min(guessVideoSeconds(text) ?? (gif ? GIF_SECONDS : 5), gif ? MAX_GIF_SECONDS : Infinity, maxVideoSeconds(tier));
+    const audio = !gif && wantsSound(text);
     const fallback: VideoPlan = {
       aspectRatio: options.aspectRatio ?? guessVideoAspect(text),
       seconds,
       audio,
       prompt: text.trim(),
-      reply: defaultReply(text),
+      reply: defaultReply(text, gif),
       blocked: false,
       method: 'rules',
     };
@@ -180,6 +210,7 @@ export class VideoGenerationService {
               PLANNER_GUIDE +
               modelList(choices, seconds) +
               (fromImage ? IMAGE_NOTE : '') +
+              (gif ? GIF_NOTE : '') +
               (options.aspectRatio ? `\n\nThe user chose the shape ${options.aspectRatio}: use exactly that.` : '') +
               (context ? CONTEXT_NOTE(context) : ''),
           },
@@ -190,8 +221,8 @@ export class VideoGenerationService {
       const asked = Number(json.seconds);
       const plan: VideoPlan = {
         aspectRatio: options.aspectRatio ?? VIDEO_ASPECT_RATIOS.find((r) => r === json.aspect_ratio) ?? fallback.aspectRatio,
-        seconds: Number.isFinite(asked) && asked >= 1 ? Math.min(Math.round(asked), maxVideoSeconds(tier)) : seconds,
-        audio: json.audio === true || audio,
+        seconds: Number.isFinite(asked) && asked >= 1 ? Math.min(Math.round(asked), gif ? MAX_GIF_SECONDS : Infinity, maxVideoSeconds(tier)) : seconds,
+        audio: !gif && (json.audio === true || audio),
         prompt: typeof json.prompt === 'string' && json.prompt.trim() ? json.prompt.trim().slice(0, 3000) : fallback.prompt,
         reply: typeof json.reply === 'string' && json.reply.trim() ? json.reply.trim().slice(0, 300) : fallback.reply,
         blocked: json.blocked === true,

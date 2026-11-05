@@ -1,4 +1,4 @@
-import { findLeak, identityReply, isIdentityQuestion, LeakGuard, sanitizeAnswer } from './identity-guard.js';
+import { asksAboutLeo, findLeak, identityReply, isIdentityQuestion, LeakGuard, sanitizeAnswer } from './identity-guard.js';
 
 describe('isIdentityQuestion', () => {
   it.each([
@@ -142,5 +142,19 @@ describe('identityReply / sanitizeAnswer', () => {
     expect(leaked).toBe(true);
     expect(content).toMatch(/^Sure\.\n\nI'm Leo/);
     expect(sanitizeAnswer('Normal answer.').leaked).toBe(false);
+  });
+});
+
+describe('asksAboutLeo (chat named "About Leo")', () => {
+  it('spots questions about Leo itself', () => {
+    for (const q of ['who are u ?', 'who r u', 'hi who are you', 'what can you do?', 'introduce yourself', 'tum kaun ho', 'aap kya kya kar sakte ho?', 'apna introduction do', 'तुम कौन हो?']) {
+      expect(asksAboutLeo(q), q).toBe(true);
+    }
+  });
+
+  it('leaves ordinary questions alone', () => {
+    for (const q of ['who are the top 5 batsmen in IPL?', 'what can I do to sleep better?', 'Taj Mahal kisne banaya?', 'tum kaun sa phone loge 20k mein?']) {
+      expect(asksAboutLeo(q), q).toBe(false);
+    }
   });
 });
