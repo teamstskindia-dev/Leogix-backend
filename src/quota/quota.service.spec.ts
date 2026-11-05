@@ -86,3 +86,37 @@ describe('QuotaService reset time', () => {
     },
   );
 });
+
+describe('unlimited accounts (QUOTA_UNLIMITED_EMAILS)', () => {
+  const limitedFree = { QUOTA_FREE_DAILY_MESSAGES: '1', QUOTA_FREE_DAILY_IMAGES: '1', QUOTA_FREE_DAILY_VIDEOS: '1', QUOTA_FREE_DAILY_SEARCHES: '1' };
+
+  it('are never stopped by the daily message, search, image or video limits', async () => {
+    const { service } = makeService(limitedFree);
+    const vip = { tier: 'pro' as const, userId: 'u-vip', unlimited: true };
+    for (let i = 0; i < 5; i++) {
+      await expect(service.check(vip)).resolves.toEqual({ routingTier: 'pro' });
+      await service.consume(vip);
+      expect(await service.canSearch(vip)).toBe(true);
+      await service.consumeSearch(vip);
+      await expect(service.checkImage(vip)).resolves.toBeUndefined();
+      await service.consumeImage(vip);
+      await expect(service.checkVideo(vip)).resolves.toBeUndefined();
+      await service.consumeVideo(vip);
+    }
+  });
+
+  it('are never moved to the standard models by the Pro monthly budget', async () => {
+    const { service } = makeService({ QUOTA_PRO_MONTHLY_BUDGET_USD: '5' }, 50);
+    expect(await service.check({ tier: 'pro', userId: 'u-vip', unlimited: true })).toEqual({ routingTier: 'pro' });
+    expect((await service.check({ tier: 'pro', userId: 'u-pro' })).routingTier).toBe('guest');
+  });
+
+  it('show no limits in the app, and other users keep theirs', async () => {
+    const { service } = makeService(limitedFree);
+    const usage: any = await service.usage({ tier: 'pro', userId: 'u-vip', unlimited: true });
+    expect(usage).toMatchObject({ unlimited: true, daily: { limit: null }, images: { limit: 0 }, videos: { limit: 0 } });
+    const free = { tier: 'free' as const, userId: 'u-free' };
+    await service.consume(free);
+    await expect(service.check(free)).rejects.toBeInstanceOf(QuotaExceededException);
+  });
+});

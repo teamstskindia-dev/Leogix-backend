@@ -360,3 +360,27 @@ describe('Free models in paid mode', () => {
     expect(pro.withinPolicy).toBe(true);
   });
 });
+
+// Live bug: maths on a photo had one model that met the bar (GPT-5 Mini); when it failed there was no backup
+describe('a backup model is always there', () => {
+  it('maths about a photo: when only one model clears the quality bar, the best affordable one backs it up', async () => {
+    const stack = makeRoutingStack();
+    const decision = await stack.router.route({
+      requestId: 'r',
+      messages: [userMsg('suno iss image mein jitne bhi no. mein cross laga hua hai unka sum nikal ke do')],
+      systemPromptTokens: SYSTEM_TOKENS,
+      userTier: 'free',
+      requiresVision: true,
+    });
+    expect(decision.fallbacks.length).toBeGreaterThan(0);
+    for (const c of [decision.selected, ...decision.fallbacks]) expect(c.model.multimodal).toBe(true);
+  });
+});
+
+describe('model catalog', () => {
+  it("OpenAI's reasoning models never get thinking turned off (they refuse: \"Reasoning is mandatory\")", () => {
+    for (const id of ['openai/gpt-5-mini', 'openai/gpt-6-sol']) {
+      expect(MODEL_CATALOG.find((m) => m.id === id)?.reasoningAlwaysOn).toBe(true);
+    }
+  });
+});

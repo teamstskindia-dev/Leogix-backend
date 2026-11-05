@@ -373,11 +373,11 @@ describe('AiService.generateChat', () => {
     const events = [];
     for await (const ev of service.streamChat(prepared)) events.push(ev);
     expect(gateway.stream).not.toHaveBeenCalled();
-    expect(events.map((e: any) => e.content ?? '').join('')).toMatch(/^Main Leo hoon, Ask Leo ka assistant/);
+    expect(events.map((e: any) => e.content ?? '').join('')).toMatch(/^Main Leo hoon, Ask Leo par aapka apna AI saathi/);
 
     const res = await service.generateChat({ prompt: 'Which model are you?' });
     expect(gateway.complete).not.toHaveBeenCalled();
-    expect(res.reply).toMatch(/^I'm Leo, the Ask Leo assistant/);
+    expect(res.reply).toMatch(/^I'm Leo, your personal AI assistant on Ask Leo/);
   });
 
   it('cuts the answer and stops the model as soon as it starts naming itself', async () => {
@@ -421,6 +421,20 @@ describe('AiService.generateChat', () => {
   });
 });
 
+describe('unlimited accounts', () => {
+  const env = process.env.QUOTA_UNLIMITED_EMAILS;
+  afterEach(() => {
+    process.env.QUOTA_UNLIMITED_EMAILS = env;
+  });
+  it('an email on QUOTA_UNLIMITED_EMAILS gets Pro whatever its plan (any letter case); others keep theirs', () => {
+    process.env.QUOTA_UNLIMITED_EMAILS = 'a@x.com, Krishna@Example.com';
+    expect(userTierOf({ plan: 'free', email: 'krishna@example.com' })).toBe('pro');
+    expect(userTierOf({ plan: 'free', email: 'other@example.com' })).toBe('free');
+    process.env.QUOTA_UNLIMITED_EMAILS = '';
+    expect(userTierOf({ plan: 'free', email: 'krishna@example.com' })).toBe('free');
+  });
+});
+
 describe('userTierOf', () => {
   it('maps guests, free and pro users', () => {
     expect(userTierOf(undefined)).toBe('guest');
@@ -443,7 +457,7 @@ describe('AiService quotas and regenerate', () => {
   it('counts a message once the request is routed (guests by IP)', async () => {
     const { service, quota } = makeService();
     await service.prepareChat({ prompt: 'hi' }, undefined, '198.51.100.4');
-    expect(quota.check).toHaveBeenCalledWith({ tier: 'guest', userId: undefined, ip: '198.51.100.4' });
+    expect(quota.check).toHaveBeenCalledWith({ tier: 'guest', userId: undefined, ip: '198.51.100.4', unlimited: false });
     expect(quota.consume).toHaveBeenCalledTimes(1);
   });
 
@@ -493,6 +507,8 @@ describe('AiService image creation', () => {
     // The user message, then Leo's reply with the picture linked to it
     expect(prisma.message.create).toHaveBeenLastCalledWith({ data: expect.objectContaining({ role: 'assistant', content: "Here's your image!" }) });
     expect(attachments.linkToMessage).toHaveBeenLastCalledWith(OWNER.id, ['img-1'], 'msg-1');
+    // Saved under the id the page is told about (so it can be rated)
+    expect(prisma.message.create.mock.lastCall[0].data.id).toBe((prepared as any).replyId);
   });
 
   it('the "Create image" mode creates a picture whatever the wording', async () => {

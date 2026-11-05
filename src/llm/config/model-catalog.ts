@@ -158,6 +158,8 @@ export const MODEL_CATALOG: ModelSpec[] = [
     latency: 'medium',
     reliability: 0.98,
     reasoning: true,
+    // OpenAI's reasoning models refuse a request with thinking turned off ("Reasoning is mandatory")
+    reasoningAlwaysOn: true,
     supportsJson: true,
     multimodal: true,
     quality: q(7, 8, 8, 8, 8, 8, 9, 8, 8, 8, 8),
@@ -225,6 +227,8 @@ export const MODEL_CATALOG: ModelSpec[] = [
     latency: 'medium',
     reliability: 0.98,
     reasoning: true,
+    // OpenAI's reasoning models refuse a request with thinking turned off ("Reasoning is mandatory")
+    reasoningAlwaysOn: true,
     supportsJson: true,
     multimodal: false,
     quality: q(9, 9, 10, 9, 10, 10, 10, 9, 9, 9, 10),
