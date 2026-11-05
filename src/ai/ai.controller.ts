@@ -172,7 +172,7 @@ export class AiController {
           send({ chunk: event.content });
         }
       }
-      send({ done: true, conversationId: prepared.conversationId, ...(prepared.conversationId ? { messageId: prepared.replyId } : {}) });
+      send({ done: true, conversationId: prepared.conversationId });
     } catch (error: unknown) {
       const message =
         error instanceof HttpException ? error.message : 'Something went wrong. Please try again.';

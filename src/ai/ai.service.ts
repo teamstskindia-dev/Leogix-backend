@@ -178,8 +178,6 @@ export interface PreparedChat {
   fixedReply?: string;
   // Only set when the chat is persisted (logged-in user + conversationId)
   conversationId?: string;
-  // Id the reply is saved under (sent to the page, e.g. for thumbs up / down)
-  replyId: string;
   titlePromise?: Promise<string | undefined>;
   // Whose daily web-search allowance a search the model chooses to run counts against
   quotaSubject: QuotaSubject;
@@ -200,8 +198,6 @@ export interface PreparedImage {
   // What the user asked for (planned into the image prompt)
   userText: string;
   conversationId?: string;
-  // Id the reply is saved under (sent to the page, e.g. for thumbs up / down)
-  replyId: string;
   titlePromise?: Promise<string | undefined>;
   quotaSubject: QuotaSubject;
 }
@@ -220,8 +216,6 @@ export interface PreparedVideo {
   track: TrackContext;
   userText: string;
   conversationId?: string;
-  // Id the reply is saved under (sent to the page, e.g. for thumbs up / down)
-  replyId: string;
   titlePromise?: Promise<string | undefined>;
   quotaSubject: QuotaSubject;
 }
@@ -493,7 +487,6 @@ export class AiService {
       track,
       userText: promptText,
       fixedReply: isIdentityQuestion(lastMessage.content) ? identityReply(lastMessage.content) : undefined,
-      replyId: randomUUID(),
       quotaSubject,
     };
 
@@ -724,7 +717,6 @@ export class AiService {
       video: { userId: user.id, image, options: { aspectRatio: dto.videoOptions?.aspectRatio, ...(request.gif ? { gif: true } : {}) }, context: request.context },
       track: { requestId, userId: user.id, conversationId: dto.conversationId, userTier },
       userText: promptText,
-      replyId: randomUUID(),
       quotaSubject,
     };
     if (!dto.conversationId) {
@@ -772,7 +764,6 @@ export class AiService {
       image: { userId: user.id, references, options: dto.imageOptions, context: request.context },
       track: { requestId, userId: user.id, conversationId: dto.conversationId, userTier },
       userText: promptText,
-      replyId: randomUUID(),
       quotaSubject,
     };
     if (!dto.conversationId) {
@@ -848,7 +839,7 @@ export class AiService {
     if (prepared.conversationId) {
       try {
         const message = await this.prisma.message.create({
-          data: { id: prepared.replyId, conversationId: prepared.conversationId, role: 'assistant', content: reply, model },
+          data: { conversationId: prepared.conversationId, role: 'assistant', content: reply, model },
         });
         if (created) await this.attachments.linkToMessage(userId, [created.id], message.id);
       } catch (dbErr: any) {
@@ -878,7 +869,7 @@ export class AiService {
     if (plan.blocked) {
       this.tracker.recordVideo(track, { ...usage, reason: 'blocked by the planner', latencyMs: Date.now() - startedAt, status: 'rejected', errorKind: 'blocked', fallbackCount: 0 });
       yield { type: 'chunk', content: plan.reply };
-      if (prepared.conversationId) await this.saveAssistantMessage(prepared.conversationId, prepared.replyId, plan.reply);
+      if (prepared.conversationId) await this.saveAssistantMessage(prepared.conversationId, plan.reply);
       const title = await prepared.titlePromise;
       if (title && !signal?.aborted) yield { type: 'title', title };
       return;
@@ -892,7 +883,7 @@ export class AiService {
     // Saved first, so a chat reopened before the clip is ready says it is being made
     const pending = prepared.conversationId
       ? await this.prisma.message
-          .create({ data: { id: prepared.replyId, conversationId: prepared.conversationId, role: 'assistant', content: videoPendingReply(prepared.userText, gif), model: 'video' } })
+          .create({ data: { conversationId: prepared.conversationId, role: 'assistant', content: videoPendingReply(prepared.userText, gif), model: 'video' } })
           .catch((err: Error) => this.logger.warn(`Could not save the video placeholder: ${err.message}`))
       : undefined;
 
@@ -982,7 +973,6 @@ export class AiService {
   /** Saves what the user was shown (after the identity guard); `result` is absent for the fixed reply. */
   private async saveAssistantMessage(
     conversationId: string,
-    id: string,
     content: string,
     result?: GenerationResult,
     sources: WebSource[] = [],
@@ -995,7 +985,6 @@ export class AiService {
     try {
       await this.prisma.message.create({
         data: {
-          id,
           conversationId,
           role: 'assistant',
           content,
@@ -1042,7 +1031,7 @@ export class AiService {
     const { decision } = prepared;
 
     if (prepared.fixedReply) {
-      if (prepared.conversationId) await this.saveAssistantMessage(prepared.conversationId, prepared.replyId, prepared.fixedReply);
+      if (prepared.conversationId) await this.saveAssistantMessage(prepared.conversationId, prepared.fixedReply);
       return {
         reply: prepared.fixedReply,
         conversationId: prepared.conversationId,
@@ -1063,7 +1052,7 @@ export class AiService {
     const reply = sanitizeAnswer(stripPreamble(result.content), prepared.userText).content;
 
     if (prepared.conversationId) {
-      await this.saveAssistantMessage(prepared.conversationId, prepared.replyId, reply, result);
+      await this.saveAssistantMessage(prepared.conversationId, reply, result);
     }
 
     // The model and routing details stay server-side (llm_request_logs)
@@ -1110,7 +1099,7 @@ export class AiService {
     if (prepared.fixedReply) {
       yield { type: 'meta', attempt: 1, notice: decision.notice };
       yield { type: 'chunk', content: prepared.fixedReply };
-      if (prepared.conversationId) await this.saveAssistantMessage(prepared.conversationId, prepared.replyId, prepared.fixedReply);
+      if (prepared.conversationId) await this.saveAssistantMessage(prepared.conversationId, prepared.fixedReply);
       const title = await prepared.titlePromise;
       if (title && !signal?.aborted) yield { type: 'title', title };
       return;
@@ -1183,7 +1172,7 @@ export class AiService {
       this.countSearchIfUsed(prepared, result, sources.length > 0);
       if (prepared.conversationId && shown) {
         // Search answers may carry 【source】 markers; the sources are stored separately
-        await this.saveAssistantMessage(prepared.conversationId, prepared.replyId, shown.replace(/【[^】]*】/g, ''), result, sources);
+        await this.saveAssistantMessage(prepared.conversationId, shown.replace(/【[^】]*】/g, ''), result, sources);
       }
       if (result.finishReason === 'length' && !result.aborted && !leaked) yield { type: 'truncated' };
     }
