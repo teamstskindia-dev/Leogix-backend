@@ -2,6 +2,7 @@ import { HttpException, HttpStatus, Inject, Injectable, Logger, ServiceUnavailab
 import { OpenRouterClient } from '../llm/openrouter.client.js';
 import { OPENROUTER_SETTINGS, type OpenRouterSettings } from '../llm/openrouter.settings.js';
 import { ROUTING_CONFIG, type RoutingConfig } from '../llm/config/routing.config.js';
+import { BILLING_HINT, isBillingError } from '../llm/billing.js';
 import type { UserTier } from '../llm/llm.types.js';
 import {
   affordableVideoModels,
@@ -62,6 +63,18 @@ export class VideoBlockedError extends HttpException {
   }
 }
 
+/** No video could be made; `detail` keeps the provider's reason for the admin log. */
+export class VideoFailedError extends ServiceUnavailableException {
+  constructor(
+    message: string,
+    readonly detail?: string,
+    // The key's limit / credits ran out: every other model would fail the same way
+    readonly billing = false,
+  ) {
+    super(message);
+  }
+}
+
 const HINGLISH = /\b(?:banao|bana do|banade|mujhe|mera|meri|ek|ki|ka|ke|hai|karo|chahiye|aur|wala|wali)\b/i;
 const pickLanguage = (text: string, en: string, hinglish: string, hindi: string) =>
   /[ऀ-ॿ]/.test(text) ? hindi : HINGLISH.test(text) ? hinglish : en;
@@ -111,6 +124,16 @@ export function failedVideoReply(userText: string): string {
     "Sorry, the video couldn't be created this time. It wasn't counted against your daily limit; please try again.",
     'Maaf kijiye, is baar video nahi ban paaya. Ye aapki daily limit mein nahi gina gaya; dobara try karo.',
     'माफ़ कीजिए, इस बार वीडियो नहीं बन पाया। यह आपकी रोज़ की सीमा में नहीं गिना गया; फिर से कोशिश कीजिए।',
+  );
+}
+
+/** A clip still unfinished long after it started: the job was lost (e.g. a server restart). */
+export function lostVideoReply(pendingText: string): string {
+  return pickLanguage(
+    pendingText,
+    "Sorry, this video couldn't be finished. Please ask again to create it.",
+    'Maaf kijiye, ye video poora nahi ban paaya. Dobara bolo, main phir se bana dunga.',
+    'माफ़ कीजिए, यह वीडियो पूरा नहीं बन पाया। फिर से कहिए, मैं दोबारा बना दूँगा।',
   );
 }
 
@@ -221,7 +244,12 @@ export class VideoGenerationService {
       const asked = Number(json.seconds);
       const plan: VideoPlan = {
         aspectRatio: options.aspectRatio ?? VIDEO_ASPECT_RATIOS.find((r) => r === json.aspect_ratio) ?? fallback.aspectRatio,
-        seconds: Number.isFinite(asked) && asked >= 1 ? Math.min(Math.round(asked), gif ? MAX_GIF_SECONDS : Infinity, maxVideoSeconds(tier)) : seconds,
+        // A length the user wrote ("10 second") is used as is; the planner only fills in when they
+        // gave none in words (e.g. "same one but longer" after a chat), otherwise 5
+        seconds:
+          guessVideoSeconds(text) === undefined && Number.isFinite(asked) && asked >= 1
+            ? Math.min(Math.round(asked), gif ? MAX_GIF_SECONDS : Infinity, maxVideoSeconds(tier))
+            : seconds,
         audio: !gif && (json.audio === true || audio),
         prompt: typeof json.prompt === 'string' && json.prompt.trim() ? json.prompt.trim().slice(0, 3000) : fallback.prompt,
         reply: typeof json.reply === 'string' && json.reply.trim() ? json.reply.trim().slice(0, 300) : fallback.reply,
@@ -248,7 +276,13 @@ export class VideoGenerationService {
     const ranked = [...preferred, ...affordable].filter((m) => affordable.some((a) => a.id === m.id));
     const chosen = plan.modelId ? findVideoModel(plan.modelId) : undefined;
     const ordered = [...(chosen && affordable.some((m) => m.id === chosen.id) ? [chosen] : []), ...ranked];
-    return ordered.filter((m, i) => ordered.findIndex((o) => o.id === m.id) === i).slice(0, MAX_ATTEMPTS);
+    const unique = ordered.filter((m, i) => ordered.findIndex((o) => o.id === m.id) === i);
+    // The length asked for, exactly: models that can make it go first (Veo only makes 4, 6 or 8
+    // seconds). With sound wanted, the model that makes sound stays first.
+    const wanted = Math.min(plan.seconds, maxVideoSeconds(tier));
+    const exact = (m: VideoModel) => m.durations.includes(wanted);
+    const byLength = plan.audio ? unique : [...unique.filter(exact), ...unique.filter((m) => !exact(m))];
+    return byLength.slice(0, MAX_ATTEMPTS);
   }
 
   /** Makes the clip with the chosen model, trying one backup when a model fails. */
@@ -266,11 +300,14 @@ export class VideoGenerationService {
         return { ...video, model, seconds, latencyMs: Date.now() - startedAt, fallbackCount: i };
       } catch (err) {
         if (err instanceof VideoBlockedError) throw err;
+        if (err instanceof VideoFailedError && err.billing) throw err;
         lastError = err as Error;
         this.logger.warn(`Video model ${model.id} failed: ${lastError.message}${i + 1 < models.length ? '; trying the backup' : ''}`);
       }
     }
-    throw lastError instanceof HttpException ? lastError : new ServiceUnavailableException('Could not create the video right now. Please try again.');
+    if (lastError instanceof HttpException) throw lastError;
+    // The provider's reason goes to the admin log; the user gets a plain message
+    throw new VideoFailedError('Could not create the video right now. Please try again.', lastError.message.slice(0, 300));
   }
 
   private headers() {
@@ -287,9 +324,9 @@ export class VideoGenerationService {
     if (/safety|moderation|content polic|inappropriate|violat|nsfw|prohibited|copyright|trademark|celebrit|public figure/i.test(message)) {
       return new VideoBlockedError(undefined, `${model.id}: ${message}`.slice(0, 300));
     }
-    if (status === 401 || status === 402) {
-      this.logger.error(`OpenRouter auth/billing error on videos: ${message}`);
-      return new ServiceUnavailableException('Video creation is temporarily unavailable.');
+    if (isBillingError(status, message)) {
+      this.logger.error(`${BILLING_HINT} (videos): ${message}`);
+      return new VideoFailedError('Video creation is temporarily unavailable.', `${model.id}: ${message}`.slice(0, 300), true);
     }
     return new Error(message.slice(0, 300));
   }

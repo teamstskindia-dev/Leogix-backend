@@ -1,6 +1,7 @@
 import { Injectable, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service.js';
 import { DEFAULT_MODEL } from '../ai/models.js';
+import { lostVideoReply } from '../videos/video-generation.service.js';
 import { CreateConversationDto, UpdateConversationDto } from './dto/conversation.dto.js';
 
 const SEARCH_LIMIT = 30;
@@ -118,10 +119,11 @@ export class ChatService {
     const now = Date.now();
     return {
       ...conversation,
-      messages: conversation.messages.map(({ model, ...m }) => ({
-        ...m,
-        ...(model === 'video' && !m.attachments.length && now - m.createdAt.getTime() < VIDEO_PENDING_MS ? { videoPending: true } : {}),
-      })),
+      messages: conversation.messages.map(({ model, ...m }) => {
+        if (model !== 'video' || m.attachments.length) return m;
+        // Still being made, or lost (the server restarted mid-clip): then say so instead of "being made"
+        return now - m.createdAt.getTime() < VIDEO_PENDING_MS ? { ...m, videoPending: true } : { ...m, content: lostVideoReply(m.content) };
+      }),
     };
   }
 

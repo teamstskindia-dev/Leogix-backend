@@ -2,6 +2,7 @@ import { HttpException, HttpStatus, Inject, Injectable, Logger, ServiceUnavailab
 import { OpenRouterClient } from '../llm/openrouter.client.js';
 import { OPENROUTER_SETTINGS, type OpenRouterSettings } from '../llm/openrouter.settings.js';
 import { ROUTING_CONFIG, type RoutingConfig } from '../llm/config/routing.config.js';
+import { BILLING_HINT, isBillingError } from '../llm/billing.js';
 import type { UserTier } from '../llm/llm.types.js';
 import {
   affordableImageModels,
@@ -272,7 +273,8 @@ export class ImageGenerationService {
         const image = await this.callModel(model, plan, references, signal);
         return { ...image, model, latencyMs: Date.now() - startedAt, fallbackCount: i };
       } catch (err) {
-        if (err instanceof ImageBlockedError || signal?.aborted) throw err;
+        // Content refusals and a used-up key fail the same way on every model: no backups
+        if (err instanceof ImageBlockedError || err instanceof ServiceUnavailableException || signal?.aborted) throw err;
         lastError = err as Error;
         this.logger.warn(`Image model ${model.id} failed: ${lastError.message}${i + 1 < models.length ? '; trying the backup' : ''}`);
       }
@@ -311,8 +313,9 @@ export class ImageGenerationService {
       if (/safety|moderation|content polic|inappropriate|violat|nsfw|prohibited|copyright|trademark/i.test(message)) {
         throw new ImageBlockedError(undefined, `${model.id}: ${message}`.slice(0, 300));
       }
-      if (res.status === 401 || res.status === 402) {
-        this.logger.error(`OpenRouter auth/billing error on images: ${message}`);
+      // (a 403 "Key limit exceeded" too: every backup model would fail the same way)
+      if (isBillingError(res.status, message)) {
+        this.logger.error(`${BILLING_HINT} (images): ${message}`);
         throw new ServiceUnavailableException('Image creation is temporarily unavailable.');
       }
       throw new Error(message.slice(0, 300));
