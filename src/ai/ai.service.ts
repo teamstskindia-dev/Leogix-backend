@@ -136,8 +136,16 @@ Make it a strong prompt:
 - Add what a great result for this kind of task needs, as instructions rather than facts: the right format and parts (an application or email gets a subject line, greeting, short body and sign-off; code gets an explanation and an example; a comparison gets a table), the tone (formal, friendly, simple) and a sensible length.
 - Fix spelling and grammar. Remove repetition and filler from voice typing.
 - If the draft is unclear, repeated or garbled (often from voice typing), work out the most likely intent and write a clear request for it. Never return the draft unchanged.
-- Keep the user's language and script: Hinglish stays Hinglish in English letters, English stays English.
-- 2 to 6 short sentences or a short structured block. No answer to the prompt itself.
+- Keep the user's language and script: Hinglish stays Hinglish in English letters, English stays English. A draft with Hindi words in English letters ("yeh", "kya", "mujhe", "batao", "hai") is Hinglish, even if most words are English.
+
+Greetings and small talk ("hey whatsup", "hi", "hello bro", "kaise ho", "good morning"): just rewrite it as one simple, polite, well-written line in the same language, e.g. "Hey whatsup" → "Hello! How are you doing today?", "kaise ho bhai" → "Namaste! Aap kaise hain?". Don't turn it into a task, guide or list.
+
+Short or vague drafts (a topic or a few words: "WhatsApp", "diwali", "python sikhna", "Hey, yeh WhatsApp"):
+- Never say the request is unclear and never ask the assistant to ask the user questions. Decide the most useful request a person typing that would want (usually a clear, practical guide or explanation of that topic) and write it out in full.
+- Make it rich, like a prompt expert would: the task in the first line, then "Include:" with 3 to 6 specific points worth covering for that topic, then the format and tone (headings or bullet points, simple language, an example or tips where useful).
+- A long, detailed draft keeps its own task and just gets clearer; don't pad it.
+
+Length: a short structured block of about 50 to 120 words (a long draft may need more to keep every detail). No answer to the prompt itself.
 
 Examples
 Draft: Mujhe ek application likh kar do jo ki mujhe likhni hai, kyunki main aaj office se half day le raha hoon. Half day lene ka reason hai ki mere ko kahin jaana hai. 3:00 baje ke aaspass mujhe jaana hai. Mera naam Vizit hai. Company name hai TSK India Technology.
@@ -148,6 +156,27 @@ Improved: React mein useEffect hook kya hota hai aur kab use karte hain? Simple 
 
 Draft: Yeh current affairs pe aaj ki date to current affairs pe.
 Improved: Aaj ki date ke important current affairs batao: India aur duniya ki top khabrein, har ek 1-2 line mein, short points mein.
+
+Draft: hey whatsup
+Improved: Hello! How are you doing today?
+
+Draft: Hey, yeh WhatsApp.
+Improved: WhatsApp ke baare mein mujhe ek simple aur practical guide do.
+Include:
+- WhatsApp ke main features (chat, status, calls, groups, communities, channels)
+- Privacy aur security settings kaise set karein (last seen, profile photo, two-step verification)
+- Chat backup aur naye phone mein restore kaise karein
+- Kuch kaam ke tips aur tricks jo zyada log nahi jaante
+Har point ko short bullets mein, aasaan Hinglish mein samjhao.
+
+Draft: diwali
+Improved: Give me an interesting overview of Diwali.
+Include:
+- Why Diwali is celebrated (Lord Ram's return to Ayodhya and the other legends)
+- The five days of the festival, from Dhanteras to Bhai Dooj, and what each day means
+- How the puja is done and the main traditions (diyas, rangoli, sweets)
+- Tips for a safe, eco-friendly Diwali
+Use headings and short bullet points in simple English.
 
 Draft: compare iphone 16 and pixel 9
 Improved: Compare the iPhone 16 and Pixel 9 across camera, battery, performance, software updates and price, in a table, then tell me which is better for which kind of user.
@@ -204,6 +233,8 @@ export interface PreparedImage {
   replyId: string;
   titlePromise?: Promise<string | undefined>;
   quotaSubject: QuotaSubject;
+  // Today's image counter this picture was taken from (given back if none is made)
+  mediaKey: string;
 }
 
 /** Either a text answer or a picture. */
@@ -224,6 +255,8 @@ export interface PreparedVideo {
   replyId: string;
   titlePromise?: Promise<string | undefined>;
   quotaSubject: QuotaSubject;
+  // Today's video counter this clip was taken from (given back if none is made)
+  mediaKey: string;
 }
 
 export type Prepared = PreparedChat | PreparedImage | PreparedVideo;
@@ -707,12 +740,26 @@ export class AiService {
     const requestId = randomUUID();
     const userTier = userTierOf(user);
     const quotaSubject: QuotaSubject = { tier: userTier, userId: user?.id, ip: clientIp, unlimited: isUnlimitedUser(user) };
-    // Videos are saved to the user's account, so guests are asked to log in (checkVideo says so)
-    await this.quota.checkVideo(quotaSubject);
-    if (!user) throw new ForbiddenException('Log in to create videos with Leo.');
-    if (!this.videos.isConfigured()) throw new ServiceUnavailableException('Video creation is not available right now.');
-    await this.quota.check(quotaSubject);
+    if (user && !this.videos.isConfigured()) throw new ServiceUnavailableException('Video creation is not available right now.');
+    // Taken from today's allowance now (atomically), so several sent at once can't all pass;
+    // guests are asked to log in, as videos are saved to the account
+    const mediaKey = await this.quota.reserveMedia(quotaSubject, 'video');
+    try {
+      if (!user) throw new ForbiddenException('Log in to create videos with Leo.');
+      await this.quota.check(quotaSubject);
+      return await this.prepareVideoTurn(dto, user, request, { requestId, userTier, quotaSubject, mediaKey });
+    } catch (err) {
+      await this.quota.releaseMedia(mediaKey).catch(() => undefined);
+      throw err;
+    }
+  }
 
+  private async prepareVideoTurn(
+    dto: ChatRequestDto,
+    user: AuthUser,
+    request: ImageRequest,
+    { requestId, userTier, quotaSubject, mediaKey }: { requestId: ReturnType<typeof randomUUID>; userTier: UserTier; quotaSubject: QuotaSubject; mediaKey: string },
+  ): Promise<PreparedVideo> {
     const text = (dto.messages?.at(-1)?.content ?? dto.prompt ?? '').trim();
     // The first picture attached now (or the one Leo just made) becomes the first frame
     const files = request.attached.length ? await this.attachments.findOwned(user.id, request.attached) : new Map();
@@ -726,6 +773,7 @@ export class AiService {
       userText: promptText,
       replyId: randomUUID(),
       quotaSubject,
+      mediaKey,
     };
     if (!dto.conversationId) {
       await this.quota.consume(quotaSubject);
@@ -756,12 +804,26 @@ export class AiService {
     const requestId = randomUUID();
     const userTier = userTierOf(user);
     const quotaSubject: QuotaSubject = { tier: userTier, userId: user?.id, ip: clientIp, unlimited: isUnlimitedUser(user) };
-    // Pictures are saved to the user's account, so guests are asked to log in (checkImage says so)
-    await this.quota.checkImage(quotaSubject);
-    if (!user) throw new ForbiddenException('Log in to create images with Leo.');
-    if (!this.images.isConfigured()) throw new ServiceUnavailableException('Image creation is not available right now.');
-    await this.quota.check(quotaSubject);
+    if (user && !this.images.isConfigured()) throw new ServiceUnavailableException('Image creation is not available right now.');
+    // Taken from today's allowance now (atomically), so several sent at once can't all pass;
+    // guests are asked to log in, as pictures are saved to the account
+    const mediaKey = await this.quota.reserveMedia(quotaSubject, 'image');
+    try {
+      if (!user) throw new ForbiddenException('Log in to create images with Leo.');
+      await this.quota.check(quotaSubject);
+      return await this.prepareImageTurn(dto, user, request, { requestId, userTier, quotaSubject, mediaKey });
+    } catch (err) {
+      await this.quota.releaseMedia(mediaKey).catch(() => undefined);
+      throw err;
+    }
+  }
 
+  private async prepareImageTurn(
+    dto: ChatRequestDto,
+    user: AuthUser,
+    request: ImageRequest,
+    { requestId, userTier, quotaSubject, mediaKey }: { requestId: ReturnType<typeof randomUUID>; userTier: UserTier; quotaSubject: QuotaSubject; mediaKey: string },
+  ): Promise<PreparedImage> {
     const text = (dto.messages?.at(-1)?.content ?? dto.prompt ?? '').trim();
     const files = request.attached.length ? await this.attachments.findOwned(user.id, request.attached) : new Map();
     const toEdit = request.previous.length ? request.previous : [...files.values()];
@@ -774,6 +836,7 @@ export class AiService {
       userText: promptText,
       replyId: randomUUID(),
       quotaSubject,
+      mediaKey,
     };
     if (!dto.conversationId) {
       await this.quota.consume(quotaSubject);
@@ -800,7 +863,17 @@ export class AiService {
    * "generating_image" status first, then the picture, then a short line in the user's language.
    */
   async *streamImage(prepared: PreparedImage, signal?: AbortSignal): AsyncGenerator<StreamEvent> {
-    const { track, quotaSubject } = prepared;
+    // The picture was counted when the request came in: given back unless one is made
+    const made = { kept: false };
+    try {
+      yield* this.makeImage(prepared, made, signal);
+    } finally {
+      if (!made.kept) await this.quota.releaseMedia(prepared.mediaKey).catch(() => undefined);
+    }
+  }
+
+  private async *makeImage(prepared: PreparedImage, made: { kept: boolean }, signal?: AbortSignal): AsyncGenerator<StreamEvent> {
+    const { track } = prepared;
     const { userId, references } = prepared.image;
     const startedAt = Date.now();
     yield { type: 'status', status: 'generating_image' };
@@ -821,7 +894,7 @@ export class AiService {
         const image = await this.images.generate(plan, track.userTier, references, signal);
         created = await this.attachments.createGenerated(userId, image.data, image.mediaType, `leo-${plan.style}-${new Date().toISOString().slice(0, 10)}`, plan.prompt);
         model = image.model.id;
-        await this.quota.consumeImage(quotaSubject);
+        made.kept = true;
         this.tracker.recordImage(track, {
           ...usage,
           finalModel: image.model.id,
@@ -866,7 +939,18 @@ export class AiService {
    * being made). While the user waits, a "generating_video" status is repeated every few seconds.
    */
   async *streamVideo(prepared: PreparedVideo, signal?: AbortSignal): AsyncGenerator<StreamEvent> {
-    const { track, quotaSubject } = prepared;
+    // The clip was counted when the request came in: given back unless it is started (the job
+    // itself gives it back if the clip then fails)
+    const started = { kept: false };
+    try {
+      yield* this.makeVideo(prepared, started, signal);
+    } finally {
+      if (!started.kept) await this.quota.releaseMedia(prepared.mediaKey).catch(() => undefined);
+    }
+  }
+
+  private async *makeVideo(prepared: PreparedVideo, started: { kept: boolean }, signal?: AbortSignal): AsyncGenerator<StreamEvent> {
+    const { track, mediaKey } = prepared;
     const { userId, image } = prepared.video;
     const startedAt = Date.now();
     yield { type: 'status', status: 'generating_video' };
@@ -887,8 +971,8 @@ export class AiService {
     const gif = !!prepared.video.options?.gif;
     const label = videoProgressLabel(plan, !!image, gif);
     yield { type: 'status', status: 'generating_video', label };
-    // Counted now so several videos can't be started at once; given back if it fails
-    await this.quota.consumeVideo(quotaSubject);
+    // From here the job owns the counted clip: it gives it back if the clip fails
+    started.kept = true;
     // Saved first, so a chat reopened before the clip is ready says it is being made
     const pending = prepared.conversationId
       ? await this.prisma.message
@@ -931,11 +1015,13 @@ export class AiService {
         return { created, reply };
       } catch (err) {
         const blocked = err instanceof VideoBlockedError;
-        const reason = (blocked && err.detail) || (err as Error).message;
+        // The provider's own reason when there is one (e.g. "Key limit exceeded"), not the user message
+        const reason = (err as { detail?: string }).detail || (err as Error).message;
         this.tracker.recordVideo(track, { ...usage, reason: reason.slice(0, 300), latencyMs: Date.now() - startedAt, status: blocked ? 'rejected' : 'failed', errorKind: blocked ? 'blocked' : 'video_failed', fallbackCount: 0 });
-        await this.quota.refundVideo(quotaSubject).catch(() => undefined);
+        await this.quota.releaseMedia(mediaKey).catch(() => undefined);
         const reply = blocked ? blockedVideoReply(prepared.userText) : failedVideoReply(prepared.userText);
-        if (pending) await this.prisma.message.update({ where: { id: pending.id }, data: { content: reply } }).catch(() => undefined);
+        // 'video-failed': no longer shown as "being made" when the chat is reopened
+        if (pending) await this.prisma.message.update({ where: { id: pending.id }, data: { content: reply, model: 'video-failed' } }).catch(() => undefined);
         return { reply };
       }
     })();
@@ -977,6 +1063,11 @@ export class AiService {
 
   async usage(user?: AuthUser, clientIp?: string) {
     return await this.quota.usage({ tier: userTierOf(user), userId: user?.id, ip: clientIp, unlimited: isUnlimitedUser(user) });
+  }
+
+  /** Counts one voice clip or prompt rewrite against today's allowance (throws 429 when used up). */
+  async useHelper(kind: 'voice' | 'enhance', user?: AuthUser, clientIp?: string) {
+    await this.quota.useHelper({ tier: userTierOf(user), userId: user?.id, ip: clientIp, unlimited: isUnlimitedUser(user) }, kind);
   }
 
   /** Saves what the user was shown (after the identity guard); `result` is absent for the fixed reply. */

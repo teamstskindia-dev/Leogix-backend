@@ -88,6 +88,33 @@ const DEFAULT_FILE_PROMPT = 'Please look at the attached file(s) and tell me wha
 @Injectable()
 export class AttachmentsService {
   private readonly logger = new Logger(AttachmentsService.name);
+  // A video player asks for a clip in many byte ranges (play, seek): recent clips are kept in
+  // memory for a few minutes, so each range doesn't download the whole file from storage again
+  private readonly videoCache = new Map<string, { data: Buffer; at: number }>();
+  private static readonly VIDEO_CACHE_MS = 10 * 60_000;
+  private static readonly VIDEO_CACHE_BYTES = 150 * 1024 * 1024;
+
+  private async loadVideo(path: string): Promise<Buffer> {
+    const now = Date.now();
+    const hit = this.videoCache.get(path);
+    if (hit && now - hit.at < AttachmentsService.VIDEO_CACHE_MS) {
+      // Most recently used goes last (Map keeps insertion order)
+      this.videoCache.delete(path);
+      this.videoCache.set(path, { data: hit.data, at: hit.at });
+      return hit.data;
+    }
+    const data = await this.storage.get(path);
+    this.videoCache.set(path, { data, at: now });
+    let total = 0;
+    for (const v of this.videoCache.values()) total += v.data.length;
+    for (const [key, v] of this.videoCache) {
+      if (total <= AttachmentsService.VIDEO_CACHE_BYTES && now - v.at < AttachmentsService.VIDEO_CACHE_MS) break;
+      if (key === path) continue;
+      this.videoCache.delete(key);
+      total -= v.data.length;
+    }
+    return data;
+  }
 
   constructor(
     private readonly prisma: PrismaService,
@@ -224,7 +251,8 @@ export class AttachmentsService {
     const row = await this.prisma.attachment.findFirst({ where: { id, userId } });
     if (!row) throw new NotFoundException('File not found');
     try {
-      return { row, data: await this.storage.get(row.storagePath) };
+      const data = row.mimeType.startsWith('video/') ? await this.loadVideo(row.storagePath) : await this.storage.get(row.storagePath);
+      return { row, data };
     } catch (err) {
       this.logger.warn(`Could not load ${row.storagePath}: ${(err as Error).message}`);
       throw new ServiceUnavailableException('Could not load this file right now.');
@@ -237,6 +265,7 @@ export class AttachmentsService {
     if (!row) throw new NotFoundException('File not found');
     if (row.messageId) throw new BadRequestException('This file was already sent and stays with its message.');
     await this.prisma.attachment.delete({ where: { id } });
+    this.videoCache.delete(row.storagePath);
     await this.storage.remove(row.storagePath);
     return { success: true };
   }

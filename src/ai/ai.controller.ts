@@ -40,7 +40,8 @@ export class AiController {
   @Throttle({ short: { limit: 2, ttl: 1000 }, medium: { limit: 12, ttl: 60_000 }, long: { limit: 120, ttl: 60 * 60_000 } })
   @Post('transcribe')
   @HttpCode(200)
-  async transcribe(@Body() dto: TranscribeDto) {
+  async transcribe(@Body() dto: TranscribeDto, @Req() req: AuthenticatedRequest) {
+    await this.aiService.useHelper('voice', req.user ?? undefined, req.ip);
     return await this.transcriber.transcribe(dto.audio, dto.format);
   }
 
@@ -105,7 +106,8 @@ export class AiController {
   @Throttle({ short: { limit: 2, ttl: 1000 }, medium: { limit: 8, ttl: 60_000 }, long: { limit: 40, ttl: 60 * 60_000 } })
   @Post('enhance')
   @HttpCode(200)
-  async enhance(@Body() dto: EnhancePromptDto) {
+  async enhance(@Body() dto: EnhancePromptDto, @Req() req: AuthenticatedRequest) {
+    await this.aiService.useHelper('enhance', req.user ?? undefined, req.ip);
     return await this.aiService.enhancePrompt(dto.prompt, dto.history, dto.mode);
   }
 
