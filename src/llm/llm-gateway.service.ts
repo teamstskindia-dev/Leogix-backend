@@ -1,3 +1,4 @@
+import { BILLING_HINT, isBillingError } from './billing.js';
 import { Inject, Injectable, Logger } from '@nestjs/common';
 import { isFreeModel, ROUTING_CONFIG, type RoutingConfig } from './config/routing.config.js';
 import { hasFileParts, OpenRouterClient, OpenRouterError, type ChatMessageParam, type ChatParams } from './openrouter.client.js';
@@ -200,6 +201,7 @@ export class LlmGatewayService {
           const err = OpenRouterClient.toError(e, opts.signal);
           lastError = err;
           this.logger.warn(`[${decision.requestId}] ${candidate.model.id} failed: ${err.kind} ${err.message}`);
+          if (isBillingError(err.status, err.message)) this.logger.error(`[${decision.requestId}] ${BILLING_HINT}: ${err.message}`);
           this.noteFailure(candidate, err);
           if (LlmGatewayService.stopsEverything(err)) throw new GenerationError(err, retryCount, i, candidate.model.id);
           if (!err.transient) break; // model unavailable / context too long: go to fallback

@@ -1,15 +1,21 @@
 import { QuotaExceededException, QuotaService } from './quota.service.js';
 
-function makeService(env: Record<string, string> = {}, monthSpend = 0) {
+function makeService(env: Record<string, string> = {}, monthSpend: number | ((args: any) => number) = 0) {
   const counters = new Map<string, number>();
   const prisma = {
     usageCounter: {
       findUnique: vi.fn(async ({ where }: any) => (counters.has(where.key) ? { count: counters.get(where.key) } : null)),
-      upsert: vi.fn(async ({ where }: any) => counters.set(where.key, (counters.get(where.key) ?? 0) + 1)),
+      upsert: vi.fn(async ({ where }: any) => {
+        counters.set(where.key, (counters.get(where.key) ?? 0) + 1);
+        return { key: where.key, count: counters.get(where.key) };
+      }),
+      updateMany: vi.fn(async ({ where }: any) => {
+        if ((counters.get(where.key) ?? 0) > 0) counters.set(where.key, counters.get(where.key)! - 1);
+      }),
       deleteMany: vi.fn(),
     },
     llmRequestLog: {
-      aggregate: vi.fn(async () => ({ _sum: { actualCostUsd: monthSpend } })),
+      aggregate: vi.fn(async (_args: any) => ({ _sum: { actualCostUsd: typeof monthSpend === 'function' ? monthSpend(_args) : monthSpend } })),
     },
   };
   const config = { get: (k: string) => ({ JWT_SECRET: 's'.repeat(40), ...env })[k] };
@@ -98,10 +104,9 @@ describe('unlimited accounts (QUOTA_UNLIMITED_EMAILS)', () => {
       await service.consume(vip);
       expect(await service.canSearch(vip)).toBe(true);
       await service.consumeSearch(vip);
-      await expect(service.checkImage(vip)).resolves.toBeUndefined();
-      await service.consumeImage(vip);
-      await expect(service.checkVideo(vip)).resolves.toBeUndefined();
-      await service.consumeVideo(vip);
+      await expect(service.reserveMedia(vip, 'image')).resolves.toBeTruthy();
+      await expect(service.reserveMedia(vip, 'video')).resolves.toBeTruthy();
+      await expect(service.useHelper(vip, 'voice')).resolves.toBeUndefined();
     }
   });
 
@@ -118,5 +123,64 @@ describe('unlimited accounts (QUOTA_UNLIMITED_EMAILS)', () => {
     const free = { tier: 'free' as const, userId: 'u-free' };
     await service.consume(free);
     await expect(service.check(free)).rejects.toBeInstanceOf(QuotaExceededException);
+  });
+});
+
+describe('image and video allowance (reserveMedia)', () => {
+  const free = { tier: 'free' as const, userId: 'u1' };
+
+  it('requests sent at the same moment cannot all pass the daily limit', async () => {
+    const { service, counters } = makeService({ QUOTA_FREE_DAILY_VIDEOS: '1' });
+    const results = await Promise.allSettled([1, 2, 3].map(() => service.reserveMedia(free, 'video')));
+    expect(results.filter((r) => r.status === 'fulfilled')).toHaveLength(1);
+    const err = (results.find((r) => r.status === 'rejected') as PromiseRejectedResult).reason;
+    expect(err.getResponse()).toMatchObject({ code: 'video_quota_exceeded', limit: 1 });
+    expect(counters.get('video:user:u1:2026-10-10')).toBe(1);
+  });
+
+  it('a clip that fails after midnight is given back to the day it was counted on', async () => {
+    const { service, counters } = makeService({ QUOTA_FREE_DAILY_VIDEOS: '1' });
+    const key = await service.reserveMedia(free, 'video');
+    service.now = () => new Date('2026-10-10T19:00:00Z'); // next day in IST
+    await service.releaseMedia(key);
+    expect(counters.get('video:user:u1:2026-10-10')).toBe(0);
+    await expect(service.reserveMedia(free, 'video')).resolves.toBe('video:user:u1:2026-10-11');
+  });
+
+  it('guests are asked to log in', async () => {
+    const { service } = makeService();
+    const err = await service.reserveMedia(guest, 'image').catch((e) => e);
+    expect(err.getResponse()).toMatchObject({ code: 'image_quota_exceeded', scope: 'guest' });
+    expect(err.getResponse().message).toMatch(/Log in/);
+  });
+
+  it('Pro has a monthly image + video budget, separate from the chat budget', async () => {
+    const spend = (args: any) => (args.where.taskType.in ? 3.5 : 0.2); // media $3.50, chat $0.20
+    const { service } = makeService({ QUOTA_PRO_MONTHLY_MEDIA_BUDGET_USD: '3', QUOTA_PRO_MONTHLY_BUDGET_USD: '5' }, spend);
+    const pro = { tier: 'pro' as const, userId: 'p1' };
+    const err = await service.reserveMedia(pro, 'video').catch((e) => e);
+    expect(err.getResponse()).toMatchObject({ code: 'video_quota_exceeded', resetsAt: '2026-10-31T18:30:00.000Z' });
+    expect(err.getResponse().message).toMatch(/this month/);
+    // Videos don't push the chat onto the standard models
+    expect((await service.check(pro)).routingTier).toBe('pro');
+  });
+
+  it('the month starts at midnight IST, not UTC', () => {
+    const { service } = makeService();
+    service.now = () => new Date('2026-10-31T19:00:00Z'); // 1 Nov 00:30 IST
+    expect(service.monthStart().toISOString()).toBe('2026-10-31T18:30:00.000Z');
+  });
+});
+
+describe('voice typing and prompt improvements (useHelper)', () => {
+  it('have a daily cap, guests the smallest', async () => {
+    const { service } = makeService({ QUOTA_GUEST_DAILY_VOICE: '2' });
+    await service.useHelper(guest, 'voice');
+    await service.useHelper(guest, 'voice');
+    const err = await service.useHelper(guest, 'voice').catch((e) => e);
+    expect(err.getStatus()).toBe(429);
+    expect(err.getResponse()).toMatchObject({ code: 'voice_quota_exceeded', scope: 'guest' });
+    // Another guest (another IP) still has theirs
+    await expect(service.useHelper({ tier: 'guest', ip: '198.51.100.1' }, 'voice')).resolves.toBeUndefined();
   });
 });

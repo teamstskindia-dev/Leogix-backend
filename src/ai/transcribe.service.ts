@@ -1,5 +1,6 @@
 import { BadRequestException, Injectable, Logger, ServiceUnavailableException } from '@nestjs/common';
 import { OpenRouterClient } from '../llm/openrouter.client.js';
+import { BILLING_HINT, isBillingError } from '../llm/billing.js';
 
 // About 75 s of 16 kHz mono 16-bit WAV, base64-encoded
 const MAX_AUDIO_BASE64 = 3_400_000;
@@ -47,7 +48,13 @@ export class TranscribeService {
       });
       return { text: res.content.trim().replace(/^["“]|["”]$/g, '') };
     } catch (err) {
-      this.logger.warn(`Transcription failed: ${(err as Error).message}`);
+      const e = err as { message?: string; status?: number; kind?: string };
+      // The key's limit / credits ran out: the recording was fine, so don't ask them to speak again
+      if (e.kind === 'auth' || isBillingError(e.status, e.message)) {
+        this.logger.error(`Transcription failed (${BILLING_HINT}): ${e.message}`);
+        throw new ServiceUnavailableException('Voice typing is temporarily unavailable. Please type your message for now.');
+      }
+      this.logger.warn(`Transcription failed: ${e.message}`);
       throw new ServiceUnavailableException("Couldn't catch that. Please try again.");
     }
   }

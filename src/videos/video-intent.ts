@@ -62,10 +62,25 @@ export function guessVideoAspect(text: string): VideoAspectRatio {
   return '16:9';
 }
 
-/** Length asked for in seconds ("10 second", "8 sec ka", "15s"), if any. */
+// Numbers said in words: English and Hindi / Hinglish
+const NUMBER_WORDS: Record<string, number> = {
+  one: 1, two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8, nine: 9, ten: 10,
+  eleven: 11, twelve: 12, fifteen: 15, twenty: 20,
+  ek: 1, teen: 3, char: 4, chaar: 4, panch: 5, paanch: 5, chhe: 6, chhah: 6, saat: 7, aath: 8, nau: 9, das: 10, dus: 10,
+  pandrah: 15, pandra: 15, bees: 20,
+  'एक': 1, 'दो': 2, 'तीन': 3, 'चार': 4, 'पांच': 5, 'पाँच': 5, 'छह': 6, 'सात': 7, 'आठ': 8, 'नौ': 9, 'दस': 10,
+};
+const SECONDS_WORD = String.raw`(?:s|sec|secs|second|seconds|seconds?\s*ka|sec\s*ka)\b`;
+
+/** Length asked for in seconds ("10 second", "8 sec ka", "15s", "das second", "10 सेकंड"), if any. */
 export function guessVideoSeconds(text: string): number | undefined {
-  const m = /\b(\d{1,2})\s*(?:-|\s)?(?:s|sec|secs|second|seconds|seconds?\s*ka|sec\s*ka)\b/i.exec(text);
+  const m = new RegExp(String.raw`\b(\d{1,2})\s*(?:-|\s)?${SECONDS_WORD}`, 'i').exec(text);
   if (m) return Number(m[1]);
+  // ("do" = 2 is left out: "video bana do" would read as a length)
+  const w = new RegExp(String.raw`\b(${Object.keys(NUMBER_WORDS).filter((k) => /^[a-z]+$/.test(k)).join('|')})[\s-]+${SECONDS_WORD}`, 'i').exec(text);
+  if (w) return NUMBER_WORDS[w[1].toLowerCase()];
+  const hindi = /(\d{1,2}|एक|दो|तीन|चार|पांच|पाँच|छह|सात|आठ|नौ|दस)\s*(?:सेकंड|सेकेंड|सेकण्ड)/.exec(text);
+  if (hindi) return /^\d+$/.test(hindi[1]) ? Number(hindi[1]) : NUMBER_WORDS[hindi[1]];
   if (/\b(?:1|one|ek)\s*(?:min|minute)\b/i.test(text)) return 60;
   return undefined;
 }

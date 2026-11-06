@@ -17,7 +17,10 @@ export interface QuotaConfig {
   dailySearches: Record<UserTier, number>; // live web searches per day (about $0.001 each with Parallel fast); 0 = none
   dailyImages: Record<UserTier, number>; // generated images per day (about $0.01-0.05 each); 0 = none
   dailyVideos: Record<UserTier, number>; // generated video clips per day (about $0.15-0.60 each); 0 = none
-  proMonthlyBudgetUsd: number; // 0 = unlimited
+  dailyVoice: Record<UserTier, number>; // voice-typing clips per day; 0 = unlimited
+  dailyEnhance: Record<UserTier, number>; // prompt rewrites per day; 0 = unlimited
+  proMonthlyBudgetUsd: number; // chat spend; 0 = unlimited
+  proMonthlyMediaBudgetUsd: number; // image + video spend; 0 = unlimited
   timeZone: string;
 }
 
@@ -36,6 +39,10 @@ export class QuotaExceededException extends HttpException {
     super({ statusCode: 429, code: 'quota_exceeded', scope: tier, limit, resetsAt, message }, HttpStatus.TOO_MANY_REQUESTS);
   }
 }
+
+type CounterKind = 'message' | 'search' | 'image' | 'video' | 'voice' | 'enhance';
+export type MediaKind = 'image' | 'video';
+const MEDIA_TASKS = ['image_generation', 'video_generation'];
 
 function num(value: string | undefined, fallback: number) {
   const n = value === undefined || value === '' ? NaN : Number(value);
@@ -66,7 +73,20 @@ export function loadQuotaConfig(get: (key: string) => string | undefined): Quota
       free: num(get('QUOTA_FREE_DAILY_VIDEOS'), 1),
       pro: num(get('QUOTA_PRO_DAILY_VIDEOS'), 10),
     },
+    // Small helper calls, but open to guests: a daily cap keeps a script from running up the bill
+    dailyVoice: {
+      guest: num(get('QUOTA_GUEST_DAILY_VOICE'), 20),
+      free: num(get('QUOTA_FREE_DAILY_VOICE'), 100),
+      pro: num(get('QUOTA_PRO_DAILY_VOICE'), 300),
+    },
+    dailyEnhance: {
+      guest: num(get('QUOTA_GUEST_DAILY_ENHANCE'), 10),
+      free: num(get('QUOTA_FREE_DAILY_ENHANCE'), 50),
+      pro: num(get('QUOTA_PRO_DAILY_ENHANCE'), 200),
+    },
     proMonthlyBudgetUsd: num(get('QUOTA_PRO_MONTHLY_BUDGET_USD'), 5),
+    // Videos cost up to $0.80 each: without a monthly cap, 10 a day would far exceed the plan price
+    proMonthlyMediaBudgetUsd: num(get('QUOTA_PRO_MONTHLY_MEDIA_BUDGET_USD'), 3),
     timeZone: get('QUOTA_TIMEZONE') || 'Asia/Kolkata',
   };
 }
@@ -112,7 +132,7 @@ export class QuotaService {
   }
 
   /** Guests are keyed by a salted hash of their IP: raw IPs are never stored. */
-  private counterKey(subject: QuotaSubject, kind: 'message' | 'search' | 'image' | 'video' = 'message') {
+  private counterKey(subject: QuotaSubject, kind: CounterKind = 'message') {
     const who = subject.userId
       ? `user:${subject.userId}`
       : `guest:${createHash('sha256').update(`${this.ipSalt}:${subject.ip ?? 'unknown'}`).digest('hex').slice(0, 32)}`;
@@ -123,16 +143,53 @@ export class QuotaService {
     return this.config.dailyMessages[subject.tier];
   }
 
-  private async todayCount(subject: QuotaSubject) {
-    const row = await this.prisma.usageCounter.findUnique({ where: { key: this.counterKey(subject) } });
+  private async countToday(subject: QuotaSubject, kind: CounterKind) {
+    const row = await this.prisma.usageCounter.findUnique({ where: { key: this.counterKey(subject, kind) } });
     return row?.count ?? 0;
   }
 
-  private async monthSpendUsd(userId: string) {
-    const now = this.now();
-    const monthStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
+  private async todayCount(subject: QuotaSubject) {
+    return await this.countToday(subject, 'message');
+  }
+
+  /** How far the quota time zone is ahead of UTC at this instant, in ms. */
+  private zoneOffsetMs(date: Date) {
+    const parts = Object.fromEntries(
+      new Intl.DateTimeFormat('en-US', {
+        timeZone: this.config.timeZone,
+        hourCycle: 'h23',
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+        hour: '2-digit',
+        minute: '2-digit',
+        second: '2-digit',
+      })
+        .formatToParts(date)
+        .map((p) => [p.type, p.value]),
+    );
+    const local = Date.UTC(+parts.year, +parts.month - 1, +parts.day, +parts.hour, +parts.minute, +parts.second);
+    return local - Math.floor(date.getTime() / 1000) * 1000;
+  }
+
+  /** Midnight on the 1st of this month (or a later one) in the quota time zone, not UTC. */
+  monthStart(date = this.now(), monthsAhead = 0) {
+    const [y, m] = this.dayStamp(date).split('-').map(Number);
+    const wall = Date.UTC(y, m - 1 + monthsAhead, 1);
+    let t = wall - this.zoneOffsetMs(new Date(wall));
+    t = wall - this.zoneOffsetMs(new Date(t)); // daylight-saving zones: the offset at that moment
+    return new Date(t);
+  }
+
+  /** This month's spend: chat only, or images and videos only (each has its own budget). */
+  private async monthSpendUsd(userId: string, what: 'chat' | 'media' = 'chat') {
     const agg = await this.prisma.llmRequestLog.aggregate({
-      where: { userId, createdAt: { gte: monthStart }, status: { in: ['success', 'aborted'] } },
+      where: {
+        userId,
+        createdAt: { gte: this.monthStart() },
+        status: { in: ['success', 'aborted'] },
+        taskType: what === 'media' ? { in: MEDIA_TASKS } : { notIn: MEDIA_TASKS },
+      },
       _sum: { actualCostUsd: true },
     });
     return agg._sum.actualCostUsd ?? 0;
@@ -175,68 +232,89 @@ export class QuotaService {
     await this.prisma.usageCounter.upsert({ where: { key }, create: { key, count: 1 }, update: { count: { increment: 1 } } });
   }
 
-  private async imagesToday(subject: QuotaSubject) {
-    const row = await this.prisma.usageCounter.findUnique({ where: { key: this.counterKey(subject, 'image') } });
-    return row?.count ?? 0;
+  /** Adds one to a counter and returns the new count (one atomic database update). */
+  private async increment(key: string) {
+    const row = await this.prisma.usageCounter.upsert({ where: { key }, create: { key, count: 1 }, update: { count: { increment: 1 } } });
+    return row.count;
   }
 
-  /** Throws when this user can't create another image today (guests can't create images at all). */
-  async checkImage(subject: QuotaSubject): Promise<void> {
-    if (subject.unlimited) return;
-    const limit = this.config.dailyImages[subject.tier];
-    if (limit > 0 && (await this.imagesToday(subject)) < limit) return;
-    const message =
-      limit <= 0
+  private async decrement(key: string) {
+    await this.prisma.usageCounter.updateMany({ where: { key, count: { gt: 0 } }, data: { count: { decrement: 1 } } });
+  }
+
+  private mediaError(subject: QuotaSubject, kind: MediaKind, limit: number, monthly = false) {
+    const message = monthly
+      ? "You've used this month's image and video allowance. It renews on the 1st."
+      : limit <= 0
         ? subject.tier === 'guest'
-          ? 'Log in to create images with Leo.'
-          : "Image creation isn't included in your plan."
-        : `You've created all ${limit} images for today. Your limit resets at midnight.`;
-    throw new HttpException(
-      { statusCode: 429, code: 'image_quota_exceeded', scope: subject.tier, limit, resetsAt: this.nextResetIso(), message },
-      HttpStatus.TOO_MANY_REQUESTS,
-    );
-  }
-
-  /** Counts one image, once it was actually created (failed generations are not billed or counted). */
-  async consumeImage(subject: QuotaSubject): Promise<void> {
-    const key = this.counterKey(subject, 'image');
-    await this.prisma.usageCounter.upsert({ where: { key }, create: { key, count: 1 }, update: { count: { increment: 1 } } });
-  }
-
-  private async videosToday(subject: QuotaSubject) {
-    const row = await this.prisma.usageCounter.findUnique({ where: { key: this.counterKey(subject, 'video') } });
-    return row?.count ?? 0;
-  }
-
-  /** Throws when this user can't create another video today (guests can't create videos at all). */
-  async checkVideo(subject: QuotaSubject): Promise<void> {
-    if (subject.unlimited) return;
-    const limit = this.config.dailyVideos[subject.tier];
-    if (limit > 0 && (await this.videosToday(subject)) < limit) return;
-    const message =
-      limit <= 0
-        ? subject.tier === 'guest'
-          ? 'Log in to create videos with Leo.'
-          : "Video creation isn't included in your plan."
-        : `You've created ${limit === 1 ? 'your video' : `all ${limit} videos`} for today. Your limit resets at midnight.`;
-    throw new HttpException(
-      { statusCode: 429, code: 'video_quota_exceeded', scope: subject.tier, limit, resetsAt: this.nextResetIso(), message },
+          ? `Log in to create ${kind}s with Leo.`
+          : `${kind === 'image' ? 'Image' : 'Video'} creation isn't included in your plan.`
+        : kind === 'video'
+          ? `You've created ${limit === 1 ? 'your video' : `all ${limit} videos`} for today. Your limit resets at midnight.`
+          : `You've created all ${limit} images for today. Your limit resets at midnight.`;
+    const resetsAt = monthly ? this.monthStart(this.now(), 1).toISOString() : this.nextResetIso();
+    return new HttpException(
+      { statusCode: 429, code: `${kind}_quota_exceeded`, scope: subject.tier, limit, resetsAt, message },
       HttpStatus.TOO_MANY_REQUESTS,
     );
   }
 
   /**
-   * Counts one video when it starts (a clip takes minutes, so counting at the end would let
-   * several start at once); a video that fails is given back with refundVideo.
+   * Takes one image or video from today's allowance before it is made, or throws (429). The
+   * counter goes up first and back down if that went over the limit, so requests sent at the
+   * same moment can't all pass a "still below the limit" check. Give it back with releaseMedia
+   * when nothing is made. Returns the counter's key, so a clip that fails after midnight is
+   * given back to the day it was counted on.
    */
-  async consumeVideo(subject: QuotaSubject): Promise<void> {
-    const key = this.counterKey(subject, 'video');
-    await this.prisma.usageCounter.upsert({ where: { key }, create: { key, count: 1 }, update: { count: { increment: 1 } } });
+  async reserveMedia(subject: QuotaSubject, kind: MediaKind): Promise<string> {
+    const key = this.counterKey(subject, kind);
+    // Unlimited accounts are still counted (the usage view shows them), never stopped
+    if (subject.unlimited) {
+      await this.increment(key);
+      return key;
+    }
+    const limit = kind === 'image' ? this.config.dailyImages[subject.tier] : this.config.dailyVideos[subject.tier];
+    if (limit <= 0) throw this.mediaError(subject, kind, limit);
+    if (subject.tier === 'pro' && subject.userId && this.config.proMonthlyMediaBudgetUsd > 0) {
+      if ((await this.monthSpendUsd(subject.userId, 'media')) >= this.config.proMonthlyMediaBudgetUsd) {
+        throw this.mediaError(subject, kind, limit, true);
+      }
+    }
+    if ((await this.increment(key)) > limit) {
+      await this.decrement(key);
+      throw this.mediaError(subject, kind, limit);
+    }
+    return key;
   }
 
-  async refundVideo(subject: QuotaSubject): Promise<void> {
-    const key = this.counterKey(subject, 'video');
-    await this.prisma.usageCounter.updateMany({ where: { key, count: { gt: 0 } }, data: { count: { decrement: 1 } } });
+  /** Gives back a reserved image or video (it failed, was refused or never started). */
+  async releaseMedia(key: string | undefined): Promise<void> {
+    if (key) await this.decrement(key);
+  }
+
+  /**
+   * Counts one voice clip or prompt rewrite, or throws (429) when today's are used up. They
+   * are cheap, but open to guests, so a daily cap stops a script from calling them all day.
+   */
+  async useHelper(subject: QuotaSubject, kind: 'voice' | 'enhance'): Promise<void> {
+    if (subject.unlimited) return;
+    const limit = (kind === 'voice' ? this.config.dailyVoice : this.config.dailyEnhance)[subject.tier];
+    if (limit <= 0) return;
+    const key = this.counterKey(subject, kind);
+    if ((await this.increment(key)) <= limit) return;
+    await this.decrement(key);
+    const message =
+      kind === 'voice'
+        ? subject.tier === 'guest'
+          ? "You've used today's voice typing. Log in to keep using it, or type your message."
+          : "You've used today's voice typing. Please type your message; it resets at midnight."
+        : subject.tier === 'guest'
+          ? "You've used today's prompt improvements. Log in to keep using them."
+          : "You've used today's prompt improvements. They reset at midnight.";
+    throw new HttpException(
+      { statusCode: 429, code: `${kind}_quota_exceeded`, scope: subject.tier, limit, resetsAt: this.nextResetIso(), message },
+      HttpStatus.TOO_MANY_REQUESTS,
+    );
   }
 
   /** Counts one message. Called after routing succeeded, right before generation. */
@@ -268,8 +346,8 @@ export class QuotaService {
         tier: subject.tier,
         unlimited: true,
         daily: { used: await this.todayCount(subject), limit: null, remaining: null },
-        images: { used: await this.imagesToday(subject), limit: 0, remaining: 0 },
-        videos: { used: await this.videosToday(subject), limit: 0, remaining: 0 },
+        images: { used: await this.countToday(subject, 'image'), limit: 0, remaining: 0 },
+        videos: { used: await this.countToday(subject, 'video'), limit: 0, remaining: 0 },
         resetsAt: this.nextResetIso(),
         monthly: undefined,
       };
@@ -281,9 +359,9 @@ export class QuotaService {
         ? { spentUsd: Number((await this.monthSpendUsd(subject.userId)).toFixed(4)), budgetUsd: this.config.proMonthlyBudgetUsd }
         : undefined;
     const imageLimit = this.config.dailyImages[subject.tier];
-    const imagesUsed = imageLimit > 0 ? await this.imagesToday(subject) : 0;
+    const imagesUsed = imageLimit > 0 ? await this.countToday(subject, 'image') : 0;
     const videoLimit = this.config.dailyVideos[subject.tier];
-    const videosUsed = videoLimit > 0 ? await this.videosToday(subject) : 0;
+    const videosUsed = videoLimit > 0 ? await this.countToday(subject, 'video') : 0;
     return {
       tier: subject.tier,
       daily: { used, limit: limit > 0 ? limit : null, remaining: limit > 0 ? Math.max(0, limit - used) : null },

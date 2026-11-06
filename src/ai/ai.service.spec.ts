@@ -43,11 +43,8 @@ function makeService(prisma = makePrisma(), routeImpl?: () => Promise<any>) {
     consume: vi.fn().mockResolvedValue(undefined),
     canSearch: vi.fn().mockResolvedValue(true),
     consumeSearch: vi.fn().mockResolvedValue(undefined),
-    checkImage: vi.fn().mockResolvedValue(undefined),
-    consumeImage: vi.fn().mockResolvedValue(undefined),
-    checkVideo: vi.fn().mockResolvedValue(undefined),
-    consumeVideo: vi.fn().mockResolvedValue(undefined),
-    refundVideo: vi.fn().mockResolvedValue(undefined),
+    reserveMedia: vi.fn(async (_s: unknown, kind: string) => `${kind}:key`),
+    releaseMedia: vi.fn().mockResolvedValue(undefined),
   };
   const registry = { getModels: () => [] };
   const client = { isConfigured: () => false, complete: vi.fn() };
@@ -502,7 +499,8 @@ describe('AiService image creation', () => {
     expect(events.find((e) => e.type === 'images').images[0].id).toBe('img-1');
     expect(events.find((e) => e.type === 'chunk').content).toBe("Here's your image!");
     expect(images.generate).toHaveBeenCalledWith(expect.objectContaining({ style: 'photo' }), 'free', [], undefined);
-    expect(quota.consumeImage).toHaveBeenCalledTimes(1);
+    expect(quota.reserveMedia).toHaveBeenCalledWith(expect.anything(), 'image');
+    expect(quota.releaseMedia).not.toHaveBeenCalled();
     expect(tracker.recordImage.mock.calls[0][1]).toMatchObject({ status: 'success', finalModel: 'google/gemini-nano-banana-2.1', costUsd: 0.039 });
     // The user message, then Leo's reply with the picture linked to it
     expect(prisma.message.create).toHaveBeenLastCalledWith({ data: expect.objectContaining({ role: 'assistant', content: "Here's your image!" }) });
@@ -526,7 +524,7 @@ describe('AiService image creation', () => {
   it('guests are asked to log in, before anything is stored', async () => {
     const prisma = makePrisma();
     const { service, quota } = makeService(prisma);
-    quota.checkImage.mockRejectedValue(new HttpException('Log in to create images with Leo.', 429));
+    quota.reserveMedia.mockRejectedValue(new HttpException('Log in to create images with Leo.', 429));
     await expect(service.prepare(ask('make an image of a cat'))).rejects.toBeInstanceOf(HttpException);
     expect(prisma.message.create).not.toHaveBeenCalled();
   });
@@ -621,7 +619,7 @@ describe('AiService image creation', () => {
     const events = await collect(service.streamImage(prepared as any));
     expect(images.generate).not.toHaveBeenCalled();
     expect(events.find((e) => e.type === 'chunk').content).toBe("I can't create that image.");
-    expect(quota.consumeImage).not.toHaveBeenCalled();
+    expect(quota.releaseMedia).toHaveBeenCalledWith('image:key');
     expect(tracker.recordImage.mock.calls[0][1]).toMatchObject({ status: 'rejected' });
   });
 });
@@ -651,8 +649,8 @@ describe('AiService video creation', () => {
     expect(events.find((e) => e.type === 'status' && e.label)?.label).toBe('Creating a 5-second wide video…');
     expect(events.find((e) => e.type === 'videos').videos[0].id).toBe('vid-1');
     expect(events.find((e) => e.type === 'chunk').content).toBe("Here's your video!");
-    expect(quota.consumeVideo).toHaveBeenCalledTimes(1);
-    expect(quota.refundVideo).not.toHaveBeenCalled();
+    expect(quota.reserveMedia).toHaveBeenCalledWith(expect.anything(), 'video');
+    expect(quota.releaseMedia).not.toHaveBeenCalled();
     expect(prisma.message.update).toHaveBeenCalledWith(expect.objectContaining({ where: { id: 'reply-1' }, data: expect.objectContaining({ content: "Here's your video!" }) }));
     expect(attachments.linkToMessage).toHaveBeenCalledWith(OWNER.id, ['vid-1'], 'reply-1');
     expect(tracker.recordVideo.mock.calls[0][1]).toMatchObject({ status: 'success', costUsd: 0.15 });
@@ -680,7 +678,7 @@ describe('AiService video creation', () => {
     videos.generate.mockRejectedValue(new Error('provider down'));
     const prepared = await service.prepare(ask('make a video of a dog surfing'), OWNER as any);
     const events = await collect(service.streamVideo(prepared as any));
-    expect(quota.refundVideo).toHaveBeenCalledTimes(1);
+    expect(quota.releaseMedia).toHaveBeenCalledWith('video:key');
     expect(events.find((e) => e.type === 'chunk').content).toMatch(/couldn't be created/);
     expect(prisma.message.update).toHaveBeenCalledWith(expect.objectContaining({ where: { id: 'reply-1' } }));
   });
@@ -716,7 +714,7 @@ describe('AiService video creation', () => {
     expect(attachments.createGenerated.mock.calls[0][2]).toBe('image/gif');
     expect(events.find((e) => e.type === 'images').images[0].id).toBe('gif-1');
     expect(events.some((e) => e.type === 'videos')).toBe(false);
-    expect(quota.consumeVideo).toHaveBeenCalledTimes(1);
+    expect(quota.reserveMedia).toHaveBeenCalledWith(expect.anything(), 'video');
     expect(images.generate).not.toHaveBeenCalled();
   });
 

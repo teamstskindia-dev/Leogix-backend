@@ -3,6 +3,7 @@ import { ValidationPipe, Logger } from '@nestjs/common';
 import type { NestExpressApplication } from '@nestjs/platform-express';
 import { AppModule } from './app.module.js';
 import { printStartupBanner } from './startup-banner.js';
+import { clientIpMiddleware } from './client-ip.js';
 
 async function bootstrap() {
   // rawBody: payment webhooks are verified against the exact bytes the provider signed
@@ -18,6 +19,8 @@ async function bootstrap() {
   if (process.env.TRUST_PROXY) {
     app.set('trust proxy', Number(process.env.TRUST_PROXY) || 1);
   }
+  // The visitor's IP as sent by the Next.js app (with PROXY_SECRET), whatever proxies are in between
+  app.use(clientIpMiddleware(process.env.PROXY_SECRET));
 
   // Global Validation Pipe for payload sanitization & DTO validation
   app.useGlobalPipes(
@@ -36,9 +39,9 @@ async function bootstrap() {
   if (!isProduction) {
     allowedOrigins.push('http://localhost:3000', 'http://127.0.0.1:3000');
   }
-  if (isProduction && !process.env.TRUST_PROXY) {
+  if (isProduction && !process.env.PROXY_SECRET) {
     logger.warn(
-      'TRUST_PROXY is not set: behind the Next.js proxy every guest shares one IP, so guest quotas and rate limits apply to everyone together',
+      'PROXY_SECRET is not set: behind the Next.js proxy every guest shares one IP, so guest quotas and rate limits apply to everyone together',
     );
   }
   if (isProduction && allowedOrigins.length === 0) {

@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { guessVideoAspect, guessVideoSeconds, isVideoRequest, wantsSound } from './video-intent.js';
 import { affordableVideoModels, closestDuration, closestVideoAspect, VIDEO_MODELS } from './video-models.js';
-import { VideoBlockedError, VideoGenerationService, type VideoPlan } from './video-generation.service.js';
+import { VideoBlockedError, VideoFailedError, VideoGenerationService, type VideoPlan } from './video-generation.service.js';
 import { loadRoutingConfig } from '../llm/config/routing.config.js';
 import { byteRange } from '../uploads/uploads.controller.js';
 
@@ -36,6 +36,12 @@ describe('word rules for a clip', () => {
     expect(guessVideoSeconds('make a 10 second video')).toBe(10);
     expect(guessVideoSeconds('8 sec ka video')).toBe(8);
     expect(guessVideoSeconds('a video of a cat')).toBeUndefined();
+    expect(guessVideoSeconds('Create a video of 10 second')).toBe(10);
+    expect(guessVideoSeconds('das second ka video bana do')).toBe(10);
+    expect(guessVideoSeconds('a ten-second clip of rain')).toBe(10);
+    expect(guessVideoSeconds('7s video')).toBe(7);
+    expect(guessVideoSeconds('10 सेकंड का वीडियो बनाओ')).toBe(10);
+    expect(guessVideoSeconds('ek video bana do')).toBeUndefined();
     expect(wantsSound('a man saying "hello friends"')).toBe(true);
     expect(wantsSound('music ke saath video')).toBe(true);
     expect(wantsSound('a silent sunset')).toBe(false);
@@ -107,6 +113,33 @@ describe('VideoGenerationService', () => {
     });
     await expect(make(fetchImpl).generate(plan, 'free')).rejects.toBeInstanceOf(VideoBlockedError);
     expect(fetchImpl.mock.calls.filter(([u]) => u.endsWith('/videos'))).toHaveLength(1);
+  });
+
+  it('a used-up key (403 "Key limit exceeded") stops at once and keeps the reason for the log', async () => {
+    const fetchImpl = vi.fn(async () => json({ error: { message: 'Key limit exceeded (total limit). $5.18 of $5.00 used' } }, 403));
+    const err = await make(fetchImpl).generate(plan, 'pro').catch((e) => e);
+    expect(err).toBeInstanceOf(VideoFailedError);
+    expect(err.billing).toBe(true);
+    expect(err.detail).toContain('Key limit exceeded');
+    expect(err.message).not.toContain('Key limit');
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+  });
+
+  it('when every model fails, the last provider reason is kept for the log', async () => {
+    const err = await make(async () => json({ error: { message: 'overloaded' } }, 503)).generate(plan, 'free').catch((e) => e);
+    expect(err).toBeInstanceOf(VideoFailedError);
+    expect(err.detail).toBe('overloaded');
+    expect(err.message).toBe('Could not create the video right now. Please try again.');
+  });
+
+  it('a model that can make the exact length asked for goes first (Veo makes only 4, 6 or 8 s)', () => {
+    const svc = make(async () => json({}));
+    for (const seconds of [5, 7, 10]) {
+      const [first] = svc.modelsToTry({ ...plan, seconds, modelId: VIDEO_MODELS.veoLite.id }, 'pro');
+      expect(first.durations, `${seconds}s`).toContain(seconds);
+    }
+    // A free plan stays at 5 seconds at most
+    expect(closestDuration(svc.modelsToTry({ ...plan, seconds: 10 }, 'free')[0], 10, 5)).toBe(5);
   });
 
   it('with sound wanted, the model that makes sound is tried first', () => {
