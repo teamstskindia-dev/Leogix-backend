@@ -230,6 +230,25 @@ export class AttachmentsService {
     return [];
   }
 
+  /**
+   * Leo's video (or GIF) when it is the newest thing Leo made in its last `lookback` replies, so
+   * "more angles", "add a song" or "part 2" right after it is read as a new video, not a picture.
+   */
+  async latestGeneratedVideo(userId: string, conversationId: string, lookback = 1): Promise<Attachment | undefined> {
+    const messages = await this.prisma.message.findMany({
+      where: { conversationId, role: 'assistant', conversation: { userId } },
+      orderBy: { createdAt: 'desc' },
+      take: lookback,
+      select: { attachments: true },
+    });
+    for (const message of messages) {
+      const own = message.attachments.filter((a) => a.userId === userId);
+      if (!own.length) continue;
+      return own.find((a) => a.mimeType.startsWith('video/') || a.mimeType === 'image/gif');
+    }
+    return undefined;
+  }
+
   /** The user's own attachments, in the order asked for. Unknown or someone else's ids are rejected. */
   async findOwned(userId: string, ids: string[]): Promise<Map<string, Attachment>> {
     const unique = [...new Set(ids)];

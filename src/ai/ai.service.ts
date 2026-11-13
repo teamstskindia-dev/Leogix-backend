@@ -24,13 +24,14 @@ import { RoutingError } from '../llm/layers/cost-optimizer.service.js';
 import { estimateTokens } from '../llm/layers/prompt-classifier.service.js';
 import { OpenRouterClient, type ChatMessageParam } from '../llm/openrouter.client.js';
 import { AttachmentsService, type ModelInput, type PublicAttachment, type TurnWithFiles } from '../uploads/attachments.service.js';
-import { blockedImageReply, ImageBlockedError, ImageGenerationService } from '../images/image-generation.service.js';
+import { blockedImageReply, failedImageReply, ImageBlockedError, ImageGenerationService } from '../images/image-generation.service.js';
 import { asksYesOrNo, isImageEditRequest, isImageRequest, mentionsPictures } from '../images/image-intent.js';
 import type { ImageOptions, ImagePlan } from '../images/image-generation.service.js';
 import {
   blockedVideoReply,
   failedVideoReply,
   gifFallbackReply,
+  lengthNote,
   VideoBlockedError,
   VideoGenerationService,
   videoPendingReply,
@@ -39,6 +40,7 @@ import {
 } from '../videos/video-generation.service.js';
 import { isVideoRequest, mentionsVideo, wantsGif } from '../videos/video-intent.js';
 import { videoToGif } from '../videos/gif.js';
+import { maxVideoSeconds } from '../videos/video-models.js';
 
 // Leo's pictures in this many of its latest replies can still be changed ("usmein products dikhao")
 const RECENT_IMAGE_REPLIES = 3;
@@ -64,6 +66,16 @@ export function withPictureNote(context: string, pictures: { extractedText?: str
   const prompt = pictures.find((p) => p.extractedText?.trim())?.extractedText?.trim();
   if (!prompt) return context;
   return `${context}${context ? '\n' : ''}(Leo's latest picture in this chat shows: ${prompt.replace(/\s+/g, ' ').slice(0, 800)})`;
+}
+
+// A still picture named outright: "video thumbnail banao", "make a poster for my video"
+const STILL_PICTURE = /\b(?:image|images|photo|photos|picture|pictures|pic|pics|poster|thumbnail|wallpaper|logo|banner|tasveer)\b|तस्वीर|फोटो|इमेज|पोस्टर|थंबनेल/i;
+
+/** Adds what Leo's latest video shows, so "same scene", "part 2" or "more angles" keep its subject. */
+export function withVideoNote(context: string, video?: { extractedText?: string | null }): string {
+  const prompt = video?.extractedText?.trim();
+  if (!prompt) return context;
+  return `${context}${context ? '\n' : ''}(Leo's latest video in this chat shows: ${prompt.replace(/\s+/g, ' ').slice(0, 800)})`;
 }
 
 /** The turns before the latest message, shortened, as "User: … / Leo: …" lines. */
@@ -684,7 +696,9 @@ export class AiService {
     const baseContext = recentContext(dto.messages ?? []);
     // Leo's pictures in its last few replies (to change, animate or turn into a GIF)
     const recent = user && dto.conversationId ? await this.attachments.latestGeneratedImages(user.id, dto.conversationId, RECENT_IMAGE_REPLIES) : [];
-    const context = withPictureNote(baseContext, recent);
+    // Leo's video, when it is the newest thing Leo made: a follow-up to it is about a video
+    const recentVideo = user && dto.conversationId ? await this.attachments.latestGeneratedVideo(user.id, dto.conversationId, RECENT_IMAGE_REPLIES) : undefined;
+    const context = withVideoNote(withPictureNote(baseContext, recent), recentVideo);
     // The picture a change / animation starts from: one attached now, else Leo's latest
     const fromPicture = (pick: boolean) => (pick && !attached.length ? recent : []);
 
@@ -710,9 +724,15 @@ export class AiService {
     // Logged in: the message's meaning decides (a small model with the recent chat), not word lists,
     // whenever it could be about pictures, videos or GIFs or follows one of Leo's pictures
     const rules = byRules();
-    if (!rules && !recent.length && !mentionsPictures(text) && !mentionsVideo(text)) return null;
-    const intent = await this.images.intent(text, context, recent.length > 0 || attached.length > 0, randomUUID());
+    if (!rules && !recent.length && !recentVideo && !mentionsPictures(text) && !mentionsVideo(text)) return null;
+    let intent = await this.images.intent(text, context, recent.length > 0 || attached.length > 0, randomUUID(), !!recentVideo);
     if (intent === null) return rules;
+    // A still picture is never the answer to "… video banao" (unless a picture is named: "video thumbnail")
+    if (intent === 'create' && isVideoRequest(text) && !STILL_PICTURE.test(text)) intent = wantsGif(text) ? 'gif' : 'video';
+    // Right after Leo's video, a change ("zoom in-out daalo", "angles badlo") is a new video
+    if (recentVideo && !attached.length && !STILL_PICTURE.test(text) && (intent === 'edit' || (intent === 'create' && mentionsVideo(text)))) {
+      intent = recentVideo.mimeType === 'image/gif' ? 'gif' : 'video';
+    }
     switch (intent) {
       case 'create':
         return { kind: 'image', attached, previous: [], context };
@@ -909,7 +929,10 @@ export class AiService {
         // The admin log keeps what the provider said ("Seedream blocked this request through content moderation")
         const reason = (blocked && err.detail) || (err as Error).message;
         this.tracker.recordImage(track, { ...usage, reason: reason.slice(0, 300), latencyMs: Date.now() - startedAt, status: blocked ? 'rejected' : 'failed', errorKind: blocked ? 'blocked' : 'image_failed', fallbackCount: 0 });
-        if (!blocked) throw err;
+        if (!blocked) {
+          if (prepared.conversationId) await this.saveAssistantMessage(prepared.conversationId, failedImageReply(prepared.userText)).catch(() => undefined);
+          throw err;
+        }
         // Explain why (usually a copyrighted character) and suggest an original one, in the user's language
         reply = blockedImageReply(prepared.userText);
       }
@@ -959,8 +982,8 @@ export class AiService {
     const toTry = this.videos.modelsToTry(plan, track.userTier, !!image);
     const usage = { style: `${plan.aspectRatio} ${plan.seconds}s`, method: plan.method, candidates: toTry.map((m) => m.id), estCostUsd: toTry[0] ? toTry[0].usdPerSecond * plan.seconds : 0 };
 
-    if (plan.blocked) {
-      this.tracker.recordVideo(track, { ...usage, reason: 'blocked by the planner', latencyMs: Date.now() - startedAt, status: 'rejected', errorKind: 'blocked', fallbackCount: 0 });
+    if (plan.blocked || plan.ask) {
+      if (plan.blocked) this.tracker.recordVideo(track, { ...usage, reason: 'blocked by the planner', latencyMs: Date.now() - startedAt, status: 'rejected', errorKind: 'blocked', fallbackCount: 0 });
       yield { type: 'chunk', content: plan.reply };
       if (prepared.conversationId) await this.saveAssistantMessage(prepared.conversationId, prepared.replyId, plan.reply);
       const title = await prepared.titlePromise;
@@ -985,7 +1008,13 @@ export class AiService {
         const video = await this.videos.generate(plan, track.userTier, image);
         const day = new Date().toISOString().slice(0, 10);
         let created: PublicAttachment;
-        let reply = plan.reply;
+        let reply = [
+          plan.reply,
+          plan.askedSeconds && video.seconds < plan.askedSeconds ? lengthNote(prepared.userText, plan.askedSeconds, video.seconds, maxVideoSeconds(track.userTier), plan.audio) : '',
+          plan.note ?? '',
+        ]
+          .filter(Boolean)
+          .join(' ');
         if (gif) {
           try {
             created = await this.attachments.createGenerated(userId, await videoToGif(video.data), 'image/gif', `leo-gif-${day}`, plan.prompt);

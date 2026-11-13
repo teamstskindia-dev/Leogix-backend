@@ -89,3 +89,29 @@ export function guessVideoSeconds(text: string): number | undefined {
 export function wantsSound(text: string): boolean {
   return /\b(sound|audio|voice|speak|speaking|says?|saying|talk|talking|dialogue|music|song|sing|singing|bolta|bolti|bole|bolte|awaaz|awaz|aawaz|gaana|gana|music ke saath)\b/i.test(text);
 }
+
+// Words that only ask for "a video" without saying of what: "video banao", "make a 10 second video"
+const NO_SUBJECT_WORDS = new Set(
+  `a an the me us my ek koi mujhe hume humein please pls plz bhai yaar sir ji jaldi new naya nayi one short small chhota chhoti
+  video videos clip clips reel reels vdo vedio vidoe animation animated gif gifs short shorts
+  generate create make produce render give show send banao bana do banado de banade bnao bna kar karo karke krke ke ka ki ko chahiye dikhao bhejo
+  can could you u will would of for second seconds sec secs s min minute long lamba lambi wala wali`.split(/\s+/),
+);
+
+/** "video banao", "make a video", "Create a video of 10 second": asks for a video but says nothing about what it shows. */
+export function lacksVideoSubject(text: string): boolean {
+  const words = text.toLowerCase().replace(/\d+/g, ' ').split(/[^a-zऀ-ॿ]+/).filter(Boolean);
+  if (/[ऀ-ॿ]/.test(text)) return false;
+  return words.length > 0 && words.every((w) => NO_SUBJECT_WORDS.has(w));
+}
+
+/** The length the user gave earlier in the chat ("10 second ka video" … "ab isme fireworks add karo"), newest first. */
+export function secondsFromContext(context?: string): number | undefined {
+  if (!context) return undefined;
+  const userLines = context.split('\n').filter((l) => l.startsWith('User:')).reverse();
+  for (const line of userLines) {
+    const seconds = guessVideoSeconds(line);
+    if (seconds) return seconds;
+  }
+  return undefined;
+}

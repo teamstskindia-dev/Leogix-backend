@@ -228,3 +228,17 @@ describe('ImageGenerationService', () => {
     expect(blockedImageReply('डोरेमोन की तस्वीर बनाओ')).toMatch(/^यह इमेज नहीं बन पाई/);
   });
 });
+
+describe('ImageGenerationService.intent after a video', () => {
+  const settings = { apiKey: 'k', baseUrl: 'https://or.test/api/v1', appName: 'Ask Leo' };
+  const answering = (action: string) =>
+    new ImageGenerationService({ isConfigured: () => true, complete: async () => ({ content: JSON.stringify({ action }) }) } as any, settings as any, loadRoutingConfig({}));
+
+  it('keeps "edit" when the change is to Leo\'s video (no picture in the chat), so it becomes a video', async () => {
+    expect(await answering('edit').intent('camera angles aur zoom daalo', '', false, 'r', true)).toBe('edit');
+  });
+
+  it('with no picture and no video, "edit" is a new picture as before', async () => {
+    expect(await answering('edit').intent('make it darker', '', false, 'r')).toBe('create');
+  });
+});
