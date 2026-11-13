@@ -60,6 +60,7 @@ function makeService(prisma = makePrisma(), routeImpl?: () => Promise<any>) {
     buildModelInput: vi.fn(),
     linkToMessage: vi.fn().mockResolvedValue(undefined),
     latestGeneratedImages: vi.fn().mockResolvedValue([]),
+    latestGeneratedVideo: vi.fn().mockResolvedValue(undefined),
     imageDataUrls: vi.fn().mockResolvedValue([]),
     createGenerated: vi.fn().mockResolvedValue({ id: 'img-1', name: 'leo-photo.png', kind: 'image', mimeType: 'image/png', size: 10 }),
   };
@@ -581,6 +582,32 @@ describe('AiService image creation', () => {
     expect(images.plan.mock.calls[0][5]).toContain('guchuu singh electronics');
   });
 
+  it('right after Leo made a video, "camera angles aur zoom daalo" makes a new video, not a picture', async () => {
+    const { service, attachments, images } = makeService();
+    attachments.latestGeneratedVideo.mockResolvedValue({ id: 'vid-0', kind: 'video', mimeType: 'video/mp4', userId: OWNER.id, extractedText: 'A club party with dancers' });
+    images.intent.mockResolvedValue('edit');
+    const prepared = await service.prepare(bannerChat('alag alag camera angles, zoom-in zoom-out aur Bollywood gaana daalo'), OWNER as any);
+    expect('video' in prepared).toBe(true);
+    expect((prepared as any).video.context).toContain('A club party with dancers');
+    expect(images.intent.mock.calls[0][4]).toBe(true);
+  });
+
+  it('a pasted "… Diwali video banao" stays a video even if the intent model says picture', async () => {
+    const { service, images } = makeService();
+    images.intent.mockResolvedValue('create');
+    const prepared = await service.prepare({ conversationId: CONV_ID, messages: [{ role: 'user', content: '10 second ka cinematic Diwali video banao, diye aur fireworks' }] }, OWNER as any);
+    expect('video' in prepared).toBe(true);
+  });
+
+  it('"… video banao, realistic dikhao" stays a video; "video thumbnail banao" stays a picture', async () => {
+    const { service, images } = makeService();
+    images.intent.mockResolvedValue('create');
+    const video = await service.prepare({ conversationId: CONV_ID, messages: [{ role: 'user', content: 'Diwali ka video banao, realistic dikhao' }] }, OWNER as any);
+    expect('video' in video).toBe(true);
+    const picture = await service.prepare({ conversationId: CONV_ID, messages: [{ role: 'user', content: 'mere video ka thumbnail banao' }] }, OWNER as any);
+    expect('image' in picture).toBe(true);
+  });
+
   it('the meaning of the message wins over the word rules: a question about making collages is a text answer', async () => {
     const { service, images } = makeService();
     images.intent.mockResolvedValue('none');
@@ -670,6 +697,31 @@ describe('AiService video creation', () => {
     expect((prepared as any).video.image).toBe('data:image/png;base64,PIC');
     await collect(service.streamVideo(prepared as any));
     expect(videos.generate.mock.calls[0][2]).toBe('data:image/png;base64,PIC');
+  });
+
+  it('the reply says when the clip is shorter than asked and passes on the planner note', async () => {
+    const prisma = withPlaceholder();
+    const { service, attachments, videos } = makeService(prisma);
+    attachments.createGenerated.mockResolvedValue({ id: 'vid-1', name: 'leo-video.mp4', kind: 'video', mimeType: 'video/mp4', size: 10 });
+    videos.plan.mockResolvedValue({ aspectRatio: '16:9', seconds: 10, askedSeconds: 20, audio: false, prompt: 'club', reply: 'Ye raha aapka club video!', note: 'Asli gaana nahi laga sakte.', blocked: false, method: 'llm' });
+    videos.generate.mockResolvedValue({ data: Buffer.from('v'), mediaType: 'video/mp4', model: { id: 'm', name: 'M' }, seconds: 10, latencyMs: 1, fallbackCount: 0 });
+    const prepared = await service.prepare(ask('20 second ka club video banao Gafur songs ke saath'), { ...OWNER, plan: 'pro' } as any);
+    const events = await collect(service.streamVideo(prepared as any));
+    const reply = events.find((e) => e.type === 'chunk').content;
+    expect(reply).toMatch(/^Ye raha aapka club video!/);
+    expect(reply).toMatch(/20 second maange/);
+    expect(reply).toMatch(/Asli gaana nahi/);
+  });
+
+  it('"video banao" the planner asks about: a question back, nothing made, allowance given back', async () => {
+    const prisma = withPlaceholder();
+    const { service, quota, videos } = makeService(prisma);
+    videos.plan.mockResolvedValue({ aspectRatio: '16:9', seconds: 5, audio: false, prompt: '', reply: 'Video mein kya dikhana hai?', ask: true, blocked: false, method: 'rules' });
+    const prepared = await service.prepare(ask('Video banao'), OWNER as any);
+    const events = await collect(service.streamVideo(prepared as any));
+    expect(events.find((e) => e.type === 'chunk').content).toBe('Video mein kya dikhana hai?');
+    expect(videos.generate).not.toHaveBeenCalled();
+    expect(quota.releaseMedia).toHaveBeenCalledWith('video:key');
   });
 
   it('a failed video gives the daily allowance back and says so', async () => {

@@ -16,13 +16,15 @@ import {
   type VideoAspectRatio,
   type VideoModel,
 } from './video-models.js';
-import { guessVideoAspect, guessVideoSeconds, wantsSound } from './video-intent.js';
+import { guessVideoAspect, guessVideoSeconds, lacksVideoSubject, secondsFromContext, wantsSound } from './video-intent.js';
 
 /** What to film, decided from the user's request before any video model is called. */
 export interface VideoPlan {
   aspectRatio: VideoAspectRatio;
   // Length asked for, in seconds (each model makes the closest length it supports)
   seconds: number;
+  // The length written in this message, before any limit (the reply says when the clip is shorter)
+  askedSeconds?: number;
   // Sound (speech, music, ambience) wanted
   audio: boolean;
   // Detailed English prompt for the video model
@@ -31,6 +33,10 @@ export interface VideoPlan {
   reply: string;
   // Not allowed: `reply` explains, nothing is generated
   blocked: boolean;
+  // Nothing says what the clip should show: `reply` asks, nothing is generated
+  ask?: boolean;
+  // What the clip can't do of what was asked (several scenes, a real song, part 2…), in the user's language
+  note?: string;
   method: 'llm' | 'rules';
   modelId?: string;
 }
@@ -137,14 +143,60 @@ export function lostVideoReply(pendingText: string): string {
   );
 }
 
+/** "video banao" with nothing to go on: ask what the clip should show. */
+export function askSubjectReply(userText: string, gif = false): string {
+  return gif
+    ? pickLanguage(
+        userText,
+        'Sure! What should the GIF show? For example: "a cat dancing" or "Happy Diwali with diyas".',
+        'Zaroor! GIF mein kya dikhana hai? Jaise: "naachti hui billi" ya "diyon ke saath Happy Diwali".',
+        'ज़रूर! GIF में क्या दिखाना है? जैसे: "नाचती हुई बिल्ली" या "दीयों के साथ हैप्पी दिवाली"।',
+      )
+    : pickLanguage(
+        userText,
+        'Sure! What should the video show? For example: "a tiger walking through a forest at sunrise" or "a 10 second Diwali celebration with fireworks".',
+        'Zaroor! Video mein kya dikhana hai? Jaise: "subah jungle mein chalta hua tiger" ya "10 second ka Diwali celebration, fireworks ke saath".',
+        'ज़रूर! वीडियो में क्या दिखाना है? जैसे: "सुबह जंगल में चलता हुआ बाघ" या "10 सेकंड का दिवाली जश्न, आतिशबाज़ी के साथ"।',
+      );
+}
+
+/** The clip came out shorter than asked: the plan's limit, the model with sound (8 seconds at most), or the backup model. */
+export function lengthNote(userText: string, asked: number, made: number, limit: number, audio = false): string {
+  if (made >= limit) {
+    return pickLanguage(
+      userText,
+      `(You asked for ${asked} seconds; one video can be up to ${limit} seconds right now, so this one is ${made} seconds.)`,
+      `(Aapne ${asked} second maange the; abhi ek video max ${limit} second ka ban sakta hai, isliye ye ${made} second ka hai.)`,
+      `(आपने ${asked} सेकंड माँगे थे; अभी एक वीडियो ज़्यादा से ज़्यादा ${limit} सेकंड का बन सकता है, इसलिए यह ${made} सेकंड का है।)`,
+    );
+  }
+  if (!audio) {
+    return pickLanguage(
+      userText,
+      `(You asked for ${asked} seconds; this time it came out ${made} seconds long.)`,
+      `(Aapne ${asked} second maange the; is baar ye ${made} second ka bana hai.)`,
+      `(आपने ${asked} सेकंड माँगे थे; इस बार यह ${made} सेकंड का बना है।)`,
+    );
+  }
+  return pickLanguage(
+    userText,
+    `(You asked for ${asked} seconds; this one is ${made} seconds, the most the model that adds sound can make.)`,
+    `(Aapne ${asked} second maange the; ye ${made} second ka hai, awaaz wala model itna hi lamba bana sakta hai.)`,
+    `(आपने ${asked} सेकंड माँगे थे; यह ${made} सेकंड का है, आवाज़ वाला मॉडल इतना ही लंबा बना सकता है।)`,
+  );
+}
+
 const PLANNER_GUIDE = `You plan a short video clip for an AI video generator. Read the user's request (English, Hindi or Hinglish) and reply with JSON only:
-{"aspect_ratio": "16:9|9:16|1:1", "seconds": 5, "audio": false, "model": "<id from the list>", "prompt": "...", "reply": "...", "blocked": false}
+{"aspect_ratio": "16:9|9:16|1:1", "seconds": 5, "audio": false, "model": "<id from the list>", "prompt": "...", "reply": "...", "note": "", "ask": false, "blocked": false}
 
 - aspect_ratio: the shape the user asked for; otherwise 9:16 for reels, shorts, stories, status and phone videos; 1:1 for square posts; else 16:9.
-- seconds: the length the user asked for; otherwise 5.
+- seconds: the length the user asked for, in this message or earlier in the conversation; otherwise 5.
 - audio: true only when the user wants sound: someone speaking or singing, dialogue, music, sound effects or ambient noise.
-- prompt: a detailed English prompt for the generator, 40 to 100 words: the subject, what moves and how (the action from start to end), the camera (static, slow pan, push-in, drone, tracking), the setting, lighting, mood and style (realistic, cinematic, anime, 3D cartoon). Keep every detail the user gave. Words someone must say go in double quotes, copied exactly (keep their language). One continuous shot, no scene cuts.
-- reply: one short friendly sentence to the user, in the same language and script they wrote in (Hinglish stays Hinglish in Latin letters), e.g. "Here's your video of the kitten playing!" or "Ye raha aapka video!". No questions.
+- prompt: a detailed English prompt for the generator, 40 to 100 words: the subject, what moves and how (the action developing from start to end, not one motion repeated), the camera, the setting, lighting, mood and style (realistic, cinematic, anime, 3D cartoon). Keep every detail the user gave. Words someone must say go in double quotes, copied exactly (keep their language).
+  The generator makes ONE continuous shot, no scene cuts. Make it lively: the camera moves (slow push-in, pull-out, orbit around the subject, tracking, crane or drone rise), and when the user asks for different angles, zoom in / zoom out, cinematic or dynamic shots, combine those camera moves within the one shot so the view keeps changing. Say "static camera" only when the user asks for a still camera. A dance shows varied moves, not the same step repeated.
+- reply: one short friendly sentence to the user, in the same language and script they wrote in (Hinglish stays Hinglish in Latin letters), naming only the subject, e.g. "Here's your video of the kitten playing!" or "Ye raha aapka Diwali video!". The clip doesn't exist yet: never claim text on screen, a song or music, several angles or scenes, a famous style or anything else you can't be sure it will show. No questions.
+- note: usually "". When the user asks for something a single clip can't do, one or two short sentences in their language saying what you did instead: several scenes, cuts, transitions or editing (one continuous shot with a moving camera instead); a specific real song, singer or film music (real songs can't be used; generic music or sound instead, or none); part two or continuing the exact previous clip (a new clip of the same scene, the exact clip can't be continued); exact text or a logo on screen (it may not come out accurate). Never mention the length; the app handles that.
+- ask: true only when neither the message nor the conversation says what the video should show (e.g. just "video banao" or "make a video"). Then "prompt" is "" and "reply" asks, in the user's language, what the video should show, with one or two short example ideas.
 - blocked: true only for sexual content or nudity, anything sexual involving someone who may be a minor, realistic videos meant to deceive about a real person, graphic gore, or hate symbols. Then "prompt" is "" and "reply" politely says you can't create that, in the user's language.
 - model: the id of the video model below that will make the best clip for THIS request: match its "best for" to what the clip needs most (sound or speech → a model with sound; anime or cartoon → an animation model; cinematic product or travel shots → a cinematic model). When two fit equally, prefer the faster and cheaper one.`;
 
@@ -155,7 +207,7 @@ const modelList = (models: VideoModel[], seconds: number) =>
 const IMAGE_NOTE = '\n\nThe clip starts from the picture the user gave: describe the motion and camera that bring THAT picture to life; don\'t describe a different scene.';
 const CONTEXT_NOTE = (context: string) =>
   `\n\nThe conversation so far, for context only. The video is for the user's LAST message: take names, places, products and details it refers to from here. ` +
-  `When it is about Leo's latest picture ("same", "isko", "this"), keep that picture's subject, people, clothes, setting and style.\n<conversation>\n${context}\n</conversation>`;
+  `When it is about Leo's latest picture or video ("same", "isko", "this", "yahi scene", "part 2", "more angles"), keep its subject, people, clothes, setting and style and change only what they ask.\n<conversation>\n${context}\n</conversation>`;
 
 const GIF_NOTE =
   '\n\nThis clip becomes a looping GIF: "seconds" is 4 unless the user asked for a length; "audio" is false. Describe one simple, smooth, continuous motion with the subject staying in frame, a steady or gently moving camera, no cuts and no text, so it loops well. "reply" calls it a GIF.';
@@ -204,7 +256,9 @@ export class VideoGenerationService {
     context?: string,
   ): Promise<VideoPlan> {
     const gif = !!options.gif;
-    const seconds = Math.min(guessVideoSeconds(text) ?? (gif ? GIF_SECONDS : 5), gif ? MAX_GIF_SECONDS : Infinity, maxVideoSeconds(tier));
+    // Said in this message, else earlier in the chat ("10 second ka video" … "isme fireworks bhi daalo")
+    const said = guessVideoSeconds(text) ?? secondsFromContext(context);
+    const seconds = Math.min(said ?? (gif ? GIF_SECONDS : 5), gif ? MAX_GIF_SECONDS : Infinity, maxVideoSeconds(tier));
     const audio = !gif && wantsSound(text);
     const fallback: VideoPlan = {
       aspectRatio: options.aspectRatio ?? guessVideoAspect(text),
@@ -215,7 +269,12 @@ export class VideoGenerationService {
       blocked: false,
       method: 'rules',
     };
+    // A GIF is short on purpose: no note about its length
+    const written = gif ? undefined : guessVideoSeconds(text);
+    if (written) fallback.askedSeconds = written;
     fallback.modelId = this.modelsToTry(fallback, tier, fromImage)[0]?.id;
+    // "video banao" with nothing in the chat to go on: ask what to show instead of inventing a scene
+    if (!fromImage && !context?.trim() && lacksVideoSubject(text)) return { ...fallback, prompt: '', ask: true, reply: askSubjectReply(text, gif) };
     if (!this.client.isConfigured()) return fallback;
     const choices = affordableVideoModels(tier, seconds, fromImage);
     try {
@@ -242,20 +301,22 @@ export class VideoGenerationService {
       });
       const json = JSON.parse(res.content.slice(res.content.indexOf('{'), res.content.lastIndexOf('}') + 1));
       const asked = Number(json.seconds);
+      // A length the user wrote ("10 second", here or earlier in the chat) is used as is; the
+      // planner only fills in when they gave none in words (e.g. "same one but longer"), otherwise 5
+      const wanted = said ?? (Number.isFinite(asked) && asked >= 1 ? Math.round(asked) : undefined);
+      const ask = json.ask === true && !fromImage && typeof json.reply === 'string' && !!json.reply.trim();
       const plan: VideoPlan = {
         aspectRatio: options.aspectRatio ?? VIDEO_ASPECT_RATIOS.find((r) => r === json.aspect_ratio) ?? fallback.aspectRatio,
-        // A length the user wrote ("10 second") is used as is; the planner only fills in when they
-        // gave none in words (e.g. "same one but longer" after a chat), otherwise 5
-        seconds:
-          guessVideoSeconds(text) === undefined && Number.isFinite(asked) && asked >= 1
-            ? Math.min(Math.round(asked), gif ? MAX_GIF_SECONDS : Infinity, maxVideoSeconds(tier))
-            : seconds,
+        seconds: wanted ? Math.min(wanted, gif ? MAX_GIF_SECONDS : Infinity, maxVideoSeconds(tier)) : seconds,
         audio: !gif && (json.audio === true || audio),
         prompt: typeof json.prompt === 'string' && json.prompt.trim() ? json.prompt.trim().slice(0, 3000) : fallback.prompt,
         reply: typeof json.reply === 'string' && json.reply.trim() ? json.reply.trim().slice(0, 300) : fallback.reply,
         blocked: json.blocked === true,
+        ...(ask ? { ask: true } : {}),
+        ...(typeof json.note === 'string' && json.note.trim() ? { note: json.note.trim().slice(0, 400) } : {}),
         method: 'llm',
       };
+      if (written) plan.askedSeconds = written;
       // Only a model this user may use; otherwise the best default for the clip
       const chosen = affordableVideoModels(tier, plan.seconds, fromImage).find((m) => m.id === json.model);
       plan.modelId = chosen?.id ?? this.modelsToTry(plan, tier, fromImage)[0]?.id;

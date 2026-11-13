@@ -76,6 +76,13 @@ export function blockedImageReply(userText: string): string {
   return "I couldn't create that one: the image models block it, usually because it shows a famous copyrighted character or brand (like Doraemon, Mickey Mouse or Pikachu), a real person, or adult content. Describe an original character instead, for example \"a cute blue robot cat with a round head sitting in a tree\", and I'll make it.";
 }
 
+/** Saved as Leo's reply when no picture could be made, so the chat doesn't look ignored when reopened. */
+export function failedImageReply(userText: string): string {
+  if (/[ऀ-ॿ]/.test(userText)) return 'माफ़ कीजिए, इस बार इमेज नहीं बन पाई। यह आपकी रोज़ की सीमा में नहीं गिनी गई; थोड़ी देर बाद फिर से कोशिश कीजिए।';
+  if (HINGLISH.test(userText)) return 'Maaf kijiye, is baar image nahi ban paayi. Ye aapki daily limit mein nahi gini gayi; thodi der baad dobara try karo.';
+  return "Sorry, the image couldn't be created this time. It wasn't counted against your daily limit; please try again in a little while.";
+}
+
 const PLANNER_GUIDE = `You plan a picture for an AI image generator. Read the user's request (English, Hindi or Hinglish) and reply with JSON only:
 {"style": "photo|text|illustration|logo", "aspect_ratio": "1:1|16:9|9:16|4:3|3:4", "model": "<id from the list>", "transparent": false, "prompt": "...", "reply": "...", "blocked": false}
 
@@ -113,6 +120,10 @@ const INTENT_GUIDE = `You decide what the user's LAST message asks Ask Leo to ma
 - "animate_gif": the existing picture turned into a GIF or animated image ("is image ka gif bana do", "convert this to gif", "same ka animated gif", "this is not a gif, make it animated").
 - "none": everything else: questions (also "can you make images / videos / gifs?"), text answers, documents, Excel / PDF / Word / PowerPoint files, code, video scripts, advice about pictures or videos, or writing a prompt for them to use elsewhere.
 A GIF is always "gif" or "animate_gif", never "create" or "edit": a still picture is not a GIF.`;
+
+// Leo's newest creation in the chat is a video: changes to it are a new video, not a picture
+const VIDEO_FOLLOW_UP_NOTE =
+  '\n\nLeo\'s latest creation in this chat is a VIDEO. A change or follow-up to it ("different camera angles", "zoom in zoom out", "add a Bollywood song", "make it 10 seconds", "same scene part 2", "this is not looking good, make it better") is "video" (or "gif" if it was a GIF), never "create" or "edit". Only an explicit picture / image / photo / poster request is "create".';
 
 /** What a message asks for: a new picture, a change to the existing picture, a video, a GIF, or a text answer. */
 export type ImageIntent = 'create' | 'edit' | 'video' | 'animate' | 'gif' | 'animate_gif' | 'none';
@@ -220,7 +231,7 @@ export class ImageGenerationService {
    * text answer. `hasPicture`: Leo made a picture recently or the user attached one now.
    * Returns null when the model can't be asked (the word rules decide then).
    */
-  async intent(text: string, context: string, hasPicture: boolean, requestId: string): Promise<ImageIntent | null> {
+  async intent(text: string, context: string, hasPicture: boolean, requestId: string, hasVideo = false): Promise<ImageIntent | null> {
     if (!this.client.isConfigured()) return null;
     try {
       const res = await this.client.complete({
@@ -237,7 +248,8 @@ export class ImageGenerationService {
               INTENT_GUIDE +
               (hasPicture
                 ? '\n\nThere is an existing picture: one Leo made earlier in this chat or one the user attached.'
-                : '\n\nThere is no existing picture in this chat, so "edit", "animate" and "animate_gif" are not possible.'),
+                : '\n\nThere is no existing picture in this chat, so "edit", "animate" and "animate_gif" are not possible.') +
+              (hasVideo ? VIDEO_FOLLOW_UP_NOTE : ''),
           },
           { role: 'user', content: `${context ? `<conversation>\n${context}\n</conversation>\n\n` : ''}LAST message: ${text.slice(0, 1000)}` },
         ],
@@ -245,6 +257,8 @@ export class ImageGenerationService {
       const action = /"action"\s*:\s*"(create|edit|video|animate|gif|animate_gif|none)"/.exec(res.content)?.[1] as ImageIntent | undefined;
       if (!action) return null;
       if (hasPicture) return action;
+      // A change to Leo's video: the caller makes it a new video
+      if (hasVideo && action === 'edit') return action;
       return action === 'edit' ? 'create' : action === 'animate' ? 'video' : action === 'animate_gif' ? 'gif' : action;
     } catch (err) {
       this.logger.warn(`[${requestId}] Image intent check failed (${(err as Error).message}); using the word rules`);
