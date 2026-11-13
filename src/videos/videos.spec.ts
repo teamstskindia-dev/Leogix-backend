@@ -167,3 +167,73 @@ describe('questions about what Leo can do never make a video', () => {
     expect(isVideoRequest(text)).toBe(true);
   });
 });
+
+describe('video requests without a subject, and lengths from the chat', () => {
+  it('spots "video banao" with nothing about what it shows', async () => {
+    const { lacksVideoSubject } = await import('./video-intent.js');
+    expect(lacksVideoSubject('Video banao')).toBe(true);
+    expect(lacksVideoSubject('make a video')).toBe(true);
+    expect(lacksVideoSubject('Create a video of 10 second')).toBe(true);
+    expect(lacksVideoSubject('cat ka video banao')).toBe(false);
+    expect(lacksVideoSubject('make a video of a tiger')).toBe(false);
+  });
+
+  it('takes the length the user gave earlier in the chat, newest first', async () => {
+    const { secondsFromContext } = await import('./video-intent.js');
+    expect(secondsFromContext('User: 10 second ka Diwali video banao\nLeo: Ye raha aapka video!')).toBe(10);
+    expect(secondsFromContext('User: 5 sec ka\nUser: ab 8 second ka')).toBe(8);
+    expect(secondsFromContext('Leo: a 10 second video')).toBeUndefined();
+    expect(secondsFromContext(undefined)).toBeUndefined();
+  });
+});
+
+describe('VideoGenerationService.plan', () => {
+  const settings = { apiKey: 'k', baseUrl: 'https://or.test/api/v1', appName: 'Ask Leo' };
+  const planner = (answer: object) => {
+    const complete = vi.fn(async () => ({ content: JSON.stringify(answer) }));
+    return { svc: new VideoGenerationService({ isConfigured: () => true, complete } as any, settings, loadRoutingConfig({})), complete };
+  };
+
+  it('asks what to show for "video banao" with no chat, without calling the planner', async () => {
+    const { svc, complete } = planner({});
+    const plan = await svc.plan('Video banao', false, 'r', 'pro');
+    expect(plan.ask).toBe(true);
+    expect(plan.reply).toMatch(/kya dikhana hai/);
+    expect(complete).not.toHaveBeenCalled();
+  });
+
+  it('keeps the length said earlier in the chat and notes a length over the limit', async () => {
+    const { svc } = planner({ seconds: 5, prompt: 'fireworks', reply: 'Ye raha aapka video!' });
+    const followUp = await svc.plan('isme fireworks bhi daalo', false, 'r', 'pro', {}, 'User: 10 second ka Diwali video banao\nLeo: Ye raha aapka video!');
+    expect(followUp.seconds).toBe(10);
+    const long = await svc.plan('20 second ka video banao tiger ka', false, 'r', 'pro');
+    expect(long.seconds).toBe(10);
+    expect(long.askedSeconds).toBe(20);
+  });
+
+  it('passes on what a single clip cannot do, and the planner may ask when nothing says what to show', async () => {
+    const { svc } = planner({ prompt: 'club', reply: 'Ye raha aapka video!', note: 'Asli Bollywood gaana nahi laga sakte.' });
+    expect((await svc.plan('club video with Gafur songs', false, 'r', 'pro')).note).toMatch(/gaana/);
+    const asks = planner({ prompt: '', reply: 'Kis cheez ka video?', ask: true });
+    expect((await asks.svc.plan('ek video aur', false, 'r', 'pro', {}, 'User: hi\nLeo: hello')).ask).toBe(true);
+  });
+});
+
+describe('length notes', () => {
+  const settings = { apiKey: 'k', baseUrl: 'https://or.test/api/v1', appName: 'Ask Leo' };
+  const svc = new VideoGenerationService({ isConfigured: () => true, complete: async () => ({ content: '{"prompt":"x","reply":"ok"}' }) } as any, settings, loadRoutingConfig({}));
+
+  it('a GIF never gets a length note; a video remembers the length written in the message', async () => {
+    expect((await svc.plan('10 second ka gif banao billi ka', false, 'r', 'pro', { gif: true })).askedSeconds).toBeUndefined();
+    expect((await svc.plan('10 second ka video banao billi ka', false, 'r', 'pro')).askedSeconds).toBe(10);
+    // A length from earlier in the chat is used, but the note is only for a length asked now
+    expect((await svc.plan('isme fireworks daalo', false, 'r', 'pro', {}, 'User: 10 second ka video')).askedSeconds).toBeUndefined();
+  });
+
+  it('says the plan limit, the sound model, or just the length made', async () => {
+    const { lengthNote } = await import('./video-generation.service.js');
+    expect(lengthNote('20 second ka video banao', 20, 10, 10)).toMatch(/max 10 second/);
+    expect(lengthNote('10 second ka video banao', 10, 8, 10, true)).toMatch(/awaaz wala model/);
+    expect(lengthNote('10 second ka video banao', 10, 8, 10)).toMatch(/is baar ye 8 second/);
+  });
+});
