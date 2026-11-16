@@ -1,0 +1,118 @@
+import { describe, expect, it, vi } from 'vitest';
+import { inUserLanguage, isImageRequest, refusesMedia } from '../images/image-intent.js';
+import { asksVideoChange, wantsSound } from '../videos/video-intent.js';
+import { VideoGenerationService } from '../videos/video-generation.service.js';
+import { ImageGenerationService } from '../images/image-generation.service.js';
+import { loadRoutingConfig } from '../llm/config/routing.config.js';
+import { loadOpenRouterSettings } from '../llm/openrouter.settings.js';
+import { mediaNote, withMediaNotes } from './ai.service.js';
+
+// Word rules and planners, checked against a tester's real messages (Nov 2026)
+describe('refusesMedia', () => {
+  it.each([
+    "Don't create any image it's an order",
+    'do not generate images',
+    'stop generating',
+    'Brother before creating any image it will be good to discuss before creating it',
+    'image mat banao',
+    'abhi kuch mat banao',
+    'pehle baat karte hain',
+    'अभी इमेज मत बनाओ',
+  ])('"%s" says not to make anything', (t) => expect(refusesMedia(t)).toBe(true));
+
+  it.each([
+    'logo banao red aur white',
+    'Yee video achi nahi lagi, dusri banao',
+    "make the logo but don't make it red",
+    'Drone shot should be real yee sab nhi dikhana nature vagera',
+    'अपना लोगो बनाओ',
+  ])('"%s" is not a refusal', (t) => expect(refusesMedia(t)).toBe(false));
+});
+
+describe('asksVideoChange (right after a video)', () => {
+  it.each([
+    'Bhai, Hindi mein Hindi chahiye Hindi. Hindi news, Hindi audio.',
+    'Iski audio bhi English chal rahi hai, Hindi audio chahiye',
+    'Drone shot should be real yee sab nhi dikhana nature vagera',
+    'isko 10 second ka karo',
+  ])('"%s" asks for a changed clip', (t) => expect(asksVideoChange(t)).toBe(true));
+
+  it.each(['isme audio Hindi mein hai kya?', 'Okay?', 'thanks bhai', 'how to edit audio in a video'])('"%s" does not', (t) =>
+    expect(asksVideoChange(t)).toBe(false),
+  );
+});
+
+describe('sound and language', () => {
+  it('narration, voiceover and a news anchor want sound', () => {
+    expect(wantsSound('add audio of the narations given in the story board in hindi')).toBe(true);
+    expect(wantsSound('anchor news hindi language mee bolni chiye')).toBe(true);
+    expect(wantsSound('make a voiceover for it')).toBe(true);
+  });
+
+  it('a Hinglish request never gets an English caption', () => {
+    expect(inUserLanguage('Iski ekdam behtareen si drone video bana de', "Here's your amazing drone video!", 'Ye raha aapka video!')).toBe('Ye raha aapka video!');
+    expect(inUserLanguage('Iski ekdam behtareen si drone video bana de', 'Ye raha aapka drone video!', 'x')).toBe('Ye raha aapka drone video!');
+    expect(inUserLanguage('make a drone video', "Here's your drone video!", 'x')).toBe("Here's your drone video!");
+  });
+
+  it('existing picture requests still work', () => {
+    expect(isImageRequest('logo bana do Bharat Times ka')).toBe(true);
+  });
+});
+
+describe('media notes for the chat history', () => {
+  it('marks only the replies that carried a picture or video, in order', () => {
+    const msgs = [
+      { role: 'user', content: 'logo banao' },
+      { role: 'assistant', content: 'Ye raha logo!' },
+      { role: 'user', content: 'video banao' },
+      { role: 'assistant', content: 'Sir, kya dikhana hai?' },
+      { role: 'assistant', content: 'Ye raha logo!' },
+    ];
+    const out = withMediaNotes(msgs, [
+      { content: 'Ye raha logo!', media: [{ kind: 'image', mimeType: 'image/png', prompt: 'logo one' }] },
+      { content: 'Ye raha logo!', media: [{ kind: 'image', mimeType: 'image/png', prompt: 'logo two' }] },
+    ]);
+    expect(out[1].content).toContain('It shows: logo one');
+    expect(out[3].content).toBe('Sir, kya dikhana hai?');
+    expect(out[4].content).toContain('It shows: logo two');
+  });
+
+  it('names GIFs and videos', () => {
+    expect(mediaNote([{ kind: 'image', mimeType: 'image/gif', prompt: null }])).toBe('[Leo created a GIF in this reply and the user saw it]');
+    expect(mediaNote([{ kind: 'video', mimeType: 'video/mp4', prompt: 'x' }])).toContain('a video in this reply');
+  });
+});
+
+describe("planners look at the user's picture", () => {
+  const settings = { apiKey: 'k', baseUrl: 'https://or.test/api/v1', appName: 'Ask Leo' };
+
+  it('the video planner gets the photo, and use_picture:false is kept', async () => {
+    const complete = vi.fn(async (_p: any) => ({ content: JSON.stringify({ prompt: 'p', reply: 'Ye raha aapka video!', use_picture: false }) }));
+    const svc = new VideoGenerationService({ isConfigured: () => true, complete } as any, settings as any, loadRoutingConfig({}));
+    const plan = await svc.plan('is storyboard ki video banao', true, 'r', 'pro', {}, '', 'data:image/jpeg;base64,AAA');
+    const user = complete.mock.calls[0][0].messages.at(-1);
+    expect(user.content[1]).toEqual({ type: 'image_url', image_url: { url: 'data:image/jpeg;base64,AAA' } });
+    expect(plan.usePicture).toBe(false);
+  });
+
+  it('if the planner cannot look at the picture, it plans from the words', async () => {
+    const complete = vi
+      .fn()
+      .mockRejectedValueOnce(new Error('image input not supported'))
+      .mockResolvedValueOnce({ content: JSON.stringify({ prompt: 'p', reply: 'Ye raha aapka video!' }) });
+    const svc = new VideoGenerationService({ isConfigured: () => true, complete } as any, settings as any, loadRoutingConfig({}));
+    const plan = await svc.plan('isko animate karo', true, 'r', 'pro', {}, '', 'data:image/jpeg;base64,AAA');
+    expect(plan.method).toBe('llm');
+    expect(typeof complete.mock.calls[1][0].messages.at(-1).content).toBe('string');
+  });
+
+  it('the image planner sees the drawing to edit', async () => {
+    const complete = vi.fn(async (_p: any) => ({ content: JSON.stringify({ prompt: 'p', reply: 'r' }), finishReason: 'stop', servedModel: 'x', usage: {} }));
+    const svc = new ImageGenerationService({ isConfigured: () => true, complete } as any, loadOpenRouterSettings({ OPENROUTER_API_KEY: 'k' }), loadRoutingConfig({}));
+    await svc.plan('isko design kar as per drawing', 1, 'r', 'pro', {}, '', ['data:image/jpeg;base64,PLAN']);
+    const call = complete.mock.calls[0][0];
+    expect(call.messages.at(-1).content[1].image_url.url).toBe('data:image/jpeg;base64,PLAN');
+    expect(call.messages[0].content).toContain('floor plan, drawing or sketch');
+  });
+});

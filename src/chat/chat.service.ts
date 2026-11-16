@@ -1,4 +1,4 @@
-import { Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service.js';
 import { DEFAULT_MODEL } from '../ai/models.js';
 import { lostVideoReply } from '../videos/video-generation.service.js';
@@ -6,7 +6,7 @@ import { CreateConversationDto, UpdateConversationDto } from './dto/conversation
 
 const SEARCH_LIMIT = 30;
 // What the browser may see of a chat: never which model answered, nor the memory summary
-const PUBLIC_CONVERSATION = { id: true, title: true, pinnedAt: true, createdAt: true, updatedAt: true } as const;
+const PUBLIC_CONVERSATION = { id: true, title: true, pinnedAt: true, projectId: true, createdAt: true, updatedAt: true } as const;
 // A video reply still without its clip after this long was lost (e.g. a server restart)
 const VIDEO_PENDING_MS = 10 * 60_000;
 
@@ -143,12 +143,18 @@ export class ChatService {
     if (!existing) {
       throw new NotFoundException('Conversation not found');
     }
+    // Only into a project of the same user
+    if (data.projectId) {
+      const project = await this.prisma.project.findFirst({ where: { id: data.projectId, userId }, select: { id: true } });
+      if (!project) throw new BadRequestException('Project not found');
+    }
     const result = await this.prisma.conversation.updateMany({
       where: { id, userId },
       data: {
         title: data.title,
         model: data.model,
         pinnedAt: data.pinned === undefined ? undefined : data.pinned ? new Date() : null,
+        projectId: data.projectId,
         // Renaming or pinning isn't activity: keep the chat in its date group
         updatedAt: existing.updatedAt,
       },

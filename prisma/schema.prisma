@@ -27,6 +27,7 @@ model User {
   payments      Payment[]
   memories      UserMemory[]
   attachments   Attachment[]
+  projects      Project[]
   createdAt     DateTime       @default(now())
   updatedAt     DateTime       @updatedAt
 
@@ -42,6 +43,9 @@ model Conversation {
   summarizedCount Int     @default(0)
   // Set when the user pins the chat to the top of the sidebar
   pinnedAt        DateTime?
+  // The project (folder) this chat belongs to; its instructions and files reach the model
+  projectId       String?
+  project         Project?  @relation(fields: [projectId], references: [id], onDelete: SetNull)
   userId    String?
   user      User?     @relation(fields: [userId], references: [id], onDelete: Cascade)
   messages  Message[]
@@ -49,6 +53,7 @@ model Conversation {
   updatedAt DateTime  @updatedAt
 
   @@index([userId, updatedAt])
+  @@index([projectId, updatedAt])
   @@map("conversations")
 }
 
@@ -201,9 +206,31 @@ model Attachment {
   size          Int
   storagePath   String
   extractedText String?  @db.Text
+  // Set for a file added to a project's knowledge (it then belongs to no message)
+  projectId     String?
+  project       Project? @relation(fields: [projectId], references: [id], onDelete: Cascade)
   createdAt     DateTime @default(now())
 
   @@index([userId, createdAt])
   @@index([messageId])
+  @@index([projectId])
   @@map("attachments")
+}
+
+// A folder of chats (like Claude / ChatGPT Projects): its instructions and files are given to
+// the model in every chat inside it. Deleting a project keeps its chats (they move out of it).
+model Project {
+  id            String         @id @default(uuid())
+  userId        String
+  user          User           @relation(fields: [userId], references: [id], onDelete: Cascade)
+  name          String
+  // How Leo should answer in this project, e.g. "reply in Hindi" or "you are my tax advisor"
+  instructions  String?        @db.Text
+  conversations Conversation[]
+  files         Attachment[]
+  createdAt     DateTime       @default(now())
+  updatedAt     DateTime       @updatedAt
+
+  @@index([userId, updatedAt])
+  @@map("projects")
 }

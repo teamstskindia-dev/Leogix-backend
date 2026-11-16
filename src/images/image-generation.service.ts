@@ -15,7 +15,7 @@ import {
   type ImageModel,
   type ImageStyle,
 } from './image-models.js';
-import { guessAspectRatio, guessImageStyle } from './image-intent.js';
+import { guessAspectRatio, guessImageStyle, inUserLanguage } from './image-intent.js';
 
 /** What to create, decided from the user's request before any image model is called. */
 export interface ImagePlan {
@@ -48,6 +48,8 @@ export interface GeneratedImage {
   latencyMs: number;
   // Models tried before this one succeeded
   fallbackCount: number;
+  // Why each of those failed ("x-ai/grok-imagine-image-quality: 400 …"), for the admin log
+  failures?: string[];
 }
 
 /** The image model refused the request for content reasons: retrying another model won't help. */
@@ -103,7 +105,8 @@ const OPTIONS_NOTE = (o: ImageOptions) =>
   `\n\nThe user chose${o.style ? ` the style "${o.style}"` : ''}${o.style && o.aspectRatio ? ' and' : ''}${o.aspectRatio ? ` the shape ${o.aspectRatio}` : ''}: use exactly that.`;
 
 const EDIT_NOTE = (n: number) =>
-  `\n\nThe user attached ${n} picture(s) to change. Write "prompt" as an instruction for the change only (for example "Remove the background and replace it with a clean white studio background; keep the person, pose and lighting exactly the same."). Use "style": "photo".`;
+  `\n\nThe user attached ${n} picture(s) to change. Write "prompt" as an instruction for the change only (for example "Remove the background and replace it with a clean white studio background; keep the person, pose and lighting exactly the same."). Use "style": "photo".` +
+  ' When the pictures are shown to you, look at them carefully and name what must stay (objects, text, colours, layout). If a picture is a floor plan, drawing or sketch, the result must follow it exactly: the same room shape, walls, doors, windows, furniture positions and labelled dimensions, turned into a realistic design.';
 
 // The conversation, plus what Leo's latest picture shows: "another one", "same but at night" and
 // "iska gif bana do" keep the same subject instead of inventing a new one
@@ -119,16 +122,24 @@ const INTENT_GUIDE = `You decide what the user's LAST message asks Ask Leo to ma
 - "gif": a new GIF or animated sticker made from a description ("a gif of a dancing cat", "happy diwali ka gif bana do").
 - "animate_gif": the existing picture turned into a GIF or animated image ("is image ka gif bana do", "convert this to gif", "same ka animated gif", "this is not a gif, make it animated").
 - "none": everything else: questions (also "can you make images / videos / gifs?"), text answers, documents, Excel / PDF / Word / PowerPoint files, code, video scripts, advice about pictures or videos, or writing a prompt for them to use elsewhere.
+  Also "none": a reaction or complaint about Leo's last result that doesn't ask for a new one ("yeh kya bana diya?", "bhai same hai", "kaha hai?", "okay?", "sunle meri", "acha nahi lag raha, tu bata kya karein?", "did you understand the drawing?"); asking Leo's opinion or ideas; telling Leo NOT to make anything ("don't create any image", "image mat banao") or to discuss first ("pehle discuss karte hain"). Leo answers those in text.
+  A complaint WITH a clear request for a new version ("acha nahi laga, dusra bana do", "make it better") is "create" / "edit" / "video".
+A video of a storyboard, script, plan or scene list ("is storyboard ki video banao") films the scenes it describes: "video", not "animate".
 A GIF is always "gif" or "animate_gif", never "create" or "edit": a still picture is not a GIF.`;
+
+// What the user told Leo earlier (long-term memory), e.g. "discuss image ideas before creating"
+const PREFERENCES_NOTE = (memories: string[]) =>
+  `\n\nWhat this user told Leo earlier (follow it):\n${memories.map((m) => `- ${m}`).join('\n')}\n` +
+  'If they want ideas discussed before anything is created, choose an action other than "none" only when the LAST message clearly says to make it now ("ab bana do", "go ahead", "create it").';
 
 // Leo's newest creation in the chat is a video: changes to it are a new video, not a picture
 const VIDEO_FOLLOW_UP_NOTE =
-  '\n\nLeo\'s latest creation in this chat is a VIDEO. A change or follow-up to it ("different camera angles", "zoom in zoom out", "add a Bollywood song", "make it 10 seconds", "same scene part 2", "this is not looking good, make it better") is "video" (or "gif" if it was a GIF), never "create" or "edit". Only an explicit picture / image / photo / poster request is "create".';
+  '\n\nLeo\'s latest creation in this chat is a VIDEO. A change or follow-up to it ("different camera angles", "zoom in zoom out", "add a Bollywood song", "make it 10 seconds", "same scene part 2", "this is not looking good, make it better", "Hindi mein chahiye, Hindi audio", "audio Hindi karo", "real drone shot hona chahiye", "nature mat dikhao") is "video" (or "gif" if it was a GIF), never "create" or "edit". Only an explicit picture / image / photo / poster request is "create". A reaction or question without a change ("kaisa laga?", "okay?") is still "none".';
 
 /** What a message asks for: a new picture, a change to the existing picture, a video, a GIF, or a text answer. */
 export type ImageIntent = 'create' | 'edit' | 'video' | 'animate' | 'gif' | 'animate_gif' | 'none';
 
-const HINGLISH = /\b(?:banao|bana do|banade|mujhe|mera|meri|ek|ki|ka|ke|hai|karo|chahiye|aur|wala|wali)\b/i;
+const HINGLISH = /\b(?:banao|bana do|banade|bana de|bnao|bna de|mujhe|mera|meri|ek|ki|ka|ke|hai|karo|chahiye|chiye|aur|wala|wali|iski|iska|isko|isme|yeh|yee|bhai|nahi|nhi|mein)\b/i;
 const defaultReply = (text: string) => (/[ऀ-ॿ]/.test(text) ? 'यह रही आपकी इमेज!' : HINGLISH.test(text) ? 'Ye rahi aapki image!' : "Here's your image!");
 
 // An image takes 5-90 seconds depending on the model
@@ -171,6 +182,8 @@ export class ImageGenerationService {
     options: ImageOptions = {},
     // Recent turns of the chat, so "image generate krke do" knows what was being discussed
     context?: string,
+    // The pictures to change (data URLs), so the planner sees them instead of guessing
+    referenceUrls: string[] = [],
   ): Promise<ImagePlan> {
     const guessedStyle: ImageStyle = references ? 'edit' : (options.style ?? guessImageStyle(text));
     const fallback: ImagePlan = {
@@ -184,14 +197,16 @@ export class ImageGenerationService {
     };
     if (!this.client.isConfigured()) return fallback;
     const choices = affordableImageModels(tier, references > 0);
+    const shown = referenceUrls.slice(0, 2);
     try {
-      const res = await this.client.complete({
+      const askPlanner = (withPictures: boolean) =>
+        this.client.complete({
         requestId: `${requestId}:image-plan`,
         model: process.env.IMAGE_PLANNER_MODEL || this.routingConfig.classifier.llmModel,
         maxTokens: 600,
         temperature: 0.3,
         jsonMode: true,
-        timeoutMs: 10_000,
+        timeoutMs: withPictures ? 20_000 : 10_000,
         messages: [
           {
             role: 'system',
@@ -202,9 +217,22 @@ export class ImageGenerationService {
               (options.style || options.aspectRatio ? OPTIONS_NOTE(options) : '') +
               (context ? CONTEXT_NOTE(context) : ''),
           },
-          { role: 'user', content: text.slice(0, 2000) },
+          {
+            role: 'user',
+            content:
+              withPictures && shown.length
+                ? [{ type: 'text', text: text.slice(0, 2000) }, ...shown.map((url) => ({ type: 'image_url' as const, image_url: { url } }))]
+                : text.slice(0, 2000),
+          },
         ],
       });
+      // Seeing the pictures is best; if that call fails, plan from the words alone
+      const res = shown.length
+        ? await askPlanner(true).catch((err: Error) => {
+            this.logger.warn(`[${requestId}] Image planner could not look at the picture (${err.message}); planning from the words`);
+            return askPlanner(false);
+          })
+        : await askPlanner(false);
       const json = JSON.parse(res.content.slice(res.content.indexOf('{'), res.content.lastIndexOf('}') + 1));
       const style = references ? 'edit' : (options.style ?? IMAGE_STYLES.find((s) => s === json.style && s !== 'edit') ?? fallback.style);
       // Only a model this user may use; otherwise the best ranked one for the kind of picture
@@ -213,7 +241,7 @@ export class ImageGenerationService {
         style,
         aspectRatio: options.aspectRatio ?? ASPECT_RATIOS.find((r) => r === json.aspect_ratio) ?? fallback.aspectRatio,
         prompt: typeof json.prompt === 'string' && json.prompt.trim() ? json.prompt.trim().slice(0, 3000) : fallback.prompt,
-        reply: typeof json.reply === 'string' && json.reply.trim() ? json.reply.trim().slice(0, 300) : fallback.reply,
+        reply: inUserLanguage(text, typeof json.reply === 'string' ? json.reply.trim().slice(0, 300) : '', fallback.reply),
         blocked: json.blocked === true,
         method: 'llm',
         modelId: chosen?.id ?? pickImageModels(style, tier)[0]?.id,
@@ -231,7 +259,7 @@ export class ImageGenerationService {
    * text answer. `hasPicture`: Leo made a picture recently or the user attached one now.
    * Returns null when the model can't be asked (the word rules decide then).
    */
-  async intent(text: string, context: string, hasPicture: boolean, requestId: string, hasVideo = false): Promise<ImageIntent | null> {
+  async intent(text: string, context: string, hasPicture: boolean, requestId: string, hasVideo = false, memories: string[] = []): Promise<ImageIntent | null> {
     if (!this.client.isConfigured()) return null;
     try {
       const res = await this.client.complete({
@@ -249,7 +277,8 @@ export class ImageGenerationService {
               (hasPicture
                 ? '\n\nThere is an existing picture: one Leo made earlier in this chat or one the user attached.'
                 : '\n\nThere is no existing picture in this chat, so "edit", "animate" and "animate_gif" are not possible.') +
-              (hasVideo ? VIDEO_FOLLOW_UP_NOTE : ''),
+              (hasVideo ? VIDEO_FOLLOW_UP_NOTE : '') +
+              (memories.length ? PREFERENCES_NOTE(memories.slice(0, 20)) : ''),
           },
           { role: 'user', content: `${context ? `<conversation>\n${context}\n</conversation>\n\n` : ''}LAST message: ${text.slice(0, 1000)}` },
         ],
@@ -280,16 +309,18 @@ export class ImageGenerationService {
     const models = this.modelsToTry(plan, tier);
     const startedAt = Date.now();
     let lastError: Error = new ServiceUnavailableException('Could not create the image. Please try again.');
+    const failures: string[] = [];
 
     for (let i = 0; i < models.length; i++) {
       const model = models[i];
       try {
         const image = await this.callModel(model, plan, references, signal);
-        return { ...image, model, latencyMs: Date.now() - startedAt, fallbackCount: i };
+        return { ...image, model, latencyMs: Date.now() - startedAt, fallbackCount: i, ...(failures.length ? { failures } : {}) };
       } catch (err) {
         // Content refusals and a used-up key fail the same way on every model: no backups
         if (err instanceof ImageBlockedError || err instanceof ServiceUnavailableException || signal?.aborted) throw err;
         lastError = err as Error;
+        failures.push(`${model.id}: ${lastError.message}`.slice(0, 200));
         this.logger.warn(`Image model ${model.id} failed: ${lastError.message}${i + 1 < models.length ? '; trying the backup' : ''}`);
       }
     }

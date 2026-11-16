@@ -61,6 +61,7 @@ function makeService(prisma = makePrisma(), routeImpl?: () => Promise<any>) {
     linkToMessage: vi.fn().mockResolvedValue(undefined),
     latestGeneratedImages: vi.fn().mockResolvedValue([]),
     latestGeneratedVideo: vi.fn().mockResolvedValue(undefined),
+    generatedReplies: vi.fn().mockResolvedValue([]),
     imageDataUrls: vi.fn().mockResolvedValue([]),
     createGenerated: vi.fn().mockResolvedValue({ id: 'img-1', name: 'leo-photo.png', kind: 'image', mimeType: 'image/png', size: 10 }),
   };
@@ -77,6 +78,8 @@ function makeService(prisma = makePrisma(), routeImpl?: () => Promise<any>) {
     modelsToTry: vi.fn().mockReturnValue([{ id: 'x-ai/grok-imagine-video-1.5-lite', usdPerSecond: 0.03 }]),
     generate: vi.fn().mockResolvedValue({ data: Buffer.from('v'), mediaType: 'video/mp4', model: { id: 'x-ai/grok-imagine-video-1.5-lite', name: 'Grok Lite' }, seconds: 5, costUsd: 0.15, latencyMs: 30000, fallbackCount: 0 }),
   };
+  // Chats outside a project unless a test says otherwise
+  const projects = { contextFor: vi.fn().mockResolvedValue(undefined), ownedId: vi.fn().mockResolvedValue(undefined) };
   const service = new AiService(
     prisma as any,
     router as any,
@@ -91,9 +94,10 @@ function makeService(prisma = makePrisma(), routeImpl?: () => Promise<any>) {
     attachments as any,
     images as any,
     videos as any,
+    projects as any,
   );
   vi.spyOn(service, 'generateSmartTitle').mockResolvedValue('Test Title');
-  return { service, router, gateway, tracker, prisma, quota, userMemory, attachments, images, videos };
+  return { service, router, gateway, tracker, prisma, quota, userMemory, attachments, images, videos, projects };
 }
 
 describe('AiService long-term memory (across chats)', () => {
@@ -534,7 +538,8 @@ describe('AiService image creation', () => {
     attachments.imageDataUrls.mockResolvedValue(['data:image/jpeg;base64,AAA']);
     const prepared = await service.prepare({ conversationId: CONV_ID, messages: [{ role: 'user', content: 'remove the background', attachmentIds: [FILE] }] }, OWNER as any);
     await collect(service.streamImage(prepared as any));
-    expect(images.plan).toHaveBeenCalledWith('remove the background', 1, expect.any(String), 'free', undefined, '');
+    // The planner also sees the photo itself, so its prompt matches what is in it
+    expect(images.plan).toHaveBeenCalledWith('remove the background', 1, expect.any(String), 'free', undefined, '', ['data:image/jpeg;base64,AAA']);
     expect(images.generate.mock.calls[0][2]).toEqual(['data:image/jpeg;base64,AAA']);
   });
 
@@ -850,5 +855,146 @@ describe('withPictureNote', () => {
   it('leaves the context alone when no prompt was kept (older pictures)', () => {
     expect(withPictureNote('User: hi', [{ extractedText: null }])).toBe('User: hi');
     expect(withPictureNote('', [])).toBe('');
+  });
+});
+
+// Taken from a tester's real chats (Nov 2026): each case is a message that went wrong
+describe('tester feedback regressions', () => {
+  const ask = (content: string, extra: Record<string, unknown> = {}) => ({ conversationId: CONV_ID, messages: [{ role: 'user' as const, content }], ...extra });
+  const LOGO = { id: 'img-9', kind: 'image', mimeType: 'image/png', userId: OWNER.id, extractedText: 'Bold Bharat Times logo, red and white' };
+  const VIDEO = { id: 'vid-9', kind: 'video', mimeType: 'video/mp4', userId: OWNER.id, extractedText: 'A Hindi news channel screen' };
+
+  it('the text model is told Leo really made the video in its earlier reply (no fake "video nahi bani" apology)', async () => {
+    const { service, attachments } = makeService();
+    attachments.generatedReplies.mockResolvedValue([
+      { content: 'Ye raha aapka live news video!', media: [{ kind: 'video', mimeType: 'video/mp4', prompt: 'A TV screen showing a live news channel' }] },
+    ]);
+    const prepared: any = await service.prepare(
+      {
+        conversationId: CONV_ID,
+        messages: [
+          { role: 'user', content: 'news channel ki video banao' },
+          { role: 'assistant', content: 'Ye raha aapka live news video!' },
+          { role: 'user', content: 'thanks, isme kya kya dikh raha hai?' },
+        ],
+      },
+      OWNER as any,
+    );
+    const leo = prepared.messages.find((m: any) => m.role === 'assistant');
+    expect(leo.content).toContain('[Leo created a video in this reply and the user saw it. It shows: A TV screen showing a live news channel]');
+    expect(SYSTEM_PROMPT).toContain("Never say it wasn't made");
+  });
+
+  it.each(['Bhai yee kya bna diya?', 'Bhai sunle meri plz', 'Bhai same hai', 'Yrr yee sab acha nhi lg rha tu bta kya karre?'])(
+    'a complaint right after a logo ("%s") is answered in text when the intent model says none',
+    async (text) => {
+      const { service, images, attachments } = makeService();
+      attachments.latestGeneratedImages.mockResolvedValue([LOGO]);
+      images.intent.mockResolvedValue('none');
+      const prepared = await service.prepare(ask(text), OWNER as any);
+      expect('image' in prepared).toBe(false);
+    },
+  );
+
+  it.each([
+    "Don't create any image it's an order",
+    'Brother before creating any image it will be good to discuss before creating it',
+    'abhi image mat banao, pehle baat karte hain',
+  ])('"%s" never makes a picture, even if the intent model says create', async (text) => {
+    const { service, images, attachments } = makeService();
+    attachments.latestGeneratedImages.mockResolvedValue([LOGO]);
+    images.intent.mockResolvedValue('create');
+    const prepared = await service.prepare(ask(text), OWNER as any);
+    expect('image' in prepared).toBe(false);
+    expect(images.intent).not.toHaveBeenCalled();
+  });
+
+  it('what the user asked Leo to remember ("discuss image ideas first") reaches the intent model', async () => {
+    const { service, images, attachments, userMemory } = makeService();
+    attachments.latestGeneratedImages.mockResolvedValue([LOGO]);
+    userMemory.list.mockResolvedValue([{ id: 'm', content: 'Prefers to discuss image ideas with Leo before any image is created.', createdAt: new Date() }]);
+    images.intent.mockResolvedValue('none');
+    await service.prepare(ask('Reception wall as per drawing only'), OWNER as any);
+    expect(images.intent.mock.calls[0][5]).toEqual(['Prefers to discuss image ideas with Leo before any image is created.']);
+  });
+
+  it('right after a video, "Hindi mein chahiye, Hindi audio" makes a new video even if the intent model says none', async () => {
+    const { service, images, attachments } = makeService();
+    attachments.latestGeneratedVideo.mockResolvedValue(VIDEO);
+    images.intent.mockResolvedValue('none');
+    const prepared = await service.prepare(ask('Bhai, Hindi mein Hindi chahiye Hindi. Hindi news, Hindi audio.'), OWNER as any);
+    expect('video' in prepared).toBe(true);
+  });
+
+  it('right after a video, a question stays a text answer', async () => {
+    const { service, images, attachments } = makeService();
+    attachments.latestGeneratedVideo.mockResolvedValue(VIDEO);
+    images.intent.mockResolvedValue('none');
+    const prepared = await service.prepare(ask('isme audio Hindi mein hai kya?'), OWNER as any);
+    expect('video' in prepared).toBe(false);
+  });
+
+  it('the video planner sees the attached photo, and a storyboard is not used as the first frame', async () => {
+    const { service, attachments, videos, prisma } = makeService();
+    (prisma.message as any).update = vi.fn().mockResolvedValue({});
+    attachments.findOwned.mockResolvedValue(new Map([['a1', { id: 'a1', kind: 'image', mimeType: 'image/jpeg', userId: OWNER.id }]]));
+    attachments.imageDataUrls.mockResolvedValue(['data:image/jpeg;base64,BUILDING']);
+    videos.plan.mockResolvedValue({ aspectRatio: '9:16', seconds: 10, audio: true, prompt: 'hands crocheting', reply: 'Ye raha aapka video!', blocked: false, method: 'llm', usePicture: false });
+    const prepared = await service.prepare(
+      { conversationId: CONV_ID, mode: 'video', messages: [{ role: 'user', content: 'Create a video for this story board of 10 seconds', attachmentIds: ['a1'] }] } as any,
+      OWNER as any,
+    );
+    for await (const _ of service.streamVideo(prepared as any)) void _;
+    expect(videos.plan.mock.calls[0][6]).toBe('data:image/jpeg;base64,BUILDING');
+    expect(videos.generate.mock.calls[0][2]).toBeUndefined();
+  });
+
+  it('a failed text answer is saved, so the chat does not look like the reply was deleted', async () => {
+    const { service, gateway, prisma } = makeService();
+    gateway.stream.mockImplementation(async function* () {
+      yield* [];
+      throw new Error('Key limit exceeded');
+    });
+    const prepared = await service.prepareChat(ask('This video is not looking good I want something unique'), OWNER as any);
+    await expect(async () => {
+      for await (const _ of service.streamChat(prepared)) void _;
+    }).rejects.toThrow();
+    const saved = prisma.message.create.mock.calls.map((c: any) => c[0].data).filter((d: any) => d.role === 'assistant');
+    expect(saved.at(-1).content).toMatch(/couldn't answer/);
+  });
+
+  it('video chat titles are never cut to "Create a video of"', () => {
+    const { service } = makeService();
+    expect((service as any).heuristicTitle('Create a video of 10 second')).toBe('New Video Request');
+    expect((service as any).heuristicTitle('Create a video for')).toBe('New Video Request');
+    expect((service as any).heuristicTitle('create a video of a tiger in the rain')).toBe('A tiger in the');
+  });
+});
+
+describe('projects', () => {
+  it("a chat inside a project gets the project's instructions and files, before the conversation", async () => {
+    const { service, projects } = makeService();
+    projects.contextFor.mockResolvedValue({ projectId: 'p-1', message: { role: 'system', content: 'PROJECT: always answer in Hindi' }, tokens: 9 });
+    const prepared = await service.prepareChat({ conversationId: CONV_ID, messages: [{ role: 'user', content: 'hello' }] }, OWNER as any);
+    // System messages reach the provider as one: the project part comes after Leo's own prompt
+    const system = prepared.messages[0].content as string;
+    expect(prepared.messages[0].role).toBe('system');
+    expect(system.indexOf('PROJECT: always answer in Hindi')).toBeGreaterThan(system.indexOf(SYSTEM_PROMPT.slice(0, 40)));
+    expect(prepared.messages.at(-1)).toMatchObject({ role: 'user', content: 'hello' });
+    expect(projects.contextFor).toHaveBeenCalledWith(OWNER.id, CONV_ID, undefined);
+  });
+
+  it('a new chat started in a project is saved in it (only a project of the same user)', async () => {
+    const { service, projects, prisma } = makeService();
+    projects.ownedId.mockResolvedValue('p-1');
+    await service.prepareChat({ conversationId: CONV_ID, projectId: 'p-1', messages: [{ role: 'user', content: 'hello' }] } as any, OWNER as any);
+    expect(projects.ownedId).toHaveBeenCalledWith(OWNER.id, 'p-1');
+    expect(prisma.conversation.upsert.mock.calls[0][0].create.projectId).toBe('p-1');
+  });
+
+  it('guests never look up projects', async () => {
+    const { service, projects } = makeService();
+    await service.prepareChat({ prompt: 'hello' });
+    expect(projects.contextFor).not.toHaveBeenCalled();
   });
 });
