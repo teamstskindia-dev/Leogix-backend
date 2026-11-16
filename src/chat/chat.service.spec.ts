@@ -134,3 +134,72 @@ describe('ChatService search', () => {
     expect(snip).toContain('deployment step uses nginx');
   });
 });
+
+describe('ChatService feedback', () => {
+  const MSG_ID = '0d6c2c55-1f7e-4c4b-9a43-5b1d2f3c4e5f';
+  function make() {
+    const prisma = {
+      ...makePrisma(),
+      message: { findMany: vi.fn().mockResolvedValue([]), findFirst: vi.fn() },
+      messageFeedback: {
+        findMany: vi.fn().mockResolvedValue([]),
+        upsert: vi.fn().mockResolvedValue({}),
+        deleteMany: vi.fn().mockResolvedValue({ count: 1 }),
+      },
+    };
+    return { prisma, service: new ChatService(prisma as any) };
+  }
+
+  it('saves a rating only on a reply in the user own chat', async () => {
+    const { prisma, service } = make();
+    prisma.message.findFirst.mockResolvedValue({ id: MSG_ID });
+    await expect(service.setFeedback(CONV_ID, MSG_ID, OWNER, 'down')).resolves.toEqual({ messageId: MSG_ID, feedback: 'down' });
+    expect(prisma.message.findFirst.mock.calls[0][0].where).toEqual({
+      id: MSG_ID,
+      conversationId: CONV_ID,
+      role: 'assistant',
+      conversation: { userId: OWNER },
+    });
+    expect(prisma.messageFeedback.upsert.mock.calls[0][0]).toMatchObject({
+      where: { messageId: MSG_ID },
+      create: { messageId: MSG_ID, userId: OWNER, rating: 'down' },
+      update: { rating: 'down' },
+    });
+  });
+
+  it('404s for someone else reply and saves nothing', async () => {
+    const { prisma, service } = make();
+    prisma.message.findFirst.mockResolvedValue(null);
+    await expect(service.setFeedback(CONV_ID, MSG_ID, OTHER, 'up')).rejects.toBeInstanceOf(NotFoundException);
+    expect(prisma.messageFeedback.upsert).not.toHaveBeenCalled();
+  });
+
+  it('null takes the rating back', async () => {
+    const { prisma, service } = make();
+    prisma.message.findFirst.mockResolvedValue({ id: MSG_ID });
+    await service.setFeedback(CONV_ID, MSG_ID, OWNER, null);
+    expect(prisma.messageFeedback.deleteMany).toHaveBeenCalledWith({ where: { messageId: MSG_ID } });
+    expect(prisma.messageFeedback.upsert).not.toHaveBeenCalled();
+  });
+
+  it('shows saved ratings when a chat opens, and still opens it if they cannot be read', async () => {
+    const { prisma, service } = make();
+    const createdAt = new Date();
+    prisma.conversation.findFirst.mockResolvedValue({
+      id: CONV_ID,
+      messages: [
+        { id: MSG_ID, role: 'assistant', content: 'hi', createdAt, model: 'x', attachments: [] },
+        { id: 'other', role: 'assistant', content: 'yo', createdAt, model: 'x', attachments: [] },
+      ],
+    });
+    prisma.messageFeedback.findMany.mockResolvedValue([{ messageId: MSG_ID, rating: 'up' }]);
+    const chat = await service.getConversation(CONV_ID, OWNER);
+    expect(chat.messages[0]).toMatchObject({ id: MSG_ID, feedback: 'up' });
+    expect(chat.messages[1]).not.toHaveProperty('feedback');
+
+    prisma.messageFeedback.findMany.mockRejectedValue(new Error('relation "message_feedback" does not exist'));
+    const again = await service.getConversation(CONV_ID, OWNER);
+    expect(again.messages).toHaveLength(2);
+    expect(again.messages[0]).not.toHaveProperty('feedback');
+  });
+});

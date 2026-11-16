@@ -31,6 +31,15 @@ export class UpdateConversationDto extends CreateConversationDto {
   projectId?: string | null;
 }
 
+export const FEEDBACK_RATINGS = ['up', 'down'] as const;
+export type FeedbackRating = (typeof FEEDBACK_RATINGS)[number];
+
+// Thumbs up / down on a reply; null takes it back
+export class MessageFeedbackDto {
+  @IsIn([...FEEDBACK_RATINGS, null], { message: 'rating must be "up", "down" or null' })
+  rating!: FeedbackRating | null;
+}
+
 export class SearchConversationsDto {
   @Transform(trim)
   @IsString()

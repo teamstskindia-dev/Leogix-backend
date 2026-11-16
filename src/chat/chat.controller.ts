@@ -3,6 +3,7 @@ import {
   Get,
   Post,
   Patch,
+  Put,
   Delete,
   Param,
   Query,
@@ -14,7 +15,12 @@ import {
 import { ChatService } from './chat.service.js';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard.js';
 import type { AuthenticatedRequest } from '../auth/authenticated-request.js';
-import { CreateConversationDto, SearchConversationsDto, UpdateConversationDto } from './dto/conversation.dto.js';
+import {
+  CreateConversationDto,
+  MessageFeedbackDto,
+  SearchConversationsDto,
+  UpdateConversationDto,
+} from './dto/conversation.dto.js';
 
 // Saved chat history is an account feature (like ChatGPT): guests can chat, but nothing is stored
 @Controller('chat')
@@ -53,6 +59,16 @@ export class ChatController {
     @Req() req: AuthenticatedRequest,
   ) {
     return await this.chatService.updateConversation(id, req.user!.id, body);
+  }
+
+  @Put('conversations/:id/messages/:messageId/feedback')
+  async setFeedback(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Param('messageId', ParseUUIDPipe) messageId: string,
+    @Body() body: MessageFeedbackDto,
+    @Req() req: AuthenticatedRequest,
+  ) {
+    return await this.chatService.setFeedback(id, messageId, req.user!.id, body.rating);
   }
 
   @Delete('conversations/:id')

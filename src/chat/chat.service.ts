@@ -1,8 +1,7 @@
-import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
+import { Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service.js';
 import { DEFAULT_MODEL } from '../ai/models.js';
-import { lostVideoReply } from '../videos/video-generation.service.js';
-import { CreateConversationDto, UpdateConversationDto } from './dto/conversation.dto.js';
+import { CreateConversationDto, type FeedbackRating, UpdateConversationDto } from './dto/conversation.dto.js';
 
 const SEARCH_LIMIT = 30;
 // What the browser may see of a chat: never which model answered, nor the memory summary
@@ -28,6 +27,8 @@ export function snippetAround(content: string, words: string[], before = 40, aft
 // Every query is scoped by userId, so a user can only ever see or touch their own conversations
 @Injectable()
 export class ChatService {
+  private readonly logger = new Logger(ChatService.name);
+
   constructor(private readonly prisma: PrismaService) {}
 
   async getAllConversations(userId: string) {
@@ -117,14 +118,49 @@ export class ChatService {
     // The model stays server-side; the page only learns that a video is still being made, so it
     // can show progress and pick the clip up when it is ready
     const now = Date.now();
+    const ratings = await this.feedbackFor(conversation.messages.map((m) => m.id));
     return {
       ...conversation,
-      messages: conversation.messages.map(({ model, ...m }) => {
-        if (model !== 'video' || m.attachments.length) return m;
-        // Still being made, or lost (the server restarted mid-clip): then say so instead of "being made"
-        return now - m.createdAt.getTime() < VIDEO_PENDING_MS ? { ...m, videoPending: true } : { ...m, content: lostVideoReply(m.content) };
-      }),
+      messages: conversation.messages.map(({ model, ...m }) => ({
+        ...m,
+        ...(model === 'video' && !m.attachments.length && now - m.createdAt.getTime() < VIDEO_PENDING_MS ? { videoPending: true } : {}),
+        ...(ratings.has(m.id) ? { feedback: ratings.get(m.id) } : {}),
+      })),
     };
+  }
+
+  /** The user's thumbs up / down on replies. Never breaks opening a chat (e.g. before the table exists). */
+  private async feedbackFor(messageIds: string[]): Promise<Map<string, string>> {
+    if (!messageIds.length) return new Map();
+    try {
+      const rows = await this.prisma.messageFeedback.findMany({
+        where: { messageId: { in: messageIds } },
+        select: { messageId: true, rating: true },
+      });
+      return new Map(rows.map((r) => [r.messageId, r.rating]));
+    } catch (err) {
+      this.logger.warn(`Could not load feedback: ${(err as Error).message}`);
+      return new Map();
+    }
+  }
+
+  /** Thumbs up / down on one of Leo's replies in the user's own chat; null clears it. */
+  async setFeedback(conversationId: string, messageId: string, userId: string, rating: FeedbackRating | null) {
+    const message = await this.prisma.message.findFirst({
+      where: { id: messageId, conversationId, role: 'assistant', conversation: { userId } },
+      select: { id: true },
+    });
+    if (!message) throw new NotFoundException('Message not found');
+    if (rating === null) {
+      await this.prisma.messageFeedback.deleteMany({ where: { messageId } });
+    } else {
+      await this.prisma.messageFeedback.upsert({
+        where: { messageId },
+        create: { messageId, userId, rating },
+        update: { rating },
+      });
+    }
+    return { messageId, feedback: rating };
   }
 
   async createConversation(userId: string, data: CreateConversationDto) {
