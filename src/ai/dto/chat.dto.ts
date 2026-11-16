@@ -98,6 +98,11 @@ export class ChatRequestDto {
   @IsUUID()
   conversationId?: string;
 
+  // A new chat started inside this project (a saved chat keeps the project it is in)
+  @IsOptional()
+  @IsUUID()
+  projectId?: string;
+
   // Answer the last user message again, replacing the previous reply
   @IsOptional()
   @IsBoolean()

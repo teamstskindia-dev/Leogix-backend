@@ -1,5 +1,5 @@
 import { Transform, Type } from 'class-transformer';
-import { IsBoolean, IsIn, IsInt, IsNotEmpty, IsOptional, IsString, Max, MaxLength, Min } from 'class-validator';
+import { IsBoolean, IsIn, IsInt, IsNotEmpty, IsOptional, IsString, IsUUID, Max, MaxLength, Min, ValidateIf } from 'class-validator';
 import { ALLOWED_MODEL_IDS } from '../../ai/models.js';
 
 const trim = ({ value }: { value: unknown }) => (typeof value === 'string' ? value.trim() : value);
@@ -23,6 +23,12 @@ export class UpdateConversationDto extends CreateConversationDto {
   @IsOptional()
   @IsBoolean()
   pinned?: boolean;
+
+  // Move the chat into one of the user's projects; null takes it out of its project
+  @IsOptional()
+  @ValidateIf((_, v) => v !== null)
+  @IsUUID()
+  projectId?: string | null;
 }
 
 export const FEEDBACK_RATINGS = ['up', 'down'] as const;

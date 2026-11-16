@@ -49,6 +49,38 @@ function asksIfLeoCan(t: string): boolean {
   return t.toLowerCase().split(/[^a-z0-9]+/).every((w) => !w || ABILITY_WORDS.has(w));
 }
 
+// "Don't create any image", "stop generating", "image mat banao", "kuch mat banao", "discuss before
+// creating", "pehle baat karte hain": the user says NOT to make anything now
+const REFUSES_MEDIA = [
+  /\b(?:don'?t|dont|do not|never|stop|no need to)\s+(?:create|creating|generate|generating|make|making|draw|drawing|send|sending)\s+(?:any\s+|more\s+|an?\s+|the\s+|new\s+)?(?:images?|pictures?|photos?|pics?|videos?|logos?|designs?|anything)\b/i,
+  /\bstop\s+(?:creating|generating|making)\b/i,
+  /\b(?:images?|pictures?|photos?|pics?|videos?|logos?|designs?|kuch(?:\s+bhi)?)\s+(?:abhi\s+|ab\s+)?(?:mat|mt|na|nahi|nhi)\s+(?:banao|bana|banana|banaiye|bnao|bna|bnana|generate|create)\b/i,
+  /\b(?:abhi|ab)\s+(?:kuch\s+)?(?:mat|mt)\s+(?:banao|bana|bnao|bna|generate|create)\b/i,
+  /\bdiscuss\b.{0,60}\bbefore\b|\bbefore\b.{0,60}\bdiscuss/i,
+  /\bpehle\s+(?:baat|discuss|discussion|samjh|plan)\b/i,
+  /(?:^|\s)मत\s+(?:बनाओ|बनाइए|बनाना)/,
+];
+
+/** The user says not to create anything now ("don't create any image", "pehle discuss karte hain"). */
+export function refusesMedia(text: string): boolean {
+  return REFUSES_MEDIA.some((r) => r.test(text));
+}
+
+// Common Hinglish words: a message written in Hindi with Latin letters
+const HINGLISH_WORDS =
+  /\b(?:banao|bana do|banade|bana de|bnao|bna de|bna do|mujhe|mera|meri|ek|ki|ka|ke|hai|karo|chahiye|chiye|aur|wala|wali|iski|iska|isko|isme|yeh|yee|bhai|nahi|nhi|mein|kar|kr|raha|rahi|aapka|aapki|ye)\b/i;
+
+/** The message is in Hindi (Devanagari) or Hinglish. */
+export function isHindiOrHinglish(text: string): boolean {
+  return /[ऀ-ॿ]/.test(text) || HINGLISH_WORDS.test(text);
+}
+
+/** A planner's reply line, unless it answered a Hindi / Hinglish request in English: then the fallback (in the user's language). */
+export function inUserLanguage(userText: string, reply: string, fallback: string): string {
+  if (!reply) return fallback;
+  return isHindiOrHinglish(userText) && !isHindiOrHinglish(reply) ? fallback : reply;
+}
+
 /** The user asks Leo to create a picture ("make an image of…", "logo banao", "draw a dragon"). */
 export function isImageRequest(text: string): boolean {
   const t = text.trim();

@@ -231,6 +231,28 @@ export class AttachmentsService {
   }
 
   /**
+   * Leo's replies in a chat that carried a picture, video or GIF it made, oldest first, with what
+   * each one shows. The browser sends Leo's earlier replies as text only ("Ye raha aapka video!"),
+   * so without this the text model thinks nothing was made and apologises for a "fake" reply.
+   */
+  async generatedReplies(
+    userId: string,
+    conversationId: string,
+    take = 40,
+  ): Promise<{ content: string; media: { kind: string; mimeType: string; prompt: string | null }[] }[]> {
+    const messages = await this.prisma.message.findMany({
+      where: { conversationId, role: 'assistant', conversation: { userId }, attachments: { some: { userId } } },
+      orderBy: { createdAt: 'desc' },
+      take,
+      select: { content: true, attachments: { where: { userId }, select: { kind: true, mimeType: true, extractedText: true } } },
+    });
+    return messages.reverse().map((m) => ({
+      content: m.content,
+      media: m.attachments.map((a) => ({ kind: a.kind, mimeType: a.mimeType, prompt: a.extractedText })),
+    }));
+  }
+
+  /**
    * Leo's video (or GIF) when it is the newest thing Leo made in its last `lookback` replies, so
    * "more angles", "add a song" or "part 2" right after it is read as a new video, not a picture.
    */
@@ -263,7 +285,7 @@ export class AttachmentsService {
   /** Files sent with a message belong to it from now on (and can no longer be removed on their own). */
   async linkToMessage(userId: string, ids: string[], messageId: string) {
     if (!ids.length) return;
-    await this.prisma.attachment.updateMany({ where: { id: { in: ids }, userId, messageId: null }, data: { messageId } });
+    await this.prisma.attachment.updateMany({ where: { id: { in: ids }, userId, messageId: null, projectId: null }, data: { messageId } });
   }
 
   async content(userId: string, id: string): Promise<{ row: Attachment; data: Buffer }> {
