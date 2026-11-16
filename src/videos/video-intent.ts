@@ -87,7 +87,20 @@ export function guessVideoSeconds(text: string): number | undefined {
 
 /** The user wants sound: speech, a song, music or sound effects. */
 export function wantsSound(text: string): boolean {
-  return /\b(sound|audio|voice|speak|speaking|says?|saying|talk|talking|dialogue|music|song|sing|singing|bolta|bolti|bole|bolte|awaaz|awaz|aawaz|gaana|gana|music ke saath)\b/i.test(text);
+  return /\b(sound|audio|voice|voiceover|voice-over|speak|speaking|says?|saying|talk|talking|dialogue|narrat\w*|anchor|announc\w*|music|song|sing|singing|bolta|bolti|bole|bolte|bolni|bolna|awaaz|awaz|aawaz|gaana|gana|music ke saath)\b|आवाज़|आवाज|ऑडियो/i.test(text);
+}
+
+// A change to the clip just made: its language or sound, realism, length, camera, what to leave out
+const VIDEO_CHANGE_TOPIC =
+  /\b(hindi|english|punjabi|marathi|tamil|telugu|bengali|gujarati|language|bhasha|audio|voice|awaaz|awaz|sound|music|gaana|narrat\w*|anchor|real|realistic|asli|seconds?|sec|lamba|lambi|angle|angles|zoom|slow|fast|camera|drone|shot|background|nature|colou?r|light|lights)\b|हिंदी|हिन्दी|आवाज़|आवाज/i;
+const VIDEO_CHANGE_ASK =
+  /\b(chahiye|chaiye|chiye|karo|kar do|krdo|kardo|kar de|banao|bana do|bana de|bnao|daalo|dalo|daal do|add|hona chahiye|honi chahiye|should be|make it|needs? to be|want|mat dikhao|mat dikhana|nhi dikhana|nahi dikhana|hatao|hata do)\b|चाहिए|करो|बनाओ/i;
+
+/** Right after Leo's video: "Hindi audio chahiye", "real drone shot hona chahiye" asks for a changed clip. */
+export function asksVideoChange(text: string): boolean {
+  const t = text.trim();
+  if (!t || /\?\s*$/.test(t) || NOT_A_CREATE_REQUEST.test(t)) return false;
+  return VIDEO_CHANGE_TOPIC.test(t) && VIDEO_CHANGE_ASK.test(t);
 }
 
 // Words that only ask for "a video" without saying of what: "video banao", "make a 10 second video"

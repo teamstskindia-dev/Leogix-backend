@@ -16,6 +16,7 @@ import {
   type VideoAspectRatio,
   type VideoModel,
 } from './video-models.js';
+import { inUserLanguage } from '../images/image-intent.js';
 import { guessVideoAspect, guessVideoSeconds, lacksVideoSubject, secondsFromContext, wantsSound } from './video-intent.js';
 
 /** What to film, decided from the user's request before any video model is called. */
@@ -39,6 +40,9 @@ export interface VideoPlan {
   note?: string;
   method: 'llm' | 'rules';
   modelId?: string;
+  // false: the picture is a storyboard, collage, plan or reference sheet; the clip films what it
+  // describes instead of starting from it
+  usePicture?: boolean;
 }
 
 /** Choices the user made in the "Create video" panel; they win over the planner's guesses. */
@@ -56,6 +60,8 @@ export interface GeneratedVideo {
   costUsd?: number;
   latencyMs: number;
   fallbackCount: number;
+  // Why the models tried first failed, for the admin log
+  failures?: string[];
 }
 
 /** The video model refused the request for content reasons: another model won't help. */
@@ -81,7 +87,8 @@ export class VideoFailedError extends ServiceUnavailableException {
   }
 }
 
-const HINGLISH = /\b(?:banao|bana do|banade|mujhe|mera|meri|ek|ki|ka|ke|hai|karo|chahiye|aur|wala|wali)\b/i;
+const HINGLISH =
+  /\b(?:banao|bana do|banade|bana de|bnao|bna de|bna do|mujhe|mera|meri|ek|ki|ka|ke|hai|karo|chahiye|chiye|aur|wala|wali|iski|iska|isko|isme|yeh|yee|bhai|nahi|nhi|mein|kar|kr)\b/i;
 const pickLanguage = (text: string, en: string, hinglish: string, hindi: string) =>
   /[ऀ-ॿ]/.test(text) ? hindi : HINGLISH.test(text) ? hinglish : en;
 
@@ -192,9 +199,10 @@ const PLANNER_GUIDE = `You plan a short video clip for an AI video generator. Re
 - aspect_ratio: the shape the user asked for; otherwise 9:16 for reels, shorts, stories, status and phone videos; 1:1 for square posts; else 16:9.
 - seconds: the length the user asked for, in this message or earlier in the conversation; otherwise 5.
 - audio: true only when the user wants sound: someone speaking or singing, dialogue, music, sound effects or ambient noise.
-- prompt: a detailed English prompt for the generator, 40 to 100 words: the subject, what moves and how (the action developing from start to end, not one motion repeated), the camera, the setting, lighting, mood and style (realistic, cinematic, anime, 3D cartoon). Keep every detail the user gave. Words someone must say go in double quotes, copied exactly (keep their language).
+- prompt: a detailed English prompt for the generator, 40 to 100 words: the subject, what moves and how (the action developing from start to end, not one motion repeated), the camera, the setting, lighting, mood and style (realistic, cinematic, anime, 3D cartoon). Keep every detail the user gave. Words someone must say go in double quotes, copied exactly (keep their language). Speech: when the user wants a narration, voiceover, news anchor, dialogue or someone speaking, write the actual lines to be spoken in double quotes, in the language the user wants (Hindi in Devanagari, e.g. "नमस्कार, भारत टाइम्स में आपका स्वागत है"), taken from the narration or script they gave (here or earlier in the conversation), shortened to fit the clip (about 2 to 3 words per second), and say who speaks, in which language and in what tone ("a warm, emotional female voice narrates in Hindi: ..."). Never leave speech as just "someone speaking in Hindi".
   The generator makes ONE continuous shot, no scene cuts. Make it lively: the camera moves (slow push-in, pull-out, orbit around the subject, tracking, crane or drone rise), and when the user asks for different angles, zoom in / zoom out, cinematic or dynamic shots, combine those camera moves within the one shot so the view keeps changing. Say "static camera" only when the user asks for a still camera. A dance shows varied moves, not the same step repeated.
-- reply: one short friendly sentence to the user, in the same language and script they wrote in (Hinglish stays Hinglish in Latin letters), naming only the subject, e.g. "Here's your video of the kitten playing!" or "Ye raha aapka Diwali video!". The clip doesn't exist yet: never claim text on screen, a song or music, several angles or scenes, a famous style or anything else you can't be sure it will show. No questions.
+- use_picture: only matters when a picture is attached: true when the clip should start from that picture (bring it to life, a drone shot of that building); false when the picture is a storyboard, collage, comic strip, floor plan, sketch or reference sheet and the user wants a video of what it describes. Otherwise true.
+- reply: one short friendly sentence to the user, in the same language and script they wrote in (Hinglish stays Hinglish in Latin letters; a Hinglish request never gets an English reply), naming only the subject, e.g. "Here's your video of the kitten playing!" or "Ye raha aapka Diwali video!". The clip doesn't exist yet: never claim text on screen, a song or music, several angles or scenes, a famous style or anything else you can't be sure it will show. No questions.
 - note: usually "". When the user asks for something a single clip can't do, one or two short sentences in their language saying what you did instead: several scenes, cuts, transitions or editing (one continuous shot with a moving camera instead); a specific real song, singer or film music (real songs can't be used; generic music or sound instead, or none); part two or continuing the exact previous clip (a new clip of the same scene, the exact clip can't be continued); exact text or a logo on screen (it may not come out accurate). Never mention the length; the app handles that.
 - ask: true only when neither the message nor the conversation says what the video should show (e.g. just "video banao" or "make a video"). Then "prompt" is "" and "reply" asks, in the user's language, what the video should show, with one or two short example ideas.
 - blocked: true only for sexual content or nudity, anything sexual involving someone who may be a minor, realistic videos meant to deceive about a real person, graphic gore, or hate symbols. Then "prompt" is "" and "reply" politely says you can't create that, in the user's language.
@@ -204,10 +212,12 @@ const modelList = (models: VideoModel[], seconds: number) =>
   '\n\nVideo models available for this user (id: best for; price for this clip; time):\n' +
   models.map((m) => `- ${m.id}: ${m.bestFor}; ~$${videoCostUsd(m, seconds).toFixed(2)}; ~${m.seconds}s`).join('\n');
 
-const IMAGE_NOTE = '\n\nThe clip starts from the picture the user gave: describe the motion and camera that bring THAT picture to life; don\'t describe a different scene.';
+const IMAGE_NOTE =
+  '\n\nThe user\'s picture is attached: look at it carefully. Unless "use_picture" is false, the clip starts from it: describe exactly what it shows (the building, people, objects, colours, materials, signs and their text, surroundings) and the motion and camera that bring THAT picture to life, adding only what the user asks for. Never describe a different scene or replace what is in the picture.';
 const CONTEXT_NOTE = (context: string) =>
   `\n\nThe conversation so far, for context only. The video is for the user's LAST message: take names, places, products and details it refers to from here. ` +
-  `When it is about Leo's latest picture or video ("same", "isko", "this", "yahi scene", "part 2", "more angles"), keep its subject, people, clothes, setting and style and change only what they ask.\n<conversation>\n${context}\n</conversation>`;
+  `When it is about Leo's latest picture or video ("same", "isko", "this", "yahi scene", "part 2", "more angles"), keep its subject, people, clothes, setting and style and change only what they ask. ` +
+  `When Leo's latest picture is a storyboard, collage or plan, the video films the scenes it describes (the first or most important shot), not the collage itself.\n<conversation>\n${context}\n</conversation>`;
 
 const GIF_NOTE =
   '\n\nThis clip becomes a looping GIF: "seconds" is 4 unless the user asked for a length; "audio" is false. Describe one simple, smooth, continuous motion with the subject staying in frame, a steady or gently moving camera, no cuts and no text, so it loops well. "reply" calls it a GIF.';
@@ -254,6 +264,8 @@ export class VideoGenerationService {
     tier: UserTier = 'free',
     options: VideoOptions = {},
     context?: string,
+    // The picture itself (data URL), so the planner sees what it shows instead of guessing
+    image?: string,
   ): Promise<VideoPlan> {
     const gif = !!options.gif;
     // Said in this message, else earlier in the chat ("10 second ka video" … "isme fireworks bhi daalo")
@@ -278,13 +290,14 @@ export class VideoGenerationService {
     if (!this.client.isConfigured()) return fallback;
     const choices = affordableVideoModels(tier, seconds, fromImage);
     try {
-      const res = await this.client.complete({
+      const askPlanner = (withPicture: boolean) =>
+        this.client.complete({
         requestId: `${requestId}:video-plan`,
         model: process.env.VIDEO_PLANNER_MODEL || process.env.IMAGE_PLANNER_MODEL || this.routingConfig.classifier.llmModel,
-        maxTokens: 600,
+        maxTokens: 800,
         temperature: 0.3,
         jsonMode: true,
-        timeoutMs: 10_000,
+        timeoutMs: withPicture ? 20_000 : 10_000,
         messages: [
           {
             role: 'system',
@@ -296,9 +309,25 @@ export class VideoGenerationService {
               (options.aspectRatio ? `\n\nThe user chose the shape ${options.aspectRatio}: use exactly that.` : '') +
               (context ? CONTEXT_NOTE(context) : ''),
           },
-          { role: 'user', content: text.slice(0, 2000) },
+          {
+            role: 'user',
+            content:
+              withPicture && image
+                ? [
+                    { type: 'text', text: text.slice(0, 2000) },
+                    { type: 'image_url', image_url: { url: image } },
+                  ]
+                : text.slice(0, 2000),
+          },
         ],
       });
+      // Seeing the picture is best; if that call fails, plan from the words alone
+      const res = image
+        ? await askPlanner(true).catch((err: Error) => {
+            this.logger.warn(`[${requestId}] Video planner could not look at the picture (${err.message}); planning from the words`);
+            return askPlanner(false);
+          })
+        : await askPlanner(false);
       const json = JSON.parse(res.content.slice(res.content.indexOf('{'), res.content.lastIndexOf('}') + 1));
       const asked = Number(json.seconds);
       // A length the user wrote ("10 second", here or earlier in the chat) is used as is; the
@@ -310,9 +339,10 @@ export class VideoGenerationService {
         seconds: wanted ? Math.min(wanted, gif ? MAX_GIF_SECONDS : Infinity, maxVideoSeconds(tier)) : seconds,
         audio: !gif && (json.audio === true || audio),
         prompt: typeof json.prompt === 'string' && json.prompt.trim() ? json.prompt.trim().slice(0, 3000) : fallback.prompt,
-        reply: typeof json.reply === 'string' && json.reply.trim() ? json.reply.trim().slice(0, 300) : fallback.reply,
+        reply: inUserLanguage(text, typeof json.reply === 'string' ? json.reply.trim().slice(0, 300) : '', fallback.reply),
         blocked: json.blocked === true,
         ...(ask ? { ask: true } : {}),
+        ...(fromImage && json.use_picture === false ? { usePicture: false } : {}),
         ...(typeof json.note === 'string' && json.note.trim() ? { note: json.note.trim().slice(0, 400) } : {}),
         method: 'llm',
       };
@@ -352,17 +382,19 @@ export class VideoGenerationService {
     const models = this.modelsToTry(plan, tier, !!image);
     const startedAt = Date.now();
     let lastError: Error = new ServiceUnavailableException('Could not create the video. Please try again.');
+    const failures: string[] = [];
 
     for (let i = 0; i < models.length; i++) {
       const model = models[i];
       const seconds = closestDuration(model, plan.seconds, maxVideoSeconds(tier));
       try {
         const video = await this.callModel(model, plan, seconds, image, onStatus);
-        return { ...video, model, seconds, latencyMs: Date.now() - startedAt, fallbackCount: i };
+        return { ...video, model, seconds, latencyMs: Date.now() - startedAt, fallbackCount: i, ...(failures.length ? { failures } : {}) };
       } catch (err) {
         if (err instanceof VideoBlockedError) throw err;
         if (err instanceof VideoFailedError && err.billing) throw err;
         lastError = err as Error;
+        failures.push(`${model.id}: ${(err as { detail?: string }).detail || lastError.message}`.slice(0, 200));
         this.logger.warn(`Video model ${model.id} failed: ${lastError.message}${i + 1 < models.length ? '; trying the backup' : ''}`);
       }
     }

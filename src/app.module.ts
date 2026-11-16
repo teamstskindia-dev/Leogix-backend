@@ -14,6 +14,7 @@ import { QuotaModule } from './quota/quota.module.js';
 import { BillingModule } from './billing/billing.module.js';
 import { UploadsModule } from './uploads/uploads.module.js';
 import { AdminModule } from './admin/admin.module.js';
+import { ProjectsModule } from './projects/projects.module.js';
 
 @Module({
   imports: [
@@ -48,6 +49,7 @@ import { AdminModule } from './admin/admin.module.js';
     AiModule,
     ChatModule,
     AdminModule,
+    ProjectsModule,
   ],
   controllers: [AppController],
   providers: [
