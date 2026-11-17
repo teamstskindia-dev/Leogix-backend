@@ -998,3 +998,37 @@ describe('projects', () => {
     expect(projects.contextFor).not.toHaveBeenCalled();
   });
 });
+
+describe('pasted image prompts', () => {
+  it('a written-out billboard prompt (no "create") goes to image creation, not a "use the + menu" text reply', async () => {
+    const { service } = makeService();
+    const prepared = await service.prepare(
+      {
+        conversationId: CONV_ID,
+        messages: [{ role: 'user', content: 'A photorealistic large outdoor billboard on a highway, late afternoon golden hour lighting. The billboard structure is metal with two poles.' }],
+      },
+      OWNER as any,
+    );
+    expect('image' in prepared).toBe(true);
+  });
+});
+
+describe('speed: lookups that do not depend on each other run at once', () => {
+  it("Leo's recent pictures, its recent video and the user's memory are all asked for before any of them answers", async () => {
+    const { service, attachments, userMemory } = makeService();
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    attachments.latestGeneratedImages.mockImplementation(() => gate.then(() => []));
+    attachments.latestGeneratedVideo.mockImplementation(() => gate.then(() => undefined));
+    userMemory.list.mockImplementation(() => gate.then(() => []));
+    const pending = service.prepare({ conversationId: CONV_ID, messages: [{ role: 'user', content: 'hello' }] }, OWNER as any);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(attachments.latestGeneratedImages).toHaveBeenCalled();
+    expect(attachments.latestGeneratedVideo).toHaveBeenCalled();
+    expect(userMemory.list).toHaveBeenCalled();
+    release();
+    await pending;
+    // Loaded once and reused for the answer, not asked for again
+    expect(userMemory.list).toHaveBeenCalledTimes(1);
+  });
+});

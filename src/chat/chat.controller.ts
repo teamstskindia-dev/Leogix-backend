@@ -11,6 +11,7 @@ import {
   Req,
   ParseUUIDPipe,
 } from '@nestjs/common';
+import { Throttle } from '@nestjs/throttler';
 import { ChatService } from './chat.service.js';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard.js';
 import type { AuthenticatedRequest } from '../auth/authenticated-request.js';
@@ -28,6 +29,7 @@ export class ChatController {
   }
 
   // Finds chats by title or by anything said in them, newest first
+  @Throttle({ short: { limit: 10, ttl: 1000 }, medium: { limit: 60, ttl: 60_000 } })
   @Get('search')
   async search(@Query() query: SearchConversationsDto, @Req() req: AuthenticatedRequest) {
     return await this.chatService.searchConversations(req.user!.id, query.q, query.days);

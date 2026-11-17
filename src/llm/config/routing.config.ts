@@ -169,7 +169,7 @@ export function loadRoutingConfig(env: Record<string, string | undefined> = proc
     },
     // Free families (gemma, nemotron, cohere) only appear in paid mode when freeModels is on
     familyRules: {
-      casual: ['gpt-oss', 'qwen', 'gemini', 'claude', 'gemma', 'nemotron'],
+      casual: ['gemini', 'qwen', 'claude', 'gpt-oss', 'gemma', 'nemotron'],
       general: ['gpt-oss', 'qwen', 'gemini', 'claude', 'deepseek', 'gpt', 'kimi', 'gemma', 'nemotron'],
       coding: ['qwen', 'deepseek', 'kimi', 'gpt-oss', 'claude', 'gpt', 'nemotron', 'cohere'],
       debugging: ['deepseek', 'qwen', 'kimi', 'claude', 'gpt', 'gpt-oss', 'nemotron', 'cohere'],

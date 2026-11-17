@@ -108,7 +108,7 @@ export const MODEL_CATALOG: ModelSpec[] = [
     reasoning: false,
     supportsJson: true,
     multimodal: true,
-    quality: q(7, 6, 5, 5, 5, 5, 5, 6, 7, 6, 5),
+    quality: q(8, 7, 5, 5, 5, 5, 5, 7, 8, 7, 5),
     fallbackPricing: { inputPerMTok: 0.1, outputPerMTok: 0.4 },
   },
   {

@@ -88,15 +88,41 @@ describe('ChatService search', () => {
     service = new ChatService(prisma as any);
   });
 
-  it('only searches the requesting user chats, for every word', async () => {
+  it('only searches the requesting user chats, for each word', async () => {
     await service.searchConversations(OWNER, 'React  Hydration');
     const titleWhere = prisma.conversation.findMany.mock.calls[0][0].where;
     expect(titleWhere.userId).toBe(OWNER);
-    expect(titleWhere.AND).toEqual([
+    expect(titleWhere.OR).toEqual([
       { title: { contains: 'react', mode: 'insensitive' } },
       { title: { contains: 'hydration', mode: 'insensitive' } },
     ]);
     expect(prisma.message.findMany.mock.calls[0][0].where.conversation).toEqual({ userId: OWNER });
+  });
+
+  it("finds a chat whose words are spread over the user's message, Leo's reply and the title", async () => {
+    const at = new Date();
+    const logoChat = { id: 'logo', title: 'News logo', updatedAt: at };
+    prisma.conversation.findMany.mockResolvedValue([logoChat]);
+    prisma.message.findMany.mockResolvedValue([
+      { content: "Here's your Bharat Times news logo!", conversation: logoChat }, // Leo
+      { content: 'logo banao news channel ka', conversation: logoChat }, // the user
+      { content: 'Bharat ki history batao', conversation: { id: 'other', title: 'History', updatedAt: at } },
+    ]);
+    const results = await service.searchConversations(OWNER, 'bharat times logo');
+    expect(results.map((r) => r.id)).toEqual(['logo']);
+    expect(results[0].snippet).toBe("Here's your Bharat Times news logo!");
+  });
+
+  it('ranks chats with every word in one message above ones that only have them spread out', async () => {
+    const at = new Date();
+    const older = new Date(Date.now() - 1000);
+    prisma.message.findMany.mockResolvedValue([
+      { content: 'goa', conversation: { id: 'spread', title: 'A', updatedAt: at } },
+      { content: 'trip', conversation: { id: 'spread', title: 'A', updatedAt: at } },
+      { content: 'goa trip plan', conversation: { id: 'together', title: 'B', updatedAt: older } },
+    ]);
+    const results = await service.searchConversations(OWNER, 'goa trip');
+    expect(results.map((r) => r.id)).toEqual(['together', 'spread']);
   });
 
   it('limits results to chats active in the last N days', async () => {

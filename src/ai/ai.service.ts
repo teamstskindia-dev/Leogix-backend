@@ -16,6 +16,7 @@ import { ChatRequestDto, ChatMessage } from './dto/chat.dto.js';
 import { PrismaService } from '../prisma/prisma.service.js';
 import { AUTO_MODEL, SYSTEM_PROMPT } from './models.js';
 import type { AuthUser } from '../auth/authenticated-request.js';
+
 import { LlmRouterService } from '../llm/llm-router.service.js';
 import { GenerationError, LlmGatewayService, type GenerationResult } from '../llm/llm-gateway.service.js';
 import { answeredBy, UsageTrackerService, type TrackContext } from '../llm/usage-tracker.service.js';
@@ -143,11 +144,11 @@ export function imageProgressLabel(plan: Pick<ImagePlan, 'style' | 'aspectRatio'
 }
 import { isFreeModel, ROUTING_CONFIG, type RoutingConfig } from '../llm/config/routing.config.js';
 import type { RoutingDecision, UserTier, WebSource } from '../llm/llm.types.js';
-import type { Prisma } from '@prisma/client';
+import type { Attachment, Prisma } from '@prisma/client';
 import { QuotaService, type QuotaSubject } from '../quota/quota.service.js';
 import { isUnlimitedUser } from '../quota/unlimited.js';
 import { ConversationMemoryService } from './conversation-memory.service.js';
-import { UserMemoryService } from './user-memory.service.js';
+import { UserMemoryService, type MemoryItem } from './user-memory.service.js';
 import { asksAboutLeo, findLeak, identityReply, isIdentityQuestion, LeakGuard, sanitizeAnswer } from './identity-guard.js';
 import {
   currentDateLine,
@@ -237,7 +238,8 @@ Output only the improved prompt. No preface, labels or quotes.`;
 const ENHANCE_IMAGE_NOTE = `
 
 The user is in "Create image" mode: the improved prompt describes the picture to create. Start with "Create an image of", then the subject, setting, what is happening, colours, lighting, mood and art style (photo, watercolour, 3D, cartoon…) when the user gave or clearly implied one. Words that must appear in the picture go in double quotes. 2 to 4 sentences.`;
-const GREETING = /^(hi+|hello+|hey+|hola|namaste|good\s+(morning|afternoon|evening)|wassup|yo|kaise\s+ho)[\s!.?]*$/i;
+const GREETING =
+  /^(hi+|hello+|hey+|hola|namaste|good\s+(?:morning|afternoon|evening|night)|wassup|yo|kaise\s+ho|kya\s+haal(?:\s+hai)?|how\s+are\s+you|sup|hii+)[\s,.]*(?:there|dude|bro|bhai|buddy|friend|sir|ji|yaar|all|everyone)?(?:[\s!.?]|🙂|😊|👍)*$/i;
 const SYSTEM_PROMPT_TOKENS = estimateTokens(SYSTEM_PROMPT);
 
 export interface PreparedChat {
@@ -504,7 +506,7 @@ export class AiService {
    * Validates the request, runs the 4-layer router (before anything is generated), and —
    * for logged-in users — verifies conversation ownership and stores the user message.
    */
-  async prepareChat(dto: ChatRequestDto, user?: AuthUser, clientIp?: string): Promise<PreparedChat> {
+  async prepareChat(dto: ChatRequestDto, user?: AuthUser, clientIp?: string, loadedMemories?: MemoryItem[]): Promise<PreparedChat> {
     if (!this.gateway.isConfigured()) {
       throw new ServiceUnavailableException('AI service is not configured');
     }
@@ -541,13 +543,18 @@ export class AiService {
 
     // Daily message limit (guests by IP, users by account) and Pro's monthly budget
     const quotaSubject: QuotaSubject = { tier: userTier, userId: user?.id, ip: clientIp, unlimited: isUnlimitedUser(user) };
-    const quota = await this.quota.check(quotaSubject);
+    // Whether a live web search is still allowed today: only needed after routing, asked now
+    const searchAllowed = this.quota.canSearch(quotaSubject).catch(() => false);
+    // The limit check, the project this chat is in (its instructions and files count towards the
+    // model's context) and what Leo remembers about the user: separate lookups, run at once
+    const [quota, project, memories] = await Promise.all([
+      this.quota.check(quotaSubject),
+      user ? this.projects.contextFor(user.id, dto.conversationId, dto.projectId) : Promise.resolve(undefined),
+      user ? (loadedMemories ? Promise.resolve(loadedMemories) : this.userMemory.list(user.id)) : Promise.resolve([]),
+    ]);
 
     // Documents become text; images and PDFs become content parts (vision / file parser)
     const modelInput: ModelInput | undefined = files ? await this.attachments.buildModelInput(turns, files) : undefined;
-
-    // The project this chat is in (its instructions and files count towards the model's context)
-    const project = user ? await this.projects.contextFor(user.id, dto.conversationId, dto.projectId) : undefined;
 
     // Layers 1-4: decide which model answers BEFORE generating anything
     let decision: RoutingDecision;
@@ -585,7 +592,7 @@ export class AiService {
 
     // Long-term memory (all chats): what Leo knows about this user, e.g. the name they want to be called
     if (user) {
-      const remembered = this.userMemory.contextMessage(await this.userMemory.list(user.id));
+      const remembered = this.userMemory.contextMessage(memories);
       if (remembered) prepared.messages.splice(2, 0, remembered);
       // "Call me buddy", "I'm a teacher", "forget that": update the memory in the background
       if (lastMessage.content.trim()) this.userMemory.learnInBackground(user.id, lastMessage.content);
@@ -602,7 +609,7 @@ export class AiService {
     const wantsSearch =
       needsWebSearch(promptText, decision.classification.taskType) || !!decision.classification.needsWebSearch;
     if (!prepared.fixedReply && wantsSearch) {
-      if (await this.quota.canSearch(quotaSubject)) {
+      if (await searchAllowed) {
         decision.webSearch = true;
         decision.webSearchMultiPart = isMultiPart(lastMessage.content);
         prepared.messages.push({ role: 'system', content: WEB_ANSWER_GUIDE });
@@ -621,10 +628,10 @@ export class AiService {
         decision.notice ??= "Today's live web searches are used up, so this answer is from what Leo already knows.";
         prepared.messages.push({ role: 'system', content: WEB_UNAVAILABLE_GUIDE });
       }
-    } else if (!prepared.fixedReply) {
+    } else if (!prepared.fixedReply && decision.classification.taskType !== 'casual') {
       // Everything else: the model decides itself whether the question needs current information
       // (no keyword list can cover every way people ask). Counted only when it actually searches.
-      if (await this.quota.canSearch(quotaSubject)) {
+      if (await searchAllowed) {
         decision.webSearchOnDemand = true;
         prepared.messages.push({ role: 'system', content: WEB_ON_DEMAND_GUIDE });
       } else {
@@ -661,11 +668,11 @@ export class AiService {
     prepared.messages = toProviderMessages(prepared.messages);
     return prepared;
   }
-
   /**
    * Stores the user's message in their chat (creating the chat the first time), counts it against
    * the daily limit, and starts the chat title in the background so the answer isn't delayed.
    */
+
   private async saveUserTurn(p: {
     dto: ChatRequestDto;
     userId: string;
@@ -692,11 +699,13 @@ export class AiService {
       throw new NotFoundException('Conversation not found');
     }
 
-    await this.quota.consume(p.quotaSubject);
-
-    const savedUserMessageId = dto.regenerate
-      ? await this.prepareRegeneration(conversationId, p.content)
-      : (await this.prisma.message.create({ data: { conversationId, role: 'user', content: p.content } })).id;
+    // Counting the message and saving it don't depend on each other
+    const [, savedUserMessageId] = await Promise.all([
+      this.quota.consume(p.quotaSubject),
+      dto.regenerate
+        ? this.prepareRegeneration(conversationId, p.content)
+        : this.prisma.message.create({ data: { conversationId, role: 'user', content: p.content } }).then((m) => m.id),
+    ]);
     // The files now belong to this message, so the chat shows them when reopened
     if (savedUserMessageId) await this.attachments.linkToMessage(userId, p.attachmentIds, savedUserMessageId);
 
@@ -726,11 +735,20 @@ export class AiService {
    * creation, a request for a video to video creation, everything else to a text answer.
    */
   async prepare(dto: ChatRequestDto, user?: AuthUser, clientIp?: string): Promise<Prepared> {
-    dto = await this.withGeneratedMedia(dto, user);
-    const media = await this.mediaRequest(dto, user);
+    // Each of these is a round trip to the database and none needs another, so they run at once
+    // (one after another they added about a second before every answer)
+    const inChat = !!user && !!dto.conversationId;
+    const [withMedia, recent, recentVideo, memories] = await Promise.all([
+      this.withGeneratedMedia(dto, user),
+      inChat ? this.attachments.latestGeneratedImages(user!.id, dto.conversationId!, RECENT_IMAGE_REPLIES) : Promise.resolve([]),
+      inChat ? this.attachments.latestGeneratedVideo(user!.id, dto.conversationId!, RECENT_IMAGE_REPLIES) : Promise.resolve(undefined),
+      user ? this.userMemory.list(user.id).catch(() => undefined) : Promise.resolve(undefined),
+    ]);
+    dto = withMedia;
+    const media = await this.mediaRequest(dto, user, { recent, recentVideo, memories });
     if (media?.kind === 'video') return await this.prepareVideo(dto, user, clientIp, media);
     if (media) return await this.prepareImage(dto, user, clientIp, media);
-    return await this.prepareChat(dto, user, clientIp);
+    return await this.prepareChat(dto, user, clientIp, memories);
   }
 
   /** Adds a note to Leo's earlier replies that carried a picture / video / GIF (see withMediaNotes). */
@@ -751,16 +769,19 @@ export class AiService {
    * words like "make an image of…" / "ek reel bana do", a change to a picture attached now or just
    * created ("make it darker"), or, for wording the rules don't know, a small model's decision.
    */
-  private async mediaRequest(dto: ChatRequestDto, user?: AuthUser): Promise<ImageRequest | null> {
+  private async mediaRequest(
+    dto: ChatRequestDto,
+    user: AuthUser | undefined,
+    loaded: { recent: Attachment[]; recentVideo?: Attachment; memories?: MemoryItem[] },
+  ): Promise<ImageRequest | null> {
     const last = dto.messages?.at(-1) ?? (dto.prompt ? { role: 'user' as const, content: dto.prompt } : undefined);
     if (!last || last.role !== 'user') return null;
     const text = last.content ?? '';
     const attached = last.attachmentIds ?? [];
     const baseContext = recentContext(dto.messages ?? []);
-    // Leo's pictures in its last few replies (to change, animate or turn into a GIF)
-    const recent = user && dto.conversationId ? await this.attachments.latestGeneratedImages(user.id, dto.conversationId, RECENT_IMAGE_REPLIES) : [];
-    // Leo's video, when it is the newest thing Leo made: a follow-up to it is about a video
-    const recentVideo = user && dto.conversationId ? await this.attachments.latestGeneratedVideo(user.id, dto.conversationId, RECENT_IMAGE_REPLIES) : undefined;
+    // Leo's pictures in its last few replies (to change, animate or turn into a GIF), and Leo's
+    // video when it is the newest thing Leo made (a follow-up to it is about a video)
+    const { recent, recentVideo } = loaded;
     const context = withVideoNote(withPictureNote(baseContext, recent), recentVideo);
     // The picture a change / animation starts from: one attached now, else Leo's latest
     const fromPicture = (pick: boolean) => (pick && !attached.length ? recent : []);
@@ -783,6 +804,8 @@ export class AiService {
     if (asksYesOrNo(text)) return null;
     // "Don't create any image", "pehle discuss karte hain": never overruled by a model's guess
     if (refusesMedia(text)) return null;
+    // Greetings ("hi", "hello", "kaise ho", etc.): fast-path out immediately, don't query intent model
+    if (GREETING.test(text.trim())) return null;
     // Guests can't make pictures; the rules route them to the "log in" answer
     if (!user) return byRules();
 
@@ -791,10 +814,7 @@ export class AiService {
     const rules = byRules();
     if (!rules && !recent.length && !recentVideo && !mentionsPictures(text) && !mentionsVideo(text)) return null;
     // What the user told Leo before ("discuss image ideas before creating") steers the decision
-    const memories = await this.userMemory
-      .list(user.id)
-      .then((list) => list.map((m) => m.content))
-      .catch(() => [] as string[]);
+    const memories = (loaded.memories ?? []).map((m) => m.content);
     let intent = await this.images.intent(text, context, recent.length > 0 || attached.length > 0, randomUUID(), !!recentVideo, memories);
     if (intent === null) return rules;
     // Right after Leo's video, "Hindi audio chahiye" / "real drone shot hona chahiye" is a change to it
@@ -1062,6 +1082,7 @@ export class AiService {
       const title = await prepared.titlePromise;
       if (title && !signal?.aborted) yield { type: 'title', title };
       return;
+
     }
 
     const gif = !!prepared.video.options?.gif;
