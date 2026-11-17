@@ -4,6 +4,8 @@ import { DEFAULT_MODEL } from '../ai/models.js';
 import { CreateConversationDto, type FeedbackRating, UpdateConversationDto } from './dto/conversation.dto.js';
 
 const SEARCH_LIMIT = 30;
+// Messages read per search (newest first) to find the chats that contain every word
+const MESSAGE_SEARCH_LIMIT = 400;
 // What the browser may see of a chat: never which model answered, nor the memory summary
 const PUBLIC_CONVERSATION = { id: true, title: true, pinnedAt: true, projectId: true, createdAt: true, updatedAt: true } as const;
 // A video reply still without its clip after this long was lost (e.g. a server restart)
@@ -51,44 +53,71 @@ export class ChatService {
   }
 
   /**
-   * Search the user's chats by title and message text. Every word must appear (in the title, or
-   * together in one message). Title hits come first, then chats by their latest matching message.
+   * Search the user's chats by title and by everything said in them, the user's messages and
+   * Leo's replies alike. A chat matches when every word appears somewhere in it (title or any
+   * message), so "bharat times logo" finds the chat where the user asked for a logo and Leo's reply
+   * named Bharat Times. Chats with all the words in the title come first, then those with the most
+   * words in one message, then the most recent.
    */
   async searchConversations(userId: string, query: string, days?: number) {
-    const words = query.toLowerCase().split(/\s+/).filter(Boolean).slice(0, 6);
+    const words = [...new Set(query.toLowerCase().split(/\s+/).filter(Boolean))].slice(0, 6);
     if (words.length === 0) return [];
     const recent = days ? { updatedAt: { gte: new Date(Date.now() - days * 86_400_000) } } : {};
     const owned = { userId, ...recent };
 
+    // Two queries at once: chats with any word in the title, messages with any word
     const [byTitle, byMessage] = await Promise.all([
       this.prisma.conversation.findMany({
-        where: { ...owned, AND: words.map((w) => ({ title: { contains: w, mode: 'insensitive' as const } })) },
+        where: { ...owned, OR: words.map((w) => ({ title: { contains: w, mode: 'insensitive' as const } })) },
         orderBy: { updatedAt: 'desc' },
-        take: SEARCH_LIMIT,
+        take: 100,
         select: { id: true, title: true, updatedAt: true },
       }),
       this.prisma.message.findMany({
         where: {
           conversation: owned,
-          AND: words.map((w) => ({ content: { contains: w, mode: 'insensitive' as const } })),
+          OR: words.map((w) => ({ content: { contains: w, mode: 'insensitive' as const } })),
         },
         orderBy: { createdAt: 'desc' },
-        take: 100,
+        take: MESSAGE_SEARCH_LIMIT,
         select: { content: true, conversation: { select: { id: true, title: true, updatedAt: true } } },
       }),
     ]);
 
-    const results = new Map<string, { id: string; title: string; updatedAt: Date; snippet: string }>();
-    for (const c of byTitle) results.set(c.id, { ...c, snippet: '' });
-    for (const m of byMessage) {
-      const existing = results.get(m.conversation.id);
-      if (existing) {
-        if (!existing.snippet) existing.snippet = snippetAround(m.content, words);
-      } else if (results.size < SEARCH_LIMIT) {
-        results.set(m.conversation.id, { ...m.conversation, snippet: snippetAround(m.content, words) });
-      }
+    type Hit = { id: string; title: string; updatedAt: Date; found: Set<string>; titleHasAll: boolean; best?: { content: string; words: number } };
+    const hits = new Map<string, Hit>();
+    const hitFor = (c: { id: string; title: string; updatedAt: Date }) => {
+      let hit = hits.get(c.id);
+      if (!hit) hits.set(c.id, (hit = { ...c, found: new Set(), titleHasAll: false }));
+      return hit;
+    };
+    for (const c of byTitle) {
+      const title = c.title.toLowerCase();
+      const inTitle = words.filter((w) => title.includes(w));
+      const hit = hitFor(c);
+      inTitle.forEach((w) => hit.found.add(w));
+      hit.titleHasAll = inTitle.length === words.length;
     }
-    return [...results.values()];
+    // Newest first: of the messages with the most words, the latest one becomes the snippet
+    for (const m of byMessage) {
+      const text = m.content.toLowerCase();
+      const inMessage = words.filter((w) => text.includes(w));
+      if (!inMessage.length) continue;
+      const hit = hitFor(m.conversation);
+      inMessage.forEach((w) => hit.found.add(w));
+      if (!hit.best || inMessage.length > hit.best.words) hit.best = { content: m.content, words: inMessage.length };
+    }
+
+    return [...hits.values()]
+      .filter((h) => h.found.size === words.length)
+      .sort(
+        (a, b) =>
+          Number(b.titleHasAll) - Number(a.titleHasAll) ||
+          (b.best?.words ?? 0) - (a.best?.words ?? 0) ||
+          b.updatedAt.getTime() - a.updatedAt.getTime(),
+      )
+      .slice(0, SEARCH_LIMIT)
+      .map(({ id, title, updatedAt, best }) => ({ id, title, updatedAt, snippet: best ? snippetAround(best.content, words) : '' }));
   }
 
   async getConversation(id: string, userId: string) {

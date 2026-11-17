@@ -21,15 +21,16 @@ const CREATE_REQUEST = [
 
 // About videos, not asking for one: "how to edit a video", "summarise this YouTube video", "best video editing app"
 const NOT_A_CREATE_REQUEST =
-  /\b(what(?:'s| is) in|describe|explain|summari[sz]e|transcri(?:be|pt)|how (?:to|do i|can i|should i)|tips?|tutorial|steps to|script for|write (?:a |me a )?(?:script|prompt|caption)|ideas? for|app|software|editor|editing|youtube channel|kya hai|samjhao)\b/i;
+  /\b(what(?:'s| is) in|describe|explain|summari[sz]e|transcri(?:be|pt)|how (?:to|do i|can i|should i)|tips?|tutorial|steps to|script for|write (?:a |me a )?(?:script|prompt|caption)|ideas? for|app|software|editor|editing|youtube channel|kya hai|samjhao|want to know|wants to know|janna (?:hai|chahta|chahti)|puchna (?:hai|chahta|chahti)|just asking|just curious)\b/i;
 
-// "can you make videos? yes or no": asking whether Leo can, not asking it to
-const ABILITY = /\b(?:can|could|will|would)\s+(?:you|u|leo)\b|\b(?:are|r)\s+(?:you|u)\s+able\b|\bdo(?:es)?\s+(?:you|u|leo)\s+(?:make|create|generate|support)\b|\b(?:sakte|sakti|sakta)\b/i;
-const SUBJECT = /\b(?:of|for|with|showing|where|about|jisme)\b|["“]/i;
+// "can you make videos? yes or no", "can create a video": asking whether Leo can, not asking it to
+const ABILITY =
+  /\b(?:can|could|will|would|is it possible|how can|how to)\s*(?:you|u|leo|we|i|it)?\b|\b(?:are|r)\s+(?:you|u)\s+able\b|\bdo(?:es)?\s+(?:you|u|leo)\s+(?:make|create|generate|support|produce|render|animate)\b|\b(?:sakte|sakti|sakta|sakenge|banate|banati|banata)\s*(?:ho|hai|hain)?\b|\bpossible hai\b/i;
+const SUBJECT = /\b(?:of|with|showing|where|about|jisme)\b|\bfor\s+(?!me\b)\w+|["“]/i;
 const ABILITY_WORDS = new Set(
-  `can could will would you u leo are r able to do does support is it possible please pls also too really even any kya tum aap
-  bhi sakte sakti sakta hai ho kar karo me an a the generate create make produce render animate video videos clip clips reel
-  reels animation animations gif gifs yes or no one word 1 tell`.split(/\s+/),
+  `can could will would you u leo we i it are r able to do does support is possible please pls also too really even any kya tum aap
+  bhi sakte sakti sakta sakenge ban banate banati banata hai ho hain kar karo me an a the generate create make produce render animate video videos clip clips reel
+  reels animation animations gif gifs yes or no one word 1 tell hey hi hii hie hello namaste yo sup want to know ask asking if whether check checking just enquiry inquiry info information help explain for mujhe janna puchna pata karna`.split(/\s+/),
 );
 
 function asksIfLeoCan(t: string): boolean {

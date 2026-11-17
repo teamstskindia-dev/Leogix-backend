@@ -1,7 +1,7 @@
 import { BadRequestException, Injectable, Logger, NotFoundException, ServiceUnavailableException } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
 import { extname } from 'node:path';
-import type { Attachment } from '@prisma/client';
+import type { Attachment, Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service.js';
 import type { ChatMessageParam, ContentPart } from '../llm/openrouter.client.js';
 import { StorageService } from './storage.service.js';
@@ -10,6 +10,9 @@ import { gifFirstFrame } from '../videos/gif.js';
 
 export const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
 export const MAX_ATTACHMENTS_PER_MESSAGE = 5;
+// Items per page of the Library (everything Leo made for the user)
+export const LIBRARY_PAGE = 40;
+export type LibraryKind = 'image' | 'gif' | 'video';
 // Images and PDFs of the latest turns that carry them are shown to the model again; older ones
 // are only mentioned by name, so a long chat with many photos doesn't get slow and expensive
 const FULL_FILE_TURNS = 2;
@@ -65,7 +68,7 @@ function looksLike(kind: 'jpg' | 'png' | 'webp' | 'gif' | 'pdf', b: Buffer) {
     case 'webp':
       return b.toString('latin1', 0, 4) === 'RIFF' && b.toString('latin1', 8, 12) === 'WEBP';
     case 'gif':
-      return b.toString('latin1', 0, 4) === 'GIF8';
+      return b.length >= 6 && (b.toString('latin1', 0, 6) === 'GIF87a' || b.toString('latin1', 0, 6) === 'GIF89a');
     case 'pdf':
       return b.toString('latin1', 0, 5) === '%PDF-';
   }
@@ -90,11 +93,23 @@ export class AttachmentsService {
   private readonly logger = new Logger(AttachmentsService.name);
   // A video player asks for a clip in many byte ranges (play, seek): recent clips are kept in
   // memory for a few minutes, so each range doesn't download the whole file from storage again
+  // Recently shown files (videos and pictures), so the Library, a chat full of pictures and a
+  // video player's many range requests don't download the same file from storage again
   private readonly videoCache = new Map<string, { data: Buffer; at: number }>();
   private static readonly VIDEO_CACHE_MS = 10 * 60_000;
-  private static readonly VIDEO_CACHE_BYTES = 150 * 1024 * 1024;
+  private static readonly VIDEO_CACHE_BYTES = 200 * 1024 * 1024;
+  // Downloads in progress: requests for the same file at the same moment share one download
+  private readonly loading = new Map<string, Promise<Buffer>>();
 
-  private async loadVideo(path: string): Promise<Buffer> {
+  private loadVideo(path: string): Promise<Buffer> {
+    const pending = this.loading.get(path);
+    if (pending) return pending;
+    const load = this.loadCached(path).finally(() => this.loading.delete(path));
+    this.loading.set(path, load);
+    return load;
+  }
+
+  private async loadCached(path: string): Promise<Buffer> {
     const now = Date.now();
     const hit = this.videoCache.get(path);
     if (hit && now - hit.at < AttachmentsService.VIDEO_CACHE_MS) {
@@ -164,7 +179,7 @@ export class AttachmentsService {
     }
 
     const row = await this.prisma.attachment.create({
-      data: { id, userId, kind, name, mimeType: mimeType || 'application/octet-stream', size: file.size, storagePath, extractedText },
+      data: { id, userId, kind, name, mimeType: mimeType || 'application/octet-stream', size: file.buffer.length, storagePath, extractedText },
     });
     return toPublic(row);
   }
@@ -272,6 +287,50 @@ export class AttachmentsService {
   }
 
   /** The user's own attachments, in the order asked for. Unknown or someone else's ids are rejected. */
+  /**
+   * The Library: every picture, GIF and video Leo made for the user, newest first, with the
+   * prompt it was made from and the chat it is in. Pages of LIBRARY_PAGE; `before` is the
+   * createdAt of the last item already shown. Files the user uploaded are not included.
+   */
+  async library(userId: string, opts: { before?: Date; kind?: LibraryKind } = {}) {
+    const byKind: Record<LibraryKind, Prisma.AttachmentWhereInput> = {
+      image: { kind: 'image', NOT: { mimeType: 'image/gif' } },
+      gif: { mimeType: 'image/gif' },
+      video: { kind: 'video' },
+    };
+    const rows = await this.prisma.attachment.findMany({
+      where: {
+        userId,
+        // Leo's files belong to Leo's replies; uploads belong to the user's messages
+        message: { role: 'assistant' },
+        ...(opts.before ? { createdAt: { lt: opts.before } } : {}),
+        ...(opts.kind ? byKind[opts.kind] : {}),
+      },
+      orderBy: { createdAt: 'desc' },
+      take: LIBRARY_PAGE + 1,
+      select: {
+        id: true,
+        name: true,
+        kind: true,
+        mimeType: true,
+        size: true,
+        createdAt: true,
+        extractedText: true,
+        message: { select: { conversationId: true, conversation: { select: { title: true } } } },
+      },
+    });
+    const page = rows.slice(0, LIBRARY_PAGE);
+    return {
+      items: page.map(({ extractedText, message, ...a }) => ({
+        ...a,
+        prompt: extractedText,
+        conversationId: message?.conversationId ?? null,
+        conversationTitle: message?.conversation.title ?? null,
+      })),
+      nextBefore: rows.length > LIBRARY_PAGE ? page.at(-1)!.createdAt.toISOString() : null,
+    };
+  }
+
   async findOwned(userId: string, ids: string[]): Promise<Map<string, Attachment>> {
     const unique = [...new Set(ids)];
     if (!unique.length) return new Map();
@@ -292,7 +351,8 @@ export class AttachmentsService {
     const row = await this.prisma.attachment.findFirst({ where: { id, userId } });
     if (!row) throw new NotFoundException('File not found');
     try {
-      const data = row.mimeType.startsWith('video/') ? await this.loadVideo(row.storagePath) : await this.storage.get(row.storagePath);
+      // Videos and pictures are kept for a while (documents are opened rarely)
+      const data = /^(?:video|image)\//.test(row.mimeType) ? await this.loadVideo(row.storagePath) : await this.storage.get(row.storagePath);
       return { row, data };
     } catch (err) {
       this.logger.warn(`Could not load ${row.storagePath}: ${(err as Error).message}`);

@@ -1,4 +1,4 @@
-import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service.js';
 import { AttachmentsService, toPublic } from '../uploads/attachments.service.js';
 import { estimateTokens } from '../llm/layers/prompt-classifier.service.js';
@@ -62,6 +62,8 @@ export function projectContextMessage(
 // Every query is scoped by userId, so a user can only ever see or change their own projects
 @Injectable()
 export class ProjectsService {
+  private readonly logger = new Logger(ProjectsService.name);
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly attachments: AttachmentsService,
@@ -125,7 +127,13 @@ export class ProjectsService {
   async remove(userId: string, id: string) {
     await this.owned(userId, id);
     const files = await this.prisma.attachment.findMany({ where: { projectId: id, userId }, select: { id: true } });
-    for (const f of files) await this.attachments.remove(userId, f.id);
+    for (const f of files) {
+      try {
+        await this.attachments.remove(userId, f.id);
+      } catch (err) {
+        this.logger.warn(`Could not remove file ${f.id} during project ${id} deletion: ${(err as Error).message}`);
+      }
+    }
     await this.prisma.project.delete({ where: { id } });
     return { id, deleted: true };
   }
