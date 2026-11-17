@@ -1029,7 +1029,7 @@ export class AiService {
         const reason = (blocked && err.detail) || (err as Error).message;
         this.tracker.recordImage(track, { ...usage, reason: reason.slice(0, 300), latencyMs: Date.now() - startedAt, status: blocked ? 'rejected' : 'failed', errorKind: blocked ? 'blocked' : 'image_failed', fallbackCount: 0 });
         if (!blocked) {
-          if (prepared.conversationId) await this.saveAssistantMessage(prepared.conversationId, failedImageReply(prepared.userText)).catch(() => undefined);
+          if (prepared.conversationId) await this.saveAssistantMessage(prepared.conversationId, prepared.replyId, failedImageReply(prepared.userText)).catch(() => undefined);
           throw err;
         }
         // Explain why (usually a copyrighted character) and suggest an original one, in the user's language
@@ -1387,7 +1387,7 @@ export class AiService {
       // Saved, so a reopened chat shows the question was not answered (instead of a reply that
       // looks deleted); not when the user stopped it or part of an answer was already shown
       if (prepared.conversationId && !signal?.aborted && !answerGuard.text.trim()) {
-        await this.saveAssistantMessage(prepared.conversationId, failedChatReply(prepared.userText)).catch(() => undefined);
+        await this.saveAssistantMessage(prepared.conversationId, prepared.replyId, failedChatReply(prepared.userText)).catch(() => undefined);
       }
       throw this.toHttpError(err);
     }

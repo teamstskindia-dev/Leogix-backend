@@ -1,4 +1,4 @@
-import { Injectable, Logger, NotFoundException } from '@nestjs/common';
+import { BadRequestException, Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service.js';
 import { DEFAULT_MODEL } from '../ai/models.js';
 import { CreateConversationDto, type FeedbackRating, UpdateConversationDto } from './dto/conversation.dto.js';
