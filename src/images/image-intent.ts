@@ -21,20 +21,20 @@ const CREATE_REQUEST = [
 
 // Asking about or advice on pictures, not asking for one
 const NOT_A_CREATE_REQUEST =
-  /\b(what(?:'s| is) in|describe|explain|analy[sz]e|summari[sz]e|caption|extract|ocr|read (?:the )?text|identify|recogni[sz]e|tell me about (?:this|the|that)|how (?:to|do i|can i|should i)|tips?|tutorial|steps to|prompt for|write (?:a |me a )?prompt|kya hai|kya likha|batao is|samjhao)\b/i;
+  /\b(what(?:'s| is) in|describe|explain|analy[sz]e|summari[sz]e|caption|extract|ocr|read (?:the )?text|identify|recogni[sz]e|tell me about (?:this|the|that)|how (?:to|do i|can i|should i)|tips?|tutorial|steps to|prompt for|write (?:a |me a )?prompt|kya hai|kya likha|batao is|samjhao|want to know|wants to know|janna (?:hai|chahta|chahti)|puchna (?:hai|chahta|chahti)|just asking|just curious)\b/i;
 
 // Asking whether Leo can, not asking it to: "can u generate image? yes or no", "do you make logos?"
 const ABILITY =
-  /\b(?:can|could|will|would)\s+(?:you|u|leo)\b|\b(?:are|r)\s+(?:you|u)\s+able\b|\bdo(?:es)?\s+(?:you|u|leo)\s+(?:support|offer|have|do|make|create|generate|draw|edit)\b|\bis it possible\b|\b(?:sakte|sakti|sakta)\b|\bpossible hai\b/i;
+  /\b(?:can|could|will|would|is it possible|how can|how to)\s*(?:you|u|leo|we|i|it)?\b|\b(?:are|r)\s+(?:you|u)\s+able\b|\bdo(?:es)?\s+(?:you|u|leo)\s+(?:support|offer|have|do|make|create|generate|draw|edit|produce)\b|\bis it possible\b|\b(?:sakte|sakti|sakta|sakenge|banate|banati|banata)\s*(?:ho|hai|hain)?\b|\bpossible hai\b/i;
 const YES_OR_NO = /\b(?:yes or no|yes\/no|one word|1 word|haa?n ya naa?(?:hi)?)\b/i;
 // "of a cat", "for my cafe", a quoted text: the user says what to make
-const SUBJECT = /\b(?:of|for|with|showing|where|about|jisme)\b|["“]/i;
+const SUBJECT = /\b(?:of|with|showing|where|about|jisme)\b|\bfor\s+(?!me\b)\w+|["“]/i;
 // Words that only ask about the ability; anything left over describes the picture
 const ABILITY_WORDS = new Set(
-  `can could will would you u leo are r able to do does support edit offer have is it possible please pls also too really even any
-  kya tum aap bhi sakte sakti sakta hai ho kar karo me an a the generate create make draw design paint render produce
+  `can could will would you u leo we i it are r able to do does support edit offer have is possible please pls also too really even any
+  kya tum aap bhi sakte sakti sakta sakenge ban banate banati banata hai ho hain kar karo me an a the generate create make draw design paint render produce
   illustrate imagine give show send image images picture pictures pic pics photo photos illustration illustrations logo
-  logos poster posters drawing drawings art artwork ai tasveer photu`.split(/\s+/),
+  logos poster posters drawing drawings art artwork ai tasveer photu hey hi hii hie hello namaste yo sup want to know ask asking if whether check checking just enquiry inquiry info information help explain for mujhe janna puchna pata karna`.split(/\s+/),
 );
 
 /** "can u generate gif, tell me yes or no": a question about Leo, whatever it mentions. Never makes anything. */
@@ -42,7 +42,7 @@ export function asksYesOrNo(t: string): boolean {
   return ABILITY.test(t) && YES_OR_NO.test(t);
 }
 
-function asksIfLeoCan(t: string): boolean {
+export function asksIfLeoCan(t: string): boolean {
   if (!ABILITY.test(t)) return false;
   if (asksYesOrNo(t)) return true;
   if (SUBJECT.test(t)) return false;
@@ -52,12 +52,13 @@ function asksIfLeoCan(t: string): boolean {
 // "Don't create any image", "stop generating", "image mat banao", "kuch mat banao", "discuss before
 // creating", "pehle baat karte hain": the user says NOT to make anything now
 const REFUSES_MEDIA = [
-  /\b(?:don'?t|dont|do not|never|stop|no need to)\s+(?:create|creating|generate|generating|make|making|draw|drawing|send|sending)\s+(?:any\s+|more\s+|an?\s+|the\s+|new\s+)?(?:images?|pictures?|photos?|pics?|videos?|logos?|designs?|anything)\b/i,
+  /\b(?:don'?t|dont|do not|never|stop|no need to)\s+(?:create|creating|generate|generating|make|making|draw|drawing|send|sending)?\s*(?:any\s+|more\s+|an?\s+|the\s+|new\s+)?(?:images?|pictures?|photos?|pics?|videos?|clips?|reels?|logos?|designs?|anything)\b/i,
   /\bstop\s+(?:creating|generating|making)\b/i,
-  /\b(?:images?|pictures?|photos?|pics?|videos?|logos?|designs?|kuch(?:\s+bhi)?)\s+(?:abhi\s+|ab\s+)?(?:mat|mt|na|nahi|nhi)\s+(?:banao|bana|banana|banaiye|bnao|bna|bnana|generate|create)\b/i,
+  /\b(?:images?|pictures?|photos?|pics?|videos?|clips?|reels?|logos?|designs?|kuch(?:\s+bhi)?)\s+(?:abhi\s+|ab\s+)?(?:mat|mt|na|nahi|nhi)\s+(?:banao|bana|banana|banaiye|bnao|bna|bnana|generate|create)\b/i,
   /\b(?:abhi|ab)\s+(?:kuch\s+)?(?:mat|mt)\s+(?:banao|bana|bnao|bna|generate|create)\b/i,
   /\bdiscuss\b.{0,60}\bbefore\b|\bbefore\b.{0,60}\bdiscuss/i,
   /\bpehle\s+(?:baat|discuss|discussion|samjh|plan)\b/i,
+  /\b(?:sirf|only)\s+(?:baat|text|discuss|pucho|batao|conversation)\b/i,
   /(?:^|\s)मत\s+(?:बनाओ|बनाइए|बनाना)/,
 ];
 
@@ -81,11 +82,32 @@ export function inUserLanguage(userText: string, reply: string, fallback: string
   return isHindiOrHinglish(userText) && !isHindiOrHinglish(reply) ? fallback : reply;
 }
 
+// Words of a written-out image prompt: how it looks, is lit and is shot
+const VISUAL_TERMS =
+  /\b(?:photo-?realistic|hyper-?realistic|ultra-?realistic|cinematic|golden hour|lighting|bokeh|depth of field|shallow focus|wide[- ]angle|close-?up|aerial view|bird'?s[- ]eye view|ultra[- ]detailed|highly detailed|8k|4k|\d{2,3} ?mm(?: lens)?|shot on|digital art|concept art|watercolou?r|oil painting|3d render|octane|unreal engine|studio light|soft light|backlit)\b/gi;
+// "A photorealistic …", "An aerial view of …": a prompt that opens by describing a picture
+const DESCRIBES_PICTURE =
+  /^(?:a|an)\s+(?:photo-?realistic|hyper-?realistic|realistic|cinematic|high[- ]quality|highly detailed|detailed|3d|digital|watercolou?r|oil|vintage|close-?up|aerial|wide|top[- ]down|minimalist|professional)\b/i;
+const MOVING = /\b(?:video|clip|reel|gif|animation|animated|motion|footage|slow-?mo)\b/i;
+
+/**
+ * A pasted image prompt without "create" or "banao" ("A photorealistic large outdoor billboard on
+ * a highway, golden hour lighting…"): a description of one picture, not a question or a video.
+ */
+export function looksLikeImagePrompt(text: string): boolean {
+  const t = text.trim();
+  if (t.length < 60 || /\?\s*$/.test(t) || MOVING.test(t)) return false;
+  const terms = new Set((t.match(VISUAL_TERMS) ?? []).map((w) => w.toLowerCase())).size;
+  if (DESCRIBES_PICTURE.test(t)) return terms >= 1;
+  // A shot list or storyboard (many lines) is text to discuss, not one picture
+  return terms >= 3 && t.split('\n').filter((l) => l.trim()).length <= 3;
+}
+
 /** The user asks Leo to create a picture ("make an image of…", "logo banao", "draw a dragon"). */
 export function isImageRequest(text: string): boolean {
   const t = text.trim();
   if (t.length < 4 || NOT_A_CREATE_REQUEST.test(t) || asksIfLeoCan(t)) return false;
-  return CREATE_REQUEST.some((r) => r.test(t));
+  return CREATE_REQUEST.some((r) => r.test(t)) || looksLikeImagePrompt(t);
 }
 
 // Words that may be about a picture, worth asking the intent model about ("realistic sa bana ke

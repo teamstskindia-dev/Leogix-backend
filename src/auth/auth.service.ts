@@ -56,17 +56,24 @@ export type PublicUser = Omit<SessionUser, 'tokenVersion'>;
 
 // Explicit allow-list: callers may pass a full DB row (with password hash, googleId...), and
 // none of that must ever reach the client.
-const toPublicUser = (user: SessionUser): PublicUser => ({
-  id: user.id,
-  email: user.email,
-  name: user.name,
-  avatarUrl: user.avatarUrl,
-  role: effectiveRole(user),
-  plan: user.plan,
-  planExpiresAt: user.planExpiresAt,
-  emailVerified: user.emailVerified,
-  createdAt: user.createdAt,
-});
+const toPublicUser = (user: SessionUser): PublicUser => {
+  const isExpiredPro =
+    user.plan === 'pro' &&
+    user.planExpiresAt &&
+    new Date(user.planExpiresAt).getTime() < Date.now();
+
+  return {
+    id: user.id,
+    email: user.email,
+    name: user.name,
+    avatarUrl: user.avatarUrl,
+    role: effectiveRole(user),
+    plan: isExpiredPro ? 'free' : user.plan,
+    planExpiresAt: user.planExpiresAt,
+    emailVerified: user.emailVerified,
+    createdAt: user.createdAt,
+  };
+};
 
 @Injectable()
 export class AuthService {
@@ -82,15 +89,16 @@ export class AuthService {
   ) {}
 
   private toSession(user: SessionUser) {
+    const publicUser = toPublicUser(user);
     const accessToken = this.jwtService.sign({
       sub: user.id,
       email: user.email,
-      role: effectiveRole(user),
-      plan: user.plan,
+      role: publicUser.role,
+      plan: publicUser.plan,
       // Token version: bumping it on the user invalidates every JWT issued before
       tv: user.tokenVersion,
     });
-    return { user: toPublicUser(user), accessToken, token: accessToken };
+    return { user: publicUser, accessToken, token: accessToken };
   }
 
   // Powers the email-first "Log in or sign up" screen: decides which next step to show
@@ -329,13 +337,24 @@ export class AuthService {
       });
       return this.toSession(created);
     } catch (err: any) {
-      // Double-click / two tabs: the other request created the user first
+      // Double-click / two tabs: the other request created the user first (conflict on googleId or email)
       if (err?.code === 'P2002') {
-        const existing = await this.prisma.user.findUnique({
-          where: { googleId },
-          select: SAFE_USER_SELECT,
+        const existing = await this.prisma.user.findFirst({
+          where: { OR: [{ googleId }, { email }] },
+          select: { ...SAFE_USER_SELECT, googleId: true },
         });
-        if (existing) return this.toSession(existing);
+        if (existing) {
+          const { googleId: existingGoogleId, ...sessionUser } = existing;
+          if (!existingGoogleId) {
+            const linked = await this.prisma.user.update({
+              where: { id: existing.id },
+              data: { googleId, emailVerified: true },
+              select: SAFE_USER_SELECT,
+            });
+            return this.toSession(linked);
+          }
+          return this.toSession(sessionUser);
+        }
       }
       throw err;
     }

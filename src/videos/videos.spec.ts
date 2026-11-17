@@ -23,6 +23,13 @@ describe('isVideoRequest', () => {
     'write a script for my YouTube video',
     'best video editing app for android',
     'can you make videos?',
+    'can create a video',
+    'can make video',
+    'hey hii i want to know can u generate a video',
+    'can you make a video for me',
+    'mujhe janna hai kya tum video bana sakte ho',
+    'video bana sakte ho',
+    'kya video ban sakti hai',
     'make an image of a cat',
     'what is a reel?',
   ])('does not: %s', (q) => expect(isVideoRequest(q)).toBe(false));

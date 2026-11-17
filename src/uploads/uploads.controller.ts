@@ -5,6 +5,7 @@ import {
   Param,
   ParseUUIDPipe,
   Post,
+  Query,
   Req,
   Res,
   UploadedFile,
@@ -17,6 +18,7 @@ import type { Response } from 'express';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard.js';
 import type { AuthenticatedRequest } from '../auth/authenticated-request.js';
 import { AttachmentsService, MAX_UPLOAD_BYTES, type UploadedFileData } from './attachments.service.js';
+import { LibraryQueryDto } from './dto/library.dto.js';
 
 // Shown in the page itself (images, PDFs); everything else downloads as plain text, so an
 // uploaded .html file can never run as a page on our domain
@@ -45,6 +47,15 @@ export class UploadsController {
     return await this.attachments.create(req.user!.id, file);
   }
 
+  // Everything Leo made for the user (pictures, GIFs, videos), newest first
+  @Get('library')
+  async library(@Query() query: LibraryQueryDto, @Req() req: AuthenticatedRequest) {
+    return await this.attachments.library(req.user!.id, { before: query.before ? new Date(query.before) : undefined, kind: query.kind });
+  }
+
+  // Reading the user's own files: a Library or a chat full of pictures and videos asks for many at
+  // once (videos in several parts), far more than the default limit of 5 a second
+  @Throttle({ short: { limit: 60, ttl: 1000 }, medium: { limit: 400, ttl: 10_000 }, long: { limit: 1500, ttl: 60_000 } })
   @Get(':id/content')
   async content(@Param('id', ParseUUIDPipe) id: string, @Req() req: AuthenticatedRequest, @Res() res: Response) {
     const { row, data } = await this.attachments.content(req.user!.id, id);

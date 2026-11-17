@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
-import { inUserLanguage, isImageRequest, refusesMedia } from '../images/image-intent.js';
+import { inUserLanguage, isImageRequest, looksLikeImagePrompt, refusesMedia } from '../images/image-intent.js';
+import { SYSTEM_PROMPT } from './models.js';
 import { asksVideoChange, wantsSound } from '../videos/video-intent.js';
 import { VideoGenerationService } from '../videos/video-generation.service.js';
 import { ImageGenerationService } from '../images/image-generation.service.js';
@@ -114,5 +115,39 @@ describe("planners look at the user's picture", () => {
     const call = complete.mock.calls[0][0];
     expect(call.messages.at(-1).content[1].image_url.url).toBe('data:image/jpeg;base64,PLAN');
     expect(call.messages[0].content).toContain('floor plan, drawing or sketch');
+  });
+});
+
+describe('a pasted image prompt is a picture request (no "create" in it)', () => {
+  const BILLBOARD =
+    'A photorealistic large outdoor billboard on a highway, late afternoon golden hour lighting. The billboard structure is metal with two poles, standing tall on the side of a busy Indian highway with blue sky.';
+
+  it.each([
+    BILLBOARD,
+    'An aerial view of a quiet Kerala backwater village at sunrise, soft light, highly detailed, 8k',
+    'Bharat Times newsroom interior, cinematic lighting, shallow focus, 35mm lens, ultra-detailed',
+  ])('"%s" makes a picture', (t) => expect(isImageRequest(t)).toBe(true));
+
+  it.each([
+    'I am from real estate background create a diwali wish video cinematic shot plus emotional and that should not look ai video',
+    'Can you explain what golden hour lighting and depth of field mean in photography?',
+    'Shot 1: close-up of hands, soft light\nShot 2: wide-angle of the studio, golden hour\nShot 3: 50mm lens on the logo\nShot 4: ending',
+    'A good marketing plan for my real estate company with lead generation ideas for investors',
+  ])('"%s" is not', (t) => expect(looksLikeImagePrompt(t)).toBe(false));
+});
+
+describe('honest replies', () => {
+  it('Leo is never told to say it cannot create images', () => {
+    expect(SYSTEM_PROMPT).toContain("Never tell the user you can't create images");
+    expect(SYSTEM_PROMPT).not.toContain("You can't create a picture");
+  });
+
+  it('the image planner says so when it keeps a "hot clothes" request tasteful', async () => {
+    const complete = vi.fn(async (_p: any) => ({ content: JSON.stringify({ prompt: 'p', reply: 'r' }), finishReason: 'stop', servedModel: 'x', usage: {} }));
+    const svc = new ImageGenerationService({ isConfigured: () => true, complete } as any, loadOpenRouterSettings({ OPENROUTER_API_KEY: 'k' }), loadRoutingConfig({}));
+    await svc.plan('In hot clothes', 0, 'r', 'pro', {}, '');
+    const guide = complete.mock.calls[0][0].messages[0].content;
+    expect(guide).toContain('"hot clothes"');
+    expect(guide).toContain('Never pretend it is exactly what was asked');
   });
 });
