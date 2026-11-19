@@ -1,4 +1,5 @@
 import { Controller, Post, Get, Delete, Body, UseGuards, Req, HttpCode } from '@nestjs/common';
+import { ApiTags, ApiOperation, ApiBearerAuth } from '@nestjs/swagger';
 import { Throttle } from '@nestjs/throttler';
 import { AuthService } from './auth.service.js';
 import { RegisterDto } from './dto/register.dto.js';
@@ -30,16 +31,19 @@ const EMAIL_THROTTLE = {
   long: { limit: 6, ttl: 60 * 60_000 },
 };
 
+@ApiTags('Auth')
 @Controller('auth')
 export class AuthController {
   constructor(private readonly authService: AuthService) {}
 
   // Which sign-in methods the login screen should offer
+  @ApiOperation({ summary: 'Get available sign-in methods configuration' })
   @Get('config')
   config() {
     return { emailAuth: this.authService.emailAuthAvailable() };
   }
 
+  @ApiOperation({ summary: 'Check if an email is already registered' })
   @Throttle(AUTH_THROTTLE)
   @Post('check-email')
   @HttpCode(200)
@@ -48,6 +52,7 @@ export class AuthController {
   }
 
   // Step 1 of sign-up: emails a 6-digit code. No account is created yet.
+  @ApiOperation({ summary: 'Initiate registration (sends a 6-digit OTP code to email)' })
   @Throttle(EMAIL_THROTTLE)
   @Post('register')
   @HttpCode(200)
@@ -56,6 +61,7 @@ export class AuthController {
   }
 
   // Step 2: the correct code creates the (already verified) account and logs the user in
+  @ApiOperation({ summary: 'Verify 6-digit signup OTP code and complete registration' })
   @Throttle(AUTH_THROTTLE)
   @Post('register/verify')
   @HttpCode(200)
@@ -63,6 +69,7 @@ export class AuthController {
     return await this.authService.verifySignup(dto.email, dto.code);
   }
 
+  @ApiOperation({ summary: 'Resend registration OTP verification code' })
   @Throttle(EMAIL_THROTTLE)
   @Post('register/resend')
   @HttpCode(200)
@@ -70,6 +77,7 @@ export class AuthController {
     return await this.authService.resendSignupCode(dto.email);
   }
 
+  @ApiOperation({ summary: 'Log in with email and password' })
   @Throttle(AUTH_THROTTLE)
   @Post('login')
   @HttpCode(200)
@@ -77,6 +85,7 @@ export class AuthController {
     return await this.authService.login(dto);
   }
 
+  @ApiOperation({ summary: 'Sign in with Google OAuth ID token' })
   @Throttle(AUTH_THROTTLE)
   @Post('google')
   @HttpCode(200)
@@ -84,6 +93,7 @@ export class AuthController {
     return await this.authService.googleLogin(dto.credential);
   }
 
+  @ApiOperation({ summary: 'Request password reset email' })
   @Throttle(EMAIL_THROTTLE)
   @Post('forgot-password')
   @HttpCode(200)
@@ -91,6 +101,7 @@ export class AuthController {
     return await this.authService.forgotPassword(dto.email);
   }
 
+  @ApiOperation({ summary: 'Reset password using token' })
   @Throttle(AUTH_THROTTLE)
   @Post('reset-password')
   @HttpCode(200)
@@ -98,6 +109,7 @@ export class AuthController {
     return await this.authService.resetPassword(dto.token, dto.password);
   }
 
+  @ApiOperation({ summary: 'Verify email using token' })
   @Throttle(AUTH_THROTTLE)
   @Post('verify-email')
   @HttpCode(200)
@@ -105,6 +117,8 @@ export class AuthController {
     return await this.authService.verifyEmail(dto.token);
   }
 
+  @ApiOperation({ summary: 'Resend verification email to current user' })
+  @ApiBearerAuth('JWT-auth')
   @Throttle(EMAIL_THROTTLE)
   @UseGuards(JwtAuthGuard)
   @Post('resend-verification')
@@ -113,6 +127,8 @@ export class AuthController {
     return await this.authService.sendVerificationEmail(req.user!.id);
   }
 
+  @ApiOperation({ summary: 'Get current authenticated user profile' })
+  @ApiBearerAuth('JWT-auth')
   @UseGuards(JwtAuthGuard)
   @Get('me')
   getMe(@Req() req: AuthenticatedRequest) {
@@ -122,6 +138,8 @@ export class AuthController {
   }
 
   // Signs out every device (all previously issued tokens stop working)
+  @ApiOperation({ summary: 'Invalidate all tokens and sign out of all sessions/devices' })
+  @ApiBearerAuth('JWT-auth')
   @UseGuards(JwtAuthGuard)
   @Post('logout-all')
   @HttpCode(200)
@@ -129,6 +147,8 @@ export class AuthController {
     return await this.authService.logoutEverywhere(req.user!.id);
   }
 
+  @ApiOperation({ summary: 'Permanently delete user account' })
+  @ApiBearerAuth('JWT-auth')
   @Throttle(AUTH_THROTTLE)
   @UseGuards(JwtAuthGuard)
   @Delete('me')

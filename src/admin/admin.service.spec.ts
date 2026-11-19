@@ -107,4 +107,66 @@ describe('AdminService', () => {
     expect(findMany.mock.calls[0][0].take).toBe(50);
     expect(res).toEqual({ requests: [], nextBefore: null });
   });
+
+  it('lists generated media items and calculates stats across all users', async () => {
+    const prisma = {
+      attachment: {
+        count: vi
+          .fn()
+          .mockResolvedValueOnce(5) // total
+          .mockResolvedValueOnce(1) // gifs
+          .mockResolvedValueOnce(2) // videos
+          .mockResolvedValueOnce(2), // images
+        groupBy: vi.fn().mockResolvedValue([{ userId: 'u1' }, { userId: 'u2' }]),
+        findMany: vi.fn().mockResolvedValue([
+          {
+            id: 'm1',
+            name: 'leo-image-1.png',
+            kind: 'image',
+            mimeType: 'image/png',
+            size: 10240,
+            createdAt: t('2026-10-20T10:00:00Z'),
+            extractedText: 'a flying cat',
+            user: { id: 'u1', email: 'u1@example.com', name: 'User 1', avatarUrl: null },
+            message: { conversationId: 'c1', conversation: { title: 'Cat Project' } },
+          },
+          {
+            id: 'm2',
+            name: 'leo-video-2.mp4',
+            kind: 'video',
+            mimeType: 'video/mp4',
+            size: 512000,
+            createdAt: t('2026-10-20T09:00:00Z'),
+            extractedText: 'a dancing robot',
+            user: { id: 'u2', email: 'u2@example.com', name: 'User 2', avatarUrl: null },
+            message: { conversationId: 'c2', conversation: { title: 'Robot Video' } },
+          },
+        ]),
+      },
+    };
+
+    const res = await new AdminService(prisma as any).media({ days: 30, limit: 10 });
+    expect(res.stats).toEqual({
+      total: 5,
+      images: 2,
+      videos: 2,
+      gifs: 1,
+      creators: 2,
+    });
+    expect(res.items.length).toBe(2);
+    expect(res.items[0]).toMatchObject({
+      id: 'm1',
+      kind: 'image',
+      prompt: 'a flying cat',
+      user: { id: 'u1', email: 'u1@example.com' },
+      conversationTitle: 'Cat Project',
+    });
+    expect(res.items[1]).toMatchObject({
+      id: 'm2',
+      kind: 'video',
+      prompt: 'a dancing robot',
+      user: { id: 'u2', email: 'u2@example.com' },
+      conversationTitle: 'Robot Video',
+    });
+  });
 });

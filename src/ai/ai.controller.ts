@@ -16,6 +16,7 @@ import {
   Param,
   ParseUUIDPipe,
 } from '@nestjs/common';
+import { ApiTags, ApiOperation, ApiBearerAuth, ApiResponse } from '@nestjs/swagger';
 import type { Response } from 'express';
 import { AiService } from './ai.service.js';
 import { ChatRequestDto, EnhancePromptDto, TranscribeDto } from './dto/chat.dto.js';
@@ -26,6 +27,7 @@ import type { AuthenticatedRequest } from '../auth/authenticated-request.js';
 import { UsageTrackerService } from '../llm/usage-tracker.service.js';
 import { UserMemoryService } from './user-memory.service.js';
 
+@ApiTags('AI')
 @Controller('ai')
 export class AiController {
   constructor(
@@ -36,6 +38,7 @@ export class AiController {
   ) {}
 
   // Voice typing: a recorded clip comes back as text for the input box
+  @ApiOperation({ summary: 'Speech-to-text audio transcription (voice typing)' })
   @UseGuards(OptionalJwtAuthGuard)
   @Throttle({ short: { limit: 2, ttl: 1000 }, medium: { limit: 12, ttl: 60_000 }, long: { limit: 120, ttl: 60 * 60_000 } })
   @Post('transcribe')
@@ -46,24 +49,31 @@ export class AiController {
   }
 
   // What Leo remembers about the user across chats (Settings > Memory)
+  @ApiOperation({ summary: 'List user memories' })
+  @ApiBearerAuth('JWT-auth')
   @UseGuards(JwtAuthGuard)
   @Get('memories')
   async listMemories(@Req() req: AuthenticatedRequest) {
     return await this.userMemory.list(req.user!.id);
   }
 
+  @ApiOperation({ summary: 'Delete a specific user memory' })
+  @ApiBearerAuth('JWT-auth')
   @UseGuards(JwtAuthGuard)
   @Delete('memories/:id')
   async deleteMemory(@Param('id', ParseUUIDPipe) id: string, @Req() req: AuthenticatedRequest) {
     return await this.userMemory.remove(req.user!.id, id);
   }
 
+  @ApiOperation({ summary: 'Clear all user memories' })
+  @ApiBearerAuth('JWT-auth')
   @UseGuards(JwtAuthGuard)
   @Delete('memories')
   async clearMemories(@Req() req: AuthenticatedRequest) {
     return await this.userMemory.clear(req.user!.id);
   }
 
+  @ApiOperation({ summary: 'Check AI service status' })
   @Get('status')
   getStatus() {
     return {
@@ -74,6 +84,8 @@ export class AiController {
   }
 
   // Which AI models power the app is private: admins only
+  @ApiOperation({ summary: 'Get available AI models catalog (Admin only)' })
+  @ApiBearerAuth('JWT-auth')
   @UseGuards(JwtAuthGuard)
   @Get('models')
   getModels(@Req() req: AuthenticatedRequest) {
@@ -84,6 +96,8 @@ export class AiController {
   }
 
   // Routing / cost analytics. Admins only.
+  @ApiOperation({ summary: 'Get LLM routing and token cost analytics (Admin only)' })
+  @ApiBearerAuth('JWT-auth')
   @UseGuards(JwtAuthGuard)
   @Get('routing/stats')
   async getRoutingStats(
@@ -95,6 +109,7 @@ export class AiController {
   }
 
   // Remaining messages today (and Pro monthly budget) for the current guest / user
+  @ApiOperation({ summary: 'Get remaining daily message quota and limits for current user or guest' })
   @UseGuards(OptionalJwtAuthGuard)
   @Get('usage')
   async getUsage(@Req() req: AuthenticatedRequest) {
@@ -102,6 +117,7 @@ export class AiController {
   }
 
   // Rewrites the typed prompt to be clearer (the user decides whether to use it)
+  @ApiOperation({ summary: 'Enhance and rewrite prompt for better AI response' })
   @UseGuards(OptionalJwtAuthGuard)
   @Throttle({ short: { limit: 2, ttl: 1000 }, medium: { limit: 8, ttl: 60_000 }, long: { limit: 40, ttl: 60 * 60_000 } })
   @Post('enhance')
@@ -111,12 +127,21 @@ export class AiController {
     return await this.aiService.enhancePrompt(dto.prompt, dto.history, dto.mode);
   }
 
+  @ApiOperation({ summary: 'Standard non-streaming AI chat completion' })
   @UseGuards(OptionalJwtAuthGuard)
   @Post('chat')
   async chat(@Body() dto: ChatRequestDto, @Req() req: AuthenticatedRequest) {
     return await this.aiService.generateChat(dto, req.user ?? undefined, req.ip);
   }
 
+  @ApiOperation({ summary: 'Stream AI chat, image, or video generation via Server-Sent Events (SSE)' })
+  @ApiResponse({
+    status: 200,
+    description: 'Server-Sent Events text stream (text/event-stream)',
+    content: {
+      'text/event-stream': {},
+    },
+  })
   @UseGuards(OptionalJwtAuthGuard)
   @Post('chat/stream')
   async streamChat(

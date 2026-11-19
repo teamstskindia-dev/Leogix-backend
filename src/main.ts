@@ -1,6 +1,7 @@
 import { NestFactory } from '@nestjs/core';
 import { ValidationPipe, Logger } from '@nestjs/common';
 import type { NestExpressApplication } from '@nestjs/platform-express';
+import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
 import { AppModule } from './app.module.js';
 import { printStartupBanner } from './startup-banner.js';
 import { clientIpMiddleware } from './client-ip.js';
@@ -52,6 +53,43 @@ async function bootstrap() {
     methods: ['GET', 'POST', 'PATCH', 'DELETE', 'OPTIONS'],
     allowedHeaders: ['Content-Type', 'Authorization'],
   });
+
+  // Swagger OpenAPI Documentation
+  const swaggerConfig = new DocumentBuilder()
+    .setTitle('Ask Leo API - Leogix Backend')
+    .setDescription(
+      'API documentation for Ask Leo backend: Authentication, AI Chat & Streaming, Projects, Billing, and Administration.',
+    )
+    .setVersion('1.0.0')
+    .addBearerAuth(
+      {
+        type: 'http',
+        scheme: 'bearer',
+        bearerFormat: 'JWT',
+        name: 'Authorization',
+        description: 'Enter your JWT access token',
+        in: 'header',
+      },
+      'JWT-auth',
+    )
+    .addTag('General', 'Health and liveness probes')
+    .addTag('Auth', 'User authentication, registration, OTP verification, and session management')
+    .addTag('AI', 'AI chat completions, SSE streaming, transcription, and prompt enhancement')
+    .addTag('Chat', 'Saved conversations, history search, and message feedback')
+    .addTag('Projects', 'User projects and file attachments')
+    .addTag('Billing', 'Pricing plans, Razorpay payments, and webhooks')
+    .addTag('Uploads', 'File uploads and user media management')
+    .addTag('Admin', 'System metrics, request logs, and admin media')
+    .build();
+
+  const swaggerDocument = SwaggerModule.createDocument(app, swaggerConfig);
+  SwaggerModule.setup('api/docs', app, swaggerDocument, {
+    swaggerOptions: {
+      persistAuthorization: true,
+    },
+    customSiteTitle: 'Ask Leo API Documentation',
+  });
+
   app.enableShutdownHooks();
   const port = process.env.PORT ?? 8080;
   await app.listen(port);
