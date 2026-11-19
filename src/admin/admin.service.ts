@@ -1,6 +1,7 @@
 import { Injectable } from '@nestjs/common';
 import type { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service.js';
+import { AttachmentsService } from '../uploads/attachments.service.js';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const PROMPT_PREVIEW_CHARS = 300;
@@ -11,6 +12,15 @@ export interface RequestFilter {
   days: number;
   // A user's id, or 'guest' for signed-out requests
   userId?: string;
+  limit: number;
+  before?: Date;
+}
+
+export interface MediaFilter {
+  days?: number;
+  userId?: string;
+  kind?: 'all' | 'image' | 'video' | 'gif';
+  search?: string;
   limit: number;
   before?: Date;
 }
@@ -33,7 +43,10 @@ const modelOf = (r: { finalModel: string | null; selectedModel: string }) => r.f
  */
 @Injectable()
 export class AdminService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly attachments?: AttachmentsService,
+  ) {}
 
   async overview(days: number) {
     const since = new Date(Date.now() - days * DAY_MS);
@@ -194,5 +207,194 @@ export class AdminService {
       out.set(l.id, (text.length > PROMPT_PREVIEW_CHARS ? `${text.slice(0, PROMPT_PREVIEW_CHARS)}…` : text) + files);
     }
     return out;
+  }
+
+  /**
+   * All images, videos, and GIFs generated across all users.
+   */
+  async media(filter: MediaFilter) {
+    const since = filter.days && filter.days > 0 ? new Date(Date.now() - filter.days * DAY_MS) : undefined;
+
+    // Base conditions that define generated media across users:
+    // Files created by Leo for an assistant message, or stored in the /generated/ folder
+    const baseConditions: Prisma.AttachmentWhereInput[] = [
+      {
+        OR: [
+          { message: { role: 'assistant' } },
+          { storagePath: { contains: '/generated/' } },
+        ],
+      },
+    ];
+
+    if (filter.userId) {
+      baseConditions.push({ userId: filter.userId });
+    }
+
+    if (since) {
+      baseConditions.push({ createdAt: { gte: since } });
+    }
+
+    if (filter.kind && filter.kind !== 'all') {
+      if (filter.kind === 'gif') {
+        baseConditions.push({ mimeType: 'image/gif' });
+      } else if (filter.kind === 'video') {
+        baseConditions.push({
+          OR: [{ kind: 'video' }, { mimeType: { startsWith: 'video/' } }],
+        });
+      } else if (filter.kind === 'image') {
+        baseConditions.push({
+          kind: 'image',
+          NOT: { mimeType: 'image/gif' },
+        });
+      }
+    }
+
+    if (filter.search?.trim()) {
+      const term = filter.search.trim();
+      baseConditions.push({
+        OR: [
+          { extractedText: { contains: term, mode: 'insensitive' } },
+          { name: { contains: term, mode: 'insensitive' } },
+          { user: { email: { contains: term, mode: 'insensitive' } } },
+          { user: { name: { contains: term, mode: 'insensitive' } } },
+          { message: { conversation: { title: { contains: term, mode: 'insensitive' } } } },
+        ],
+      });
+    }
+
+    const statsBaseConditions: Prisma.AttachmentWhereInput[] = [
+      {
+        OR: [
+          { message: { role: 'assistant' } },
+          { storagePath: { contains: '/generated/' } },
+        ],
+      },
+    ];
+    if (filter.userId) statsBaseConditions.push({ userId: filter.userId });
+    if (since) statsBaseConditions.push({ createdAt: { gte: since } });
+
+    const statsWhere: Prisma.AttachmentWhereInput = { AND: statsBaseConditions };
+
+    const queryConditions = [...baseConditions];
+    if (filter.before) {
+      queryConditions.push({ createdAt: { lt: filter.before } });
+    }
+    const where: Prisma.AttachmentWhereInput = { AND: queryConditions };
+
+    const [totalCount, gifsCount, videosCount, imagesCount, creators, rows] = await Promise.all([
+      this.prisma.attachment.count({ where: statsWhere }),
+      this.prisma.attachment.count({ where: { AND: [...statsBaseConditions, { mimeType: 'image/gif' }] } }),
+      this.prisma.attachment.count({
+        where: { AND: [...statsBaseConditions, { OR: [{ kind: 'video' }, { mimeType: { startsWith: 'video/' } }] }] },
+      }),
+      this.prisma.attachment.count({
+        where: { AND: [...statsBaseConditions, { kind: 'image', NOT: { mimeType: 'image/gif' } }] },
+      }),
+      this.prisma.attachment.groupBy({
+        by: ['userId'],
+        where: statsWhere,
+      }),
+      this.prisma.attachment.findMany({
+        where,
+        orderBy: { createdAt: 'desc' },
+        take: filter.limit + 1,
+        select: {
+          id: true,
+          name: true,
+          kind: true,
+          mimeType: true,
+          size: true,
+          createdAt: true,
+          extractedText: true,
+          user: {
+            select: {
+              id: true,
+              email: true,
+              name: true,
+              avatarUrl: true,
+            },
+          },
+          message: {
+            select: {
+              conversationId: true,
+              conversation: {
+                select: {
+                  title: true,
+                },
+              },
+            },
+          },
+        },
+      }),
+    ]);
+
+    // For rows where extractedText was not saved in older records, recover the prompt from the preceding user chat message
+    const missingPromptRows = rows.filter((r) => !r.extractedText && r.message?.conversationId);
+    if (missingPromptRows.length > 0) {
+      const convIds = [...new Set(missingPromptRows.map((r) => r.message!.conversationId).filter((id): id is string => !!id))];
+      if (convIds.length > 0) {
+        const userMessages = await this.prisma.message.findMany({
+          where: {
+            conversationId: { in: convIds },
+            role: 'user',
+          },
+          orderBy: { createdAt: 'asc' },
+          select: {
+            conversationId: true,
+            content: true,
+            createdAt: true,
+          },
+        });
+        const msgsByConv = new Map<string, typeof userMessages>();
+        for (const m of userMessages) {
+          msgsByConv.set(m.conversationId, [...(msgsByConv.get(m.conversationId) ?? []), m]);
+        }
+        for (const r of missingPromptRows) {
+          const msgs = msgsByConv.get(r.message!.conversationId);
+          const prev = msgs?.filter((m) => m.createdAt <= r.createdAt).at(-1);
+          if (prev?.content?.trim()) {
+            r.extractedText = prev.content.trim();
+          }
+        }
+      }
+    }
+
+    const page = rows.slice(0, filter.limit);
+    const nextBefore = rows.length > filter.limit ? page[page.length - 1].createdAt.toISOString() : null;
+
+    const items = page.map((r) => {
+      const isGif = r.mimeType === 'image/gif';
+      const isVideo = r.kind === 'video' || r.mimeType.startsWith('video/');
+      const mediaType = isGif ? 'gif' : isVideo ? 'video' : 'image';
+      return {
+        id: r.id,
+        name: r.name,
+        kind: mediaType,
+        mimeType: r.mimeType,
+        size: r.size,
+        prompt: r.extractedText,
+        createdAt: r.createdAt.toISOString(),
+        user: r.user,
+        conversationId: r.message?.conversationId ?? null,
+        conversationTitle: r.message?.conversation?.title ?? null,
+      };
+    });
+
+    return {
+      items,
+      stats: {
+        total: totalCount,
+        images: imagesCount,
+        videos: videosCount,
+        gifs: gifsCount,
+        creators: creators.length,
+      },
+      nextBefore,
+    };
+  }
+
+  async mediaContent(id: string) {
+    if (!this.attachments) throw new Error('AttachmentsService is not available');
+    return await this.attachments.contentForAdmin(id);
   }
 }
