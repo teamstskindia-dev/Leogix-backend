@@ -360,6 +360,19 @@ export class AttachmentsService {
     }
   }
 
+  /** Allows an admin to read any attachment by id. */
+  async contentForAdmin(id: string): Promise<{ row: Attachment; data: Buffer }> {
+    const row = await this.prisma.attachment.findFirst({ where: { id } });
+    if (!row) throw new NotFoundException('File not found');
+    try {
+      const data = /^(?:video|image)\//.test(row.mimeType) ? await this.loadVideo(row.storagePath) : await this.storage.get(row.storagePath);
+      return { row, data };
+    } catch (err) {
+      this.logger.warn(`Could not load ${row.storagePath} for admin: ${(err as Error).message}`);
+      throw new ServiceUnavailableException('Could not load this file right now.');
+    }
+  }
+
   /** Removes a file the user attached but didn't send. Sent files stay with their message. */
   async remove(userId: string, id: string) {
     const row = await this.prisma.attachment.findFirst({ where: { id, userId } });

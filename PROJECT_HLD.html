@@ -1,0 +1,1860 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Leogix Chat (Ask Leo) - High-Level Design (HLD) Document</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@300;400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+  <script src="https://cdn.jsdelivr.net/npm/mermaid@10/dist/mermaid.min.js"></script>
+  <style>
+    :root {
+      --bg-primary: #0f172a;
+      --bg-secondary: #1e293b;
+      --bg-card: rgba(30, 41, 59, 0.7);
+      --bg-card-hover: rgba(51, 65, 85, 0.8);
+      --text-main: #f8fafc;
+      --text-muted: #94a3b8;
+      --text-dim: #64748b;
+      --border: #334155;
+      --border-accent: #3b82f6;
+      --primary: #3b82f6;
+      --primary-gradient: linear-gradient(135deg, #3b82f6 0%, #8b5cf6 100%);
+      --accent-cyan: #06b6d4;
+      --accent-green: #10b981;
+      --accent-amber: #f59e0b;
+      --accent-rose: #f43f5e;
+      --sidebar-width: 290px;
+      --code-bg: #090d16;
+      --tag-fact-bg: rgba(16, 185, 129, 0.15);
+      --tag-fact-text: #34d399;
+      --tag-warn-bg: rgba(245, 158, 11, 0.15);
+      --tag-warn-text: #fbbf24;
+      --tag-unimpl-bg: rgba(244, 63, 94, 0.15);
+      --tag-unimpl-text: #fda4af;
+      --mermaid-theme: dark;
+    }
+
+    [data-theme="light"] {
+      --bg-primary: #f8fafc;
+      --bg-secondary: #ffffff;
+      --bg-card: rgba(255, 255, 255, 0.85);
+      --bg-card-hover: #f1f5f9;
+      --text-main: #0f172a;
+      --text-muted: #475569;
+      --text-dim: #94a3b8;
+      --border: #e2e8f0;
+      --border-accent: #2563eb;
+      --primary: #2563eb;
+      --primary-gradient: linear-gradient(135deg, #2563eb 0%, #7c3aed 100%);
+      --code-bg: #f1f5f9;
+      --tag-fact-bg: #dcfce7;
+      --tag-fact-text: #15803d;
+      --tag-warn-bg: #fef3c7;
+      --tag-warn-text: #b45309;
+      --tag-unimpl-bg: #ffe4e6;
+      --tag-unimpl-text: #be123c;
+      --mermaid-theme: default;
+    }
+
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    body {
+      font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif;
+      background-color: var(--bg-primary);
+      color: var(--text-main);
+      line-height: 1.65;
+      display: flex;
+      min-height: 100vh;
+      overflow-x: hidden;
+      transition: background-color 0.25s ease, color 0.25s ease;
+    }
+
+    /* Scrollbar */
+    ::-webkit-scrollbar {
+      width: 8px;
+      height: 8px;
+    }
+    ::-webkit-scrollbar-track {
+      background: var(--bg-primary);
+    }
+    ::-webkit-scrollbar-thumb {
+      background: var(--border);
+      border-radius: 4px;
+    }
+    ::-webkit-scrollbar-thumb:hover {
+      background: var(--primary);
+    }
+
+    /* Sidebar Navigation */
+    .sidebar {
+      width: var(--sidebar-width);
+      background-color: var(--bg-secondary);
+      border-right: 1px solid var(--border);
+      height: 100vh;
+      position: fixed;
+      top: 0;
+      left: 0;
+      overflow-y: auto;
+      padding: 1.5rem 1rem 2rem;
+      display: flex;
+      flex-direction: column;
+      z-index: 100;
+      backdrop-filter: blur(12px);
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 0.75rem;
+      margin-bottom: 1.5rem;
+      padding: 0 0.5rem;
+    }
+
+    .brand-logo {
+      width: 38px;
+      height: 38px;
+      border-radius: 10px;
+      background: var(--primary-gradient);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      color: white;
+      font-weight: 800;
+      font-size: 1.25rem;
+      box-shadow: 0 4px 12px rgba(59, 130, 246, 0.4);
+    }
+
+    .brand-text h2 {
+      font-size: 1.1rem;
+      font-weight: 700;
+      line-height: 1.2;
+    }
+
+    .brand-text span {
+      font-size: 0.75rem;
+      color: var(--accent-cyan);
+      font-weight: 600;
+      letter-spacing: 0.5px;
+      text-transform: uppercase;
+    }
+
+    .search-box {
+      margin-bottom: 1.25rem;
+      padding: 0 0.25rem;
+    }
+
+    .search-input {
+      width: 100%;
+      background: var(--bg-primary);
+      border: 1px solid var(--border);
+      padding: 0.6rem 0.85rem;
+      border-radius: 8px;
+      color: var(--text-main);
+      font-size: 0.85rem;
+      outline: none;
+      transition: all 0.2s ease;
+    }
+    .search-input:focus {
+      border-color: var(--primary);
+      box-shadow: 0 0 0 2px rgba(59, 130, 246, 0.25);
+    }
+
+    .nav-group {
+      margin-bottom: 1.25rem;
+    }
+
+    .nav-title {
+      font-size: 0.7rem;
+      text-transform: uppercase;
+      letter-spacing: 1px;
+      color: var(--text-dim);
+      font-weight: 700;
+      padding: 0.4rem 0.75rem;
+    }
+
+    .nav-list {
+      list-style: none;
+      display: flex;
+      flex-direction: column;
+      gap: 0.2rem;
+    }
+
+    .nav-link {
+      display: flex;
+      align-items: center;
+      gap: 0.65rem;
+      padding: 0.5rem 0.75rem;
+      border-radius: 8px;
+      color: var(--text-muted);
+      text-decoration: none;
+      font-size: 0.875rem;
+      font-weight: 500;
+      transition: all 0.15s ease;
+    }
+
+    .nav-link:hover {
+      color: var(--text-main);
+      background-color: var(--bg-card-hover);
+      transform: translateX(3px);
+    }
+
+    .nav-link.active {
+      color: white;
+      background: var(--primary-gradient);
+      box-shadow: 0 2px 8px rgba(59, 130, 246, 0.35);
+      font-weight: 600;
+    }
+
+    .theme-toggle-wrap {
+      margin-top: auto;
+      padding-top: 1.25rem;
+      border-top: 1px solid var(--border);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+
+    .theme-toggle-btn {
+      background: var(--bg-primary);
+      border: 1px solid var(--border);
+      color: var(--text-muted);
+      padding: 0.45rem 0.85rem;
+      border-radius: 8px;
+      font-size: 0.8rem;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      gap: 0.4rem;
+      font-weight: 600;
+      transition: all 0.2s ease;
+    }
+    .theme-toggle-btn:hover {
+      color: var(--text-main);
+      border-color: var(--primary);
+    }
+
+    /* Main Content */
+    .main-wrapper {
+      margin-left: var(--sidebar-width);
+      flex: 1;
+      padding: 3rem 4rem;
+      max-width: 1400px;
+    }
+
+    /* Header Banner */
+    .doc-header {
+      background: linear-gradient(135deg, rgba(59, 130, 246, 0.1) 0%, rgba(139, 92, 246, 0.05) 100%);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 2.5rem;
+      margin-bottom: 3rem;
+      position: relative;
+      overflow: hidden;
+    }
+
+    .doc-header::before {
+      content: '';
+      position: absolute;
+      top: 0;
+      left: 0;
+      right: 0;
+      height: 4px;
+      background: var(--primary-gradient);
+    }
+
+    .doc-badge-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.6rem;
+      margin-bottom: 1rem;
+    }
+
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.35rem;
+      font-size: 0.75rem;
+      font-weight: 600;
+      padding: 0.25rem 0.65rem;
+      border-radius: 20px;
+      letter-spacing: 0.3px;
+    }
+
+    .badge-primary { background: rgba(59, 130, 246, 0.2); color: #60a5fa; border: 1px solid rgba(59, 130, 246, 0.3); }
+    .badge-cyan { background: rgba(6, 182, 212, 0.2); color: #38bdf8; border: 1px solid rgba(6, 182, 212, 0.3); }
+    .badge-green { background: rgba(16, 185, 129, 0.2); color: #34d399; border: 1px solid rgba(16, 185, 129, 0.3); }
+
+    .doc-header h1 {
+      font-size: 2.5rem;
+      font-weight: 800;
+      letter-spacing: -0.5px;
+      margin-bottom: 0.75rem;
+      background: linear-gradient(120deg, var(--text-main) 60%, var(--primary) 100%);
+      -webkit-background-clip: text;
+      -webkit-text-fill-color: transparent;
+    }
+
+    .doc-header p {
+      font-size: 1.1rem;
+      color: var(--text-muted);
+      max-width: 850px;
+    }
+
+    /* Section Styles */
+    section {
+      margin-bottom: 4rem;
+      scroll-margin-top: 2rem;
+    }
+
+    .section-title {
+      font-size: 1.85rem;
+      font-weight: 800;
+      margin-bottom: 1.5rem;
+      display: flex;
+      align-items: center;
+      gap: 0.75rem;
+      letter-spacing: -0.4px;
+      border-bottom: 1px solid var(--border);
+      padding-bottom: 0.75rem;
+    }
+
+    .section-title-num {
+      color: var(--primary);
+      font-family: 'JetBrains Mono', monospace;
+      font-size: 1.25rem;
+      background: rgba(59, 130, 246, 0.12);
+      padding: 0.2rem 0.6rem;
+      border-radius: 8px;
+    }
+
+    h3 {
+      font-size: 1.35rem;
+      font-weight: 700;
+      margin: 1.75rem 0 1rem;
+      color: var(--text-main);
+    }
+
+    h4 {
+      font-size: 1.1rem;
+      font-weight: 600;
+      margin: 1.25rem 0 0.6rem;
+      color: var(--text-muted);
+    }
+
+    p {
+      margin-bottom: 1rem;
+      color: var(--text-muted);
+      font-size: 0.975rem;
+    }
+
+    /* Cards & Grids */
+    .grid-2 {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(380px, 1fr));
+      gap: 1.5rem;
+      margin: 1.25rem 0 2rem;
+    }
+
+    .grid-3 {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+      gap: 1.25rem;
+      margin: 1.25rem 0 2rem;
+    }
+
+    .card {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 1.5rem;
+      backdrop-filter: blur(10px);
+      transition: all 0.2s ease;
+    }
+
+    .card:hover {
+      border-color: var(--border-accent);
+      transform: translateY(-2px);
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.2);
+    }
+
+    .card-title {
+      font-size: 1.1rem;
+      font-weight: 700;
+      margin-bottom: 0.5rem;
+      color: var(--text-main);
+      display: flex;
+      align-items: center;
+      gap: 0.5rem;
+    }
+
+    /* Tables */
+    .table-responsive {
+      overflow-x: auto;
+      margin: 1.25rem 0 2rem;
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      background: var(--bg-card);
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.9rem;
+      text-align: left;
+    }
+
+    thead th {
+      background: rgba(15, 23, 42, 0.5);
+      padding: 0.85rem 1.1rem;
+      font-weight: 700;
+      color: var(--text-main);
+      border-bottom: 1px solid var(--border);
+      text-transform: uppercase;
+      font-size: 0.75rem;
+      letter-spacing: 0.5px;
+    }
+
+    tbody td {
+      padding: 0.85rem 1.1rem;
+      border-bottom: 1px solid var(--border);
+      color: var(--text-muted);
+      vertical-align: top;
+    }
+
+    tbody tr:last-child td {
+      border-bottom: none;
+    }
+
+    tbody tr:hover td {
+      background: var(--bg-card-hover);
+    }
+
+    /* Code & Callouts */
+    code {
+      font-family: 'JetBrains Mono', monospace;
+      font-size: 0.85em;
+      background: var(--code-bg);
+      padding: 0.15rem 0.4rem;
+      border-radius: 4px;
+      color: #38bdf8;
+      border: 1px solid rgba(255, 255, 255, 0.05);
+    }
+
+    pre {
+      background: var(--code-bg);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 1.25rem;
+      overflow-x: auto;
+      margin: 1.25rem 0;
+      font-family: 'JetBrains Mono', monospace;
+      font-size: 0.85rem;
+      line-height: 1.55;
+      color: #e2e8f0;
+    }
+
+    /* Diagram Containers */
+    .diagram-container {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 2rem 1.5rem;
+      margin: 1.5rem 0 2rem;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      overflow-x: auto;
+      box-shadow: 0 4px 16px rgba(0, 0, 0, 0.15);
+    }
+
+    .diagram-caption {
+      margin-top: 1rem;
+      font-size: 0.85rem;
+      color: var(--text-dim);
+      font-weight: 500;
+      text-align: center;
+    }
+
+    /* Proof Tags */
+    .proof-tag {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.25rem;
+      padding: 0.15rem 0.5rem;
+      border-radius: 6px;
+      font-size: 0.75rem;
+      font-weight: 700;
+      font-family: 'JetBrains Mono', monospace;
+      margin-right: 0.4rem;
+    }
+
+    .proof-fact { background: var(--tag-fact-bg); color: var(--tag-fact-text); }
+    .proof-warn { background: var(--tag-warn-bg); color: var(--tag-warn-text); }
+    .proof-unimpl { background: var(--tag-unimpl-bg); color: var(--tag-unimpl-text); }
+
+    .file-ref {
+      font-family: 'JetBrains Mono', monospace;
+      color: #60a5fa;
+      font-size: 0.825rem;
+      text-decoration: none;
+      background: rgba(96, 165, 250, 0.1);
+      padding: 0.1rem 0.4rem;
+      border-radius: 4px;
+      border: 1px solid rgba(96, 165, 250, 0.2);
+    }
+
+    /* Highlights Callout */
+    .callout {
+      border-left: 4px solid var(--primary);
+      background: rgba(59, 130, 246, 0.08);
+      padding: 1.25rem 1.5rem;
+      border-radius: 0 10px 10px 0;
+      margin: 1.5rem 0;
+    }
+
+    .callout-title {
+      font-weight: 700;
+      color: var(--text-main);
+      margin-bottom: 0.4rem;
+      font-size: 1rem;
+    }
+
+    .callout.warning {
+      border-left-color: var(--accent-amber);
+      background: rgba(245, 158, 11, 0.08);
+    }
+
+    .callout.danger {
+      border-left-color: var(--accent-rose);
+      background: rgba(244, 63, 94, 0.08);
+    }
+
+    /* Responsive */
+    @media (max-width: 1024px) {
+      .sidebar {
+        transform: translateX(-100%);
+        transition: transform 0.3s ease;
+      }
+      .sidebar.open {
+        transform: translateX(0);
+      }
+      .main-wrapper {
+        margin-left: 0;
+        padding: 2rem 1.5rem;
+      }
+      .mobile-toggle {
+        display: block !important;
+      }
+    }
+
+    .mobile-toggle {
+      display: none;
+      position: fixed;
+      bottom: 1.5rem;
+      right: 1.5rem;
+      width: 48px;
+      height: 48px;
+      border-radius: 50%;
+      background: var(--primary);
+      color: white;
+      border: none;
+      box-shadow: 0 4px 14px rgba(0,0,0,0.4);
+      z-index: 1000;
+      cursor: pointer;
+      font-size: 1.25rem;
+    }
+  </style>
+</head>
+<body>
+
+  <!-- Mobile Menu Button -->
+  <button class="mobile-toggle" onclick="toggleSidebar()">☰</button>
+
+  <!-- Sidebar Navigation -->
+  <aside class="sidebar" id="sidebar">
+    <div class="brand">
+      <div class="brand-logo">L</div>
+      <div class="brand-text">
+        <h2>Leogix Chat</h2>
+        <span>High-Level Design v1.0</span>
+      </div>
+    </div>
+
+    <div class="search-box">
+      <input type="text" id="searchInput" class="search-input" placeholder="Search architecture..." onkeyup="filterNav()" />
+    </div>
+
+    <div class="nav-group">
+      <div class="nav-title">Architecture Sections</div>
+      <ul class="nav-list" id="navList">
+        <li><a href="#overview" class="nav-link active">1. Project Overview</a></li>
+        <li><a href="#tech-stack" class="nav-link">2. Technology Stack</a></li>
+        <li><a href="#system-arch" class="nav-link">3. System Architecture</a></li>
+        <li><a href="#app-flow" class="nav-link">4. Application Workflows</a></li>
+        <li><a href="#module-arch" class="nav-link">5. Module Architecture</a></li>
+        <li><a href="#database-arch" class="nav-link">6. Database Architecture</a></li>
+        <li><a href="#api-flow" class="nav-link">7. API Flow & Endpoints</a></li>
+        <li><a href="#llm-routing" class="nav-link">8. AI/LLM Routing & RAG</a></li>
+        <li><a href="#auth-security" class="nav-link">9. Auth & Security</a></li>
+        <li><a href="#deployment" class="nav-link">10. Deployment & Ops</a></li>
+        <li><a href="#gap-analysis" class="nav-link">11. Audit & Gap Analysis</a></li>
+      </ul>
+    </div>
+
+    <div class="theme-toggle-wrap">
+      <span style="font-size: 0.8rem; color: var(--text-dim); font-weight: 600;">Theme</span>
+      <button class="theme-toggle-btn" onclick="toggleTheme()">
+        <span id="themeIcon">☀️</span> <span id="themeText">Light</span>
+      </button>
+    </div>
+  </aside>
+
+  <!-- Main Content Wrapper -->
+  <main class="main-wrapper">
+
+    <!-- Document Header -->
+    <header class="doc-header">
+      <div class="doc-badge-row">
+        <span class="badge badge-primary">SYSTEM ARCHITECTURE</span>
+        <span class="badge badge-cyan">ENGINEERING SPECIFICATION</span>
+        <span class="badge badge-green">VERIFIED CODEBASE AUDIT</span>
+      </div>
+      <h1>Leogix Chat (Ask Leo) Platform</h1>
+      <p>
+        Comprehensive High-Level Design (HLD) describing system architecture, data models, 
+        multi-tier 4-layer cost routing, SSE streaming pipelines, security guardrails, 
+        and integration topology based on actual source inspection of <code>leogix-backend</code> and <code>leogix-chat</code>.
+      </p>
+    </header>
+
+    <!-- SECTION 1: PROJECT OVERVIEW -->
+    <section id="overview">
+      <h2 class="section-title"><span class="section-title-num">01</span> Project Overview</h2>
+      
+      <p>
+        <strong>Leogix Chat</strong> (branded user-facing as <em>Ask Leo</em>) is a production-grade multi-model AI conversational assistant platform.
+        It provides intelligent auto-routing across commercial and open-weights LLMs via OpenRouter, dynamic image/video/GIF generation,
+        cross-chat semantic memory, project workspaces with file reference contexts, speech-to-text voice typing, and Indian Rupee (INR) 
+        subscription billing via Razorpay.
+      </p>
+
+      <h3>Target User Roles & Privileges</h3>
+      <div class="grid-3">
+        <div class="card">
+          <div class="card-title">
+            <span class="badge badge-cyan">ROLE</span> Guest Visitor
+          </div>
+          <p>Unregistered visitors entering via Next.js web application.</p>
+          <ul style="padding-left: 1.2rem; font-size: 0.9rem; color: var(--text-muted);">
+            <li>Direct chat access without prior signup</li>
+            <li>No database conversation history persisted</li>
+            <li>Capped by daily message/search IP quota</li>
+            <li>Limited to economy/free model tiers</li>
+          </ul>
+          <div style="margin-top: 0.8rem;">
+            <span class="proof-tag proof-fact">FACT</span>
+            <span class="file-ref">src/chat/chat.controller.ts:27</span>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">
+            <span class="badge badge-primary">ROLE</span> Registered User (Free & Pro)
+          </div>
+          <p>Authenticated users with email/password or Google OAuth 2.0.</p>
+          <ul style="padding-left: 1.2rem; font-size: 0.9rem; color: var(--text-muted);">
+            <li>Full persisted conversation history & search</li>
+            <li>Cross-chat personalized memory profile</li>
+            <li>File attachments (PDF, DOCX, XLSX, images)</li>
+            <li>Project workspaces with custom system context</li>
+            <li>Pro tier unlocks premium models & higher quotas</li>
+          </ul>
+          <div style="margin-top: 0.8rem;">
+            <span class="proof-tag proof-fact">FACT</span>
+            <span class="file-ref">prisma/schema.prisma:20-22</span>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">
+            <span class="badge badge-green">ROLE</span> System Administrator
+          </div>
+          <p>Privileged operators managing platform finances and health.</p>
+          <ul style="padding-left: 1.2rem; font-size: 0.9rem; color: var(--text-muted);">
+            <li>Real-time financial telemetry & model token costs</li>
+            <li>Per-user breakdown of spending vs revenue</li>
+            <li>Inspection of generated media library (images/videos)</li>
+            <li>Live request log audits with error classification</li>
+          </ul>
+          <div style="margin-top: 0.8rem;">
+            <span class="proof-tag proof-fact">FACT</span>
+            <span class="file-ref">src/admin/admin.controller.ts:8-11</span>
+          </div>
+        </div>
+      </div>
+
+      <h3>Core Platform Features</h3>
+      <div class="table-responsive">
+        <table>
+          <thead>
+            <tr>
+              <th>Feature Capability</th>
+              <th>Technical Implementation</th>
+              <th>Source Reference</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>Cost-Optimized 4-Layer LLM Routing</strong></td>
+              <td>Classifies prompts by task/complexity, filters model families, estimates token costs, and picks the most cost-effective candidate or OpenRouter auto.</td>
+              <td><span class="file-ref">src/llm/llm-router.service.ts:11-50</span></td>
+            </tr>
+            <tr>
+              <td><strong>Server-Sent Events (SSE) Streaming</strong></td>
+              <td>Real-time chunk streaming with interleaved status notices, reasoning tokens, citations, and async title generation.</td>
+              <td><span class="file-ref">src/ai/ai.service.ts:1323-1424</span></td>
+            </tr>
+            <tr>
+              <td><strong>Multimodal File Processing</strong></td>
+              <td>Parses DOCX, PPTX, XLSX via lightweight ZIP/XML inflating, and feeds images/PDFs directly to vision/file-parser plugins.</td>
+              <td><span class="file-ref">src/uploads/extract-text.ts:8-149</span></td>
+            </tr>
+            <tr>
+              <td><strong>Dynamic Image, Video & GIF Synthesis</strong></td>
+              <td>Intent detection classifies requests into aspect ratios and styles; triggers OpenRouter image/video APIs; converts MP4 to GIF using local FFmpeg.</td>
+              <td><span class="file-ref">src/images/image-generation.service.ts:20-53</span><br><span class="file-ref">src/videos/gif.ts:25-50</span></td>
+            </tr>
+            <tr>
+              <td><strong>Identity Guard & Leakage Prevention</strong></td>
+              <td>Interception regex blocks identity queries and sanitizes streaming tokens to prevent provider name leaks (e.g. OpenAI/Claude).</td>
+              <td><span class="file-ref">src/ai/identity-guard.ts:1-50</span></td>
+            </tr>
+            <tr>
+              <td><strong>Live Web Search Augmentation</strong></td>
+              <td>Keyword & classifier rules trigger OpenRouter web search plugins; citations streamed back as sources.</td>
+              <td><span class="file-ref">src/ai/web-search.ts:9-60</span></td>
+            </tr>
+            <tr>
+              <td><strong>Cross-Chat Memory System</strong></td>
+              <td>Extracts persistent user preferences ("call me Alex", "I use TypeScript") and injects into system prompts.</td>
+              <td><span class="file-ref">src/ai/user-memory.service.ts:1-60</span></td>
+            </tr>
+            <tr>
+              <td><strong>Razorpay Subscription Billing</strong></td>
+              <td>Order creation, client checkout signature verification, and idempotent webhook activation for Pro plans.</td>
+              <td><span class="file-ref">src/billing/billing.service.ts:51-60</span></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- SECTION 2: TECHNOLOGY STACK -->
+    <section id="tech-stack">
+      <h2 class="section-title"><span class="section-title-num">02</span> Technology Stack</h2>
+
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-title">Backend Architecture (<code>leogix-backend</code>)</div>
+          <ul style="padding-left: 1.2rem; font-size: 0.9rem; color: var(--text-muted); display: flex; flex-direction: column; gap: 0.4rem;">
+            <li><strong>Runtime:</strong> Node.js (ES Modules, <code>"type": "module"</code>) [<span class="file-ref">package.json:8</span>]</li>
+            <li><strong>Framework:</strong> NestJS v12.0 (Express engine) [<span class="file-ref">package.json:28-33</span>]</li>
+            <li><strong>Language:</strong> TypeScript v5.7 [<span class="file-ref">package.json:59</span>]</li>
+            <li><strong>Database ORM:</strong> Prisma Client v6.19.3 [<span class="file-ref">package.json:36</span>]</li>
+            <li><strong>Database Engine:</strong> PostgreSQL 14+ via standard connection pool [<span class="file-ref">prisma/schema.prisma:8</span>]</li>
+            <li><strong>Rate Limiting:</strong> <code>@nestjs/throttler</code> v6.7.1 (short, medium, long tiers) [<span class="file-ref">src/app.module.ts:26-42</span>]</li>
+            <li><strong>Validation:</strong> <code>class-validator</code> & <code>class-transformer</code> [<span class="file-ref">package.json:38-39</span>]</li>
+            <li><strong>Media Processing:</strong> <code>@ffmpeg-installer/ffmpeg</code> for video-to-GIF conversion [<span class="file-ref">package.json:27</span>]</li>
+            <li><strong>Email Engine:</strong> Nodemailer v6.10 with SMTP [<span class="file-ref">package.json:41</span>]</li>
+            <li><strong>API Documentation:</strong> Swagger / OpenAPI via <code>@nestjs/swagger</code> [<span class="file-ref">src/main.ts:4</span>]</li>
+          </ul>
+        </div>
+
+        <div class="card">
+          <div class="card-title">Frontend Architecture (<code>leogix-chat</code>)</div>
+          <ul style="padding-left: 1.2rem; font-size: 0.9rem; color: var(--text-muted); display: flex; flex-direction: column; gap: 0.4rem;">
+            <li><strong>Framework:</strong> Next.js v16.3.8 (App Router) [<span class="file-ref">leogix-chat/package.json:19</span>]</li>
+            <li><strong>UI Library:</strong> React v19.2.8 & React DOM [<span class="file-ref">leogix-chat/package.json:21-22</span>]</li>
+            <li><strong>Styling:</strong> Tailwind CSS v4 with PostCSS [<span class="file-ref">leogix-chat/package.json:27,33</span>]</li>
+            <li><strong>Icons:</strong> Lucide React v1.49.0 [<span class="file-ref">leogix-chat/package.json:17</span>]</li>
+            <li><strong>Markdown & Code:</strong> <code>react-markdown</code>, <code>remark-gfm</code>, <code>highlight.js</code> [<span class="file-ref">leogix-chat/package.json:14,23,24</span>]</li>
+            <li><strong>Document Export:</strong> <code>jspdf</code>, <code>docx</code>, <code>exceljs</code>, <code>pptxgenjs</code> [<span class="file-ref">leogix-chat/package.json:12-20</span>]</li>
+            <li><strong>Streaming Consumer:</strong> Fetch with <code>ReadableStream</code> reader parsing SSE JSON events</li>
+          </ul>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">Third-Party Cloud Services & External Integrations</div>
+        <div class="table-responsive" style="margin-top: 0.75rem; border: none;">
+          <table>
+            <thead>
+              <tr>
+                <th>Service Name</th>
+                <th>Protocol / Integration Method</th>
+                <th>Role in Architecture</th>
+                <th>Source Code Reference</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>OpenRouter API</strong></td>
+                <td>HTTPS REST / SSE Streaming (<code>https://openrouter.ai/api/v1</code>)</td>
+                <td>Unified gateway for LLMs, prompt completion, web search, and image/video model APIs.</td>
+                <td><span class="file-ref">src/llm/openrouter.client.ts:80-160</span></td>
+              </tr>
+              <tr>
+                <td><strong>Supabase Storage</strong></td>
+                <td>HTTPS REST API with Service Role Key</td>
+                <td>Private S3-compatible object bucket (<code>attachments</code>) for user uploaded files and media.</td>
+                <td><span class="file-ref">src/uploads/storage.service.ts:11-30</span></td>
+              </tr>
+              <tr>
+                <td><strong>Razorpay Payments</strong></td>
+                <td>HTTPS REST API + HMAC-SHA256 Webhook Signatures</td>
+                <td>Subscription order checkout and instant Pro account activation.</td>
+                <td><span class="file-ref">src/billing/billing.service.ts:15-50</span></td>
+              </tr>
+              <tr>
+                <td><strong>Google Identity Services</strong></td>
+                <td><code>google-auth-library</code> OAuth 2.0 Token Verification</td>
+                <td>One-click Google Sign-In and account profile sync.</td>
+                <td><span class="file-ref">src/auth/auth.service.ts:12,180-220</span></td>
+              </tr>
+              <tr>
+                <td><strong>SMTP Mail Server</strong></td>
+                <td>TLS Connection via Nodemailer</td>
+                <td>Transactional email delivery for 6-digit verification codes and password reset links.</td>
+                <td><span class="file-ref">src/mail/mail.service.ts:1-60</span></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- SECTION 3: SYSTEM ARCHITECTURE -->
+    <section id="system-arch">
+      <h2 class="section-title"><span class="section-title-num">03</span> System Architecture</h2>
+      <p>
+        The platform follows a decoupled, reverse-proxy-hardened client-server topology.
+        Clients interact exclusively through the Next.js frontend, which proxies requests to the NestJS API with verified client-IP headers and shared secrets.
+      </p>
+
+      <div class="diagram-container">
+        <pre class="mermaid">
+flowchart TB
+    subgraph ClientLayer ["Client Layer (Browser)"]
+        Browser["User Browser (Web App / Mobile)"]
+    end
+
+    subgraph ProxyLayer ["Edge & Proxy Layer"]
+        NextProxy["Next.js App Server (Port 3000)<br/>Proxy Router with PROXY_SECRET"]
+    end
+
+    subgraph BackendCluster ["NestJS Application Cluster (Port 3001)"]
+        direction TB
+        MainPipe["ValidationPipe & ClientIpMiddleware"]
+        Throttler["UserThrottlerGuard (Short/Med/Long)"]
+        
+        subgraph CoreControllers ["API Controllers"]
+            AiCtrl["AiController"]
+            ChatCtrl["ChatController"]
+            AuthCtrl["AuthController"]
+            BillingCtrl["BillingController"]
+            UploadsCtrl["UploadsController"]
+            AdminCtrl["AdminController"]
+            ProjCtrl["ProjectsController"]
+        end
+
+        subgraph CoreServices ["Core Services"]
+            AiService["AiService (Orchestrator)"]
+            RouterService["LlmRouterService (4-Layer Engine)"]
+            GatewayService["LlmGatewayService"]
+            ImageService["ImageGenerationService"]
+            VideoService["VideoGenerationService"]
+            QuotaService["QuotaService"]
+            AuthService["AuthService"]
+            BillingService["BillingService"]
+            AttachmentsService["AttachmentsService"]
+            StorageService["StorageService"]
+        end
+    end
+
+    subgraph StorageLayer ["Persistence & File Storage"]
+        Postgres[("PostgreSQL Database<br/>Prisma Client ORM")]
+        SupabaseBucket[("Supabase Private Bucket<br/>'attachments'")]
+    end
+
+    subgraph ExternalServices ["External Providers"]
+        OpenRouter["OpenRouter API Gateway<br/>(LLMs / Web Search / Vision)"]
+        Razorpay["Razorpay Payment Gateway"]
+        GoogleAuth["Google OAuth Services"]
+        SMTPServer["SMTP Mail Host (Transactional)"]
+    end
+
+    %% Connections
+    Browser -->|HTTPS / Next Client| NextProxy
+    NextProxy -->|"HTTP with X-Leo-Client-IP & Secret"| MainPipe
+    MainPipe --> Throttler
+    Throttler --> CoreControllers
+
+    AiCtrl --> AiService
+    ChatCtrl --> Postgres
+    AuthCtrl --> AuthService
+    BillingCtrl --> BillingService
+    UploadsCtrl --> AttachmentsService
+    AdminCtrl --> Postgres
+    ProjCtrl --> Postgres
+
+    AiService --> QuotaService
+    AiService --> RouterService
+    AiService --> GatewayService
+    AiService --> ImageService
+    AiService --> VideoService
+    AiService --> AttachmentsService
+
+    RouterService --> GatewayService
+    GatewayService --> OpenRouter
+    ImageService --> OpenRouter
+    VideoService --> OpenRouter
+
+    AttachmentsService --> StorageService
+    StorageService --> SupabaseBucket
+
+    AuthService --> Postgres
+    AuthService --> GoogleAuth
+    AuthService --> SMTPServer
+
+    BillingService --> Razorpay
+    BillingService --> Postgres
+    QuotaService --> Postgres
+        </pre>
+        <div class="diagram-caption">Figure 3.1: Complete End-to-End System Component & Network Topology</div>
+      </div>
+    </section>
+
+    <!-- SECTION 4: APPLICATION WORKFLOW -->
+    <section id="app-flow">
+      <h2 class="section-title"><span class="section-title-num">04</span> Application Flow</h2>
+      
+      <p>
+        The core interaction flow is the AI chat turn. It handles quota validation, project context injection, 
+        multimodal parsing, 4-layer routing, identity protection, live SSE streaming, background learning, and title generation.
+      </p>
+
+      <div class="diagram-container">
+        <pre class="mermaid">
+sequenceDiagram
+    autonumber
+    actor User as User Browser
+    participant Proxy as Next.js Proxy
+    participant Nest as NestJS (AiController)
+    participant Quota as QuotaService
+    participant Router as LlmRouterService
+    participant Gateway as LlmGatewayService
+    participant OR as OpenRouter API
+    participant DB as PostgreSQL (Prisma)
+
+    User->>Proxy: POST /api/chat (Prompt + History + File IDs)
+    Proxy->>Nest: Forward with X-Leo-Client-IP & PROXY_SECRET
+    Nest->>Nest: clientIpMiddleware validates secret & sets req.ip
+    Nest->>Quota: Check daily message quota (IP or Account)
+    alt Quota Exceeded
+        Quota-->>User: 429 Too Many Requests (Reset at midnight)
+    end
+    
+    Nest->>DB: Load User Memories & Project Context (if attached)
+    Nest->>Router: route(Request details, input tokens, user tier)
+    
+    rect rgb(20, 35, 60)
+        Note over Router: 4-Layer Routing Decision<br/>1. Classify Task & Complexity<br/>2. Select Model Family<br/>3. Estimate Tokens & Filter Versions<br/>4. Cost Optimizer (Cheapest fit / Auto)
+    end
+    
+    Router-->>Nest: RoutingDecision (Model ID, Strategy, WebSearch flag)
+    
+    Nest->>Gateway: stream(messages, selectedModel, reasoningEffort)
+    Gateway->>OR: POST /chat/completions (stream=true, plugins)
+    
+    loop Server-Sent Events (SSE)
+        OR-->>Gateway: Raw SSE token chunks
+        Gateway->>Nest: Delta chunk / Sources / Thinking
+        Nest->>Nest: IdentityGuard & PreambleFilter scan (Mask internal leaks)
+        Nest-->>Proxy: event: chunk / reasoning / sources
+        Proxy-->>User: Render real-time in chat UI
+    end
+
+    par Async Post-Processing
+        Nest->>DB: Save User & Assistant Messages
+        Nest->>DB: Log token metrics in llm_request_logs
+        Nest->>Nest: Background Memory Learner (learnInBackground)
+        Nest->>Nest: Generate Smart Title (generateSmartTitle)
+        Nest-->>User: event: title ("New Chat Title")
+    end
+        </pre>
+        <div class="diagram-caption">Figure 4.1: End-to-End Chat Request Lifecycle Sequence Diagram</div>
+      </div>
+    </section>
+
+    <!-- SECTION 5: MODULE ARCHITECTURE -->
+    <section id="module-arch">
+      <h2 class="section-title"><span class="section-title-num">05</span> Module Architecture</h2>
+      <p>
+        The backend is architected in a modular NestJS structure across 13 cohesive domain modules.
+        Each module encapsulates specific controllers, providers, guards, and DTO contracts.
+      </p>
+
+      <div class="table-responsive">
+        <table>
+          <thead>
+            <tr>
+              <th>Module</th>
+              <th>Primary Controllers & Providers</th>
+              <th>Core Domain Responsibilities</th>
+              <th>Code Proof</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>AppModule</strong></td>
+              <td><code>AppController</code>, <code>AppService</code>, <code>UserThrottlerGuard</code></td>
+              <td>Root application module; initializes configuration, rate limiter buckets, and global pipes.</td>
+              <td><span class="file-ref">src/app.module.ts:20-65</span></td>
+            </tr>
+            <tr>
+              <td><strong>AiModule</strong></td>
+              <td><code>AiController</code>, <code>AiService</code>, <code>ConversationMemoryService</code>, <code>UserMemoryService</code>, <code>TranscribeService</code></td>
+              <td>Chat completion orchestration, SSE streaming, speech-to-text, prompt enhancer, title generator, identity guard.</td>
+              <td><span class="file-ref">src/ai/ai.module.ts:1-35</span></td>
+            </tr>
+            <tr>
+              <td><strong>LlmModule</strong></td>
+              <td><code>LlmRouterService</code>, <code>LlmGatewayService</code>, <code>ModelRegistryService</code>, <code>OpenRouterClient</code>, <code>UsageTrackerService</code></td>
+              <td>4-layer routing engine, OpenRouter HTTP client, model catalog, retry/fallback handling, token cost ledger.</td>
+              <td><span class="file-ref">src/llm/llm.module.ts:1-40</span></td>
+            </tr>
+            <tr>
+              <td><strong>AuthModule</strong></td>
+              <td><code>AuthController</code>, <code>AuthService</code>, <code>AuthTokenService</code>, <code>JwtStrategy</code>, <code>JwtAuthGuard</code></td>
+              <td>Registration with HMAC 6-digit codes, bcrypt login, Google OAuth 2.0, token revocation via <code>tokenVersion</code>.</td>
+              <td><span class="file-ref">src/auth/auth.module.ts:1-30</span></td>
+            </tr>
+            <tr>
+              <td><strong>ChatModule</strong></td>
+              <td><code>ChatController</code>, <code>ChatService</code></td>
+              <td>Persisted conversations CRUD, full-text conversation search, pin/unpin chats, message feedback (thumbs up/down).</td>
+              <td><span class="file-ref">src/chat/chat.module.ts:1-25</span></td>
+            </tr>
+            <tr>
+              <td><strong>ProjectsModule</strong></td>
+              <td><code>ProjectsController</code>, <code>ProjectsService</code></td>
+              <td>Folder/project workspaces; links reference attachments and injects system instructions up to 120,000 characters.</td>
+              <td><span class="file-ref">src/projects/projects.module.ts:1-25</span></td>
+            </tr>
+            <tr>
+              <td><strong>UploadsModule</strong></td>
+              <td><code>UploadsController</code>, <code>AttachmentsService</code>, <code>StorageService</code></td>
+              <td>Multipart file upload, document text extraction (DOCX, PPTX, XLSX, TXT, Code), Supabase storage integration.</td>
+              <td><span class="file-ref">src/uploads/uploads.module.ts:1-30</span></td>
+            </tr>
+            <tr>
+              <td><strong>ImagesModule</strong></td>
+              <td><code>ImageGenerationService</code></td>
+              <td>Intent classifier for aspect ratios (1:1, 16:9, etc.) and styles; triggers OpenRouter image models with budget fallbacks.</td>
+              <td><span class="file-ref">src/images/images.module.ts:1-25</span></td>
+            </tr>
+            <tr>
+              <td><strong>VideosModule</strong></td>
+              <td><code>VideoGenerationService</code>, <code>videoToGif</code></td>
+              <td>Video generation via OpenRouter video models; integrates FFmpeg binary for converting video clips to looping GIFs.</td>
+              <td><span class="file-ref">src/videos/videos.module.ts:1-25</span></td>
+            </tr>
+            <tr>
+              <td><strong>QuotaModule</strong></td>
+              <td><code>QuotaService</code></td>
+              <td>Daily message counters, IP hashing for guests, search limits, media generation limits, and Pro plan monthly USD caps.</td>
+              <td><span class="file-ref">src/quota/quota.module.ts:1-25</span></td>
+            </tr>
+            <tr>
+              <td><strong>BillingModule</strong></td>
+              <td><code>BillingController</code>, <code>BillingService</code></td>
+              <td>Razorpay orders, checkout signature validation, idempotent payment webhooks, automatic Pro plan expiration.</td>
+              <td><span class="file-ref">src/billing/billing.module.ts:1-25</span></td>
+            </tr>
+            <tr>
+              <td><strong>AdminModule</strong></td>
+              <td><code>AdminController</code>, <code>AdminService</code></td>
+              <td>Role-protected analytics: aggregate spend, model breakdown, user inspection, token expenditure, and media gallery.</td>
+              <td><span class="file-ref">src/admin/admin.module.ts:1-25</span></td>
+            </tr>
+            <tr>
+              <td><strong>MailModule</strong></td>
+              <td><code>MailService</code></td>
+              <td>Nodemailer SMTP integration for transactional account verification and password reset emails.</td>
+              <td><span class="file-ref">src/mail/mail.module.ts:1-20</span></td>
+            </tr>
+            <tr>
+              <td><strong>PrismaModule</strong></td>
+              <td><code>PrismaService</code></td>
+              <td>Lifecycle management for Prisma Client, PostgreSQL connection pool, graceful shutdown hooks.</td>
+              <td><span class="file-ref">src/prisma/prisma.service.ts:1-20</span></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- SECTION 6: DATABASE ARCHITECTURE -->
+    <section id="database-arch">
+      <h2 class="section-title"><span class="section-title-num">06</span> Database Architecture</h2>
+      <p>
+        The database schema is declared in Prisma with 12 mapped PostgreSQL relational tables.
+        Cascade deletions are configured across all dependent entities ensuring consistent cleanup.
+      </p>
+
+      <div class="diagram-container">
+        <pre class="mermaid">
+erDiagram
+    User ||--o{ Conversation : owns
+    User ||--o{ AuthToken : owns
+    User ||--o{ Payment : makes
+    User ||--o{ UserMemory : remembers
+    User ||--o{ Attachment : uploads
+    User ||--o{ Project : creates
+    Conversation ||--o{ Message : contains
+    Project ||--o{ Conversation : groups
+    Project ||--o{ Attachment : references
+    Message ||--o{ Attachment : carries
+    Message ||--o| MessageFeedback : receives
+
+    User {
+        string id PK
+        string email UK
+        string password
+        string googleId UK
+        boolean emailVerified
+        string role
+        string plan
+        datetime planExpiresAt
+        int tokenVersion
+        datetime createdAt
+    }
+
+    Conversation {
+        string id PK
+        string title
+        string model
+        string summary
+        int summarizedCount
+        datetime pinnedAt
+        string projectId FK
+        string userId FK
+        datetime updatedAt
+    }
+
+    Message {
+        string id PK
+        string conversationId FK
+        string role
+        string content
+        int tokens
+        string model
+        json sources
+        datetime createdAt
+    }
+
+    Attachment {
+        string id PK
+        string userId FK
+        string messageId FK
+        string projectId FK
+        string kind
+        string name
+        string mimeType
+        int size
+        string storagePath
+        string extractedText
+    }
+
+    LlmRequestLog {
+        string id PK
+        string requestId UK
+        string userId
+        string taskType
+        string complexity
+        string selectedModel
+        string finalModel
+        float estCostUsd
+        float actualCostUsd
+        int latencyMs
+        string status
+    }
+
+    Payment {
+        string id PK
+        string userId FK
+        string provider
+        string orderId UK
+        string paymentId UK
+        string plan
+        int amount
+        string status
+    }
+        </pre>
+        <div class="diagram-caption">Figure 6.1: Entity-Relationship Diagram (Key Tables & Associations)</div>
+      </div>
+
+      <h3>Complete Prisma Model Directory</h3>
+      <div class="table-responsive">
+        <table>
+          <thead>
+            <tr>
+              <th>Table (Mapped Name)</th>
+              <th>Primary Key & Key Fields</th>
+              <th>Purpose & Data Integrity</th>
+              <th>Source Reference</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>User</code> (<code>users</code>)</td>
+              <td><code>id</code> (UUID), <code>email</code> (unique), <code>googleId</code></td>
+              <td>User identity, authentication credentials, role (<code>user</code>/<code>admin</code>), plan tier, and JWT <code>tokenVersion</code>.</td>
+              <td><span class="file-ref">prisma/schema.prisma:12-35</span></td>
+            </tr>
+            <tr>
+              <td><code>Conversation</code> (<code>conversations</code>)</td>
+              <td><code>id</code> (UUID), <code>userId</code>, <code>projectId</code></td>
+              <td>Thread metadata, pinned status, default model, and rolling summary for long-context compaction.</td>
+              <td><span class="file-ref">prisma/schema.prisma:37-58</span></td>
+            </tr>
+            <tr>
+              <td><code>Message</code> (<code>messages</code>)</td>
+              <td><code>id</code> (UUID), <code>conversationId</code></td>
+              <td>Individual turn messages (user/assistant/system), token counts, web citations (JSON), and timestamps.</td>
+              <td><span class="file-ref">prisma/schema.prisma:162-180</span></td>
+            </tr>
+            <tr>
+              <td><code>Attachment</code> (<code>attachments</code>)</td>
+              <td><code>id</code> (UUID), <code>userId</code>, <code>messageId</code>, <code>projectId</code></td>
+              <td>Upload metadata, Supabase storage path, extracted document text cache for instant follow-up reference.</td>
+              <td><span class="file-ref">prisma/schema.prisma:211-233</span></td>
+            </tr>
+            <tr>
+              <td><code>Project</code> (<code>projects</code>)</td>
+              <td><code>id</code> (UUID), <code>userId</code></td>
+              <td>Custom workspace container holding dedicated system prompt instructions and linked reference files.</td>
+              <td><span class="file-ref">prisma/schema.prisma:237-251</span></td>
+            </tr>
+            <tr>
+              <td><code>UserMemory</code> (<code>user_memories</code>)</td>
+              <td><code>id</code> (UUID), <code>userId</code></td>
+              <td>Persistent user facts and preferences recalled across different conversation threads.</td>
+              <td><span class="file-ref">prisma/schema.prisma:197-207</span></td>
+            </tr>
+            <tr>
+              <td><code>LlmRequestLog</code> (<code>llm_request_logs</code>)</td>
+              <td><code>id</code> (UUID), <code>requestId</code> (unique)</td>
+              <td>Auditing log per AI call: routing decision reason, estimated vs actual tokens, cost in USD, and latency.</td>
+              <td><span class="file-ref">prisma/schema.prisma:125-160</span></td>
+            </tr>
+            <tr>
+              <td><code>Payment</code> (<code>payments</code>)</td>
+              <td><code>id</code> (UUID), <code>orderId</code> (unique), <code>paymentId</code></td>
+              <td>Razorpay order transactions, status (<code>created</code>/<code>paid</code>), amount in paise, and subscription duration.</td>
+              <td><span class="file-ref">prisma/schema.prisma:78-95</span></td>
+            </tr>
+            <tr>
+              <td><code>PendingSignup</code> (<code>pending_signups</code>)</td>
+              <td><code>id</code> (UUID), <code>email</code> (unique)</td>
+              <td>Unconfirmed registrations holding HMAC of 6-digit email code and bcrypt password hash.</td>
+              <td><span class="file-ref">prisma/schema.prisma:100-112</span></td>
+            </tr>
+            <tr>
+              <td><code>AuthToken</code> (<code>auth_tokens</code>)</td>
+              <td><code>id</code> (UUID), <code>tokenHash</code> (unique)</td>
+              <td>Single-use SHA-256 tokens for password resets and email verification links.</td>
+              <td><span class="file-ref">prisma/schema.prisma:62-74</span></td>
+            </tr>
+            <tr>
+              <td><code>UsageCounter</code> (<code>usage_counters</code>)</td>
+              <td><code>key</code> (e.g. <code>user:&lt;id&gt;:&lt;date&gt;</code>)</td>
+              <td>Fast daily counter increments tracking quotas for messages, searches, images, and videos.</td>
+              <td><span class="file-ref">prisma/schema.prisma:116-122</span></td>
+            </tr>
+            <tr>
+              <td><code>MessageFeedback</code> (<code>message_feedback</code>)</td>
+              <td><code>messageId</code> (PK)</td>
+              <td>User ratings (<code>up</code>/<code>down</code>) on assistant responses for quality analytics.</td>
+              <td><span class="file-ref">prisma/schema.prisma:183-193</span></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- SECTION 7: API FLOW & ENDPOINTS -->
+    <section id="api-flow">
+      <h2 class="section-title"><span class="section-title-num">07</span> API Flow & Endpoints</h2>
+
+      <p>
+        The backend serves REST and streaming endpoints. Rate limits are applied at the global and per-route level using 
+        <code>@nestjs/throttler</code>. Authentication is validated via Bearer JWT with fallback to guest handling.
+      </p>
+
+      <div class="table-responsive">
+        <table>
+          <thead>
+            <tr>
+              <th>Method & Route</th>
+              <th>Auth Guard</th>
+              <th>Throttling Limit</th>
+              <th>Description & Key Payload</th>
+              <th>Source Reference</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>POST /api/ai/chat</code></td>
+              <td><code>OptionalJwtAuthGuard</code></td>
+              <td>Global User Throttler</td>
+              <td>Core chat streaming (SSE). Accepts <code>prompt</code>, <code>messages</code>, <code>model</code>, <code>conversationId</code>, <code>projectId</code>.</td>
+              <td><span class="file-ref">src/ai/ai.controller.ts:65-100</span></td>
+            </tr>
+            <tr>
+              <td><code>POST /api/ai/transcribe</code></td>
+              <td><code>OptionalJwtAuthGuard</code></td>
+              <td>2/sec, 12/min, 120/hr</td>
+              <td>Speech-to-text voice typing. Accepts base64 audio and returns transcribed text.</td>
+              <td><span class="file-ref">src/ai/ai.controller.ts:41-49</span></td>
+            </tr>
+            <tr>
+              <td><code>POST /api/ai/enhance</code></td>
+              <td><code>OptionalJwtAuthGuard</code></td>
+              <td>1/sec, 10/min</td>
+              <td>Rewrites raw draft prompt into a professional prompt using a specialized fast model.</td>
+              <td><span class="file-ref">src/ai/ai.controller.ts:110-130</span></td>
+            </tr>
+            <tr>
+              <td><code>GET /api/ai/memories</code></td>
+              <td><code>JwtAuthGuard</code></td>
+              <td>Default</td>
+              <td>Fetches saved cross-chat user memories for the authenticated profile.</td>
+              <td><span class="file-ref">src/ai/ai.controller.ts:51-58</span></td>
+            </tr>
+            <tr>
+              <td><code>POST /api/auth/register</code></td>
+              <td>Public</td>
+              <td>1/sec, 5/min</td>
+              <td>Initiates registration; sends 6-digit HMAC-hashed verification code via email.</td>
+              <td><span class="file-ref">src/auth/auth.controller.ts:30-45</span></td>
+            </tr>
+            <tr>
+              <td><code>POST /api/auth/confirm-code</code></td>
+              <td>Public</td>
+              <td>1/sec, 5/min</td>
+              <td>Verifies 6-digit code and creates permanent user record; issues JWT session.</td>
+              <td><span class="file-ref">src/auth/auth.controller.ts:50-65</span></td>
+            </tr>
+            <tr>
+              <td><code>POST /api/auth/login</code></td>
+              <td>Public</td>
+              <td>1/sec, 10/min</td>
+              <td>Authenticates email/password via bcrypt; returns JWT Bearer token and user info.</td>
+              <td><span class="file-ref">src/auth/auth.controller.ts:70-85</span></td>
+            </tr>
+            <tr>
+              <td><code>POST /api/auth/google</code></td>
+              <td>Public</td>
+              <td>1/sec, 10/min</td>
+              <td>Verifies Google OAuth ID token; creates or connects user account.</td>
+              <td><span class="file-ref">src/auth/auth.controller.ts:90-105</span></td>
+            </tr>
+            <tr>
+              <td><code>GET /api/chat/conversations</code></td>
+              <td><code>JwtAuthGuard</code></td>
+              <td>Default</td>
+              <td>Retrieves list of user conversations ordered by last update with pinned status.</td>
+              <td><span class="file-ref">src/chat/chat.controller.ts:35-39</span></td>
+            </tr>
+            <tr>
+              <td><code>GET /api/chat/search</code></td>
+              <td><code>JwtAuthGuard</code></td>
+              <td>10/sec, 60/min</td>
+              <td>Searches saved conversation history by title or message content.</td>
+              <td><span class="file-ref">src/chat/chat.controller.ts:41-47</span></td>
+            </tr>
+            <tr>
+              <td><code>POST /api/billing/order</code></td>
+              <td><code>JwtAuthGuard</code></td>
+              <td>Default</td>
+              <td>Creates a Razorpay checkout order for Pro subscription in INR.</td>
+              <td><span class="file-ref">src/billing/billing.controller.ts:25-35</span></td>
+            </tr>
+            <tr>
+              <td><code>POST /api/billing/webhook</code></td>
+              <td>Public (HMAC verified)</td>
+              <td>Default</td>
+              <td>Server-to-server webhook endpoint for Razorpay payment captured events.</td>
+              <td><span class="file-ref">src/billing/billing.controller.ts:40-55</span></td>
+            </tr>
+            <tr>
+              <td><code>POST /api/uploads</code></td>
+              <td><code>JwtAuthGuard</code></td>
+              <td>5/min</td>
+              <td>Multipart file upload; extracts text (DOCX/XLSX/PPTX/TXT) and uploads to Supabase.</td>
+              <td><span class="file-ref">src/uploads/uploads.controller.ts:35-60</span></td>
+            </tr>
+            <tr>
+              <td><code>GET /api/admin/overview</code></td>
+              <td><code>AdminGuard</code></td>
+              <td>Default</td>
+              <td>Returns platform metrics, total tokens, USD expenses, model usage, and active users.</td>
+              <td><span class="file-ref">src/admin/admin.controller.ts:50-70</span></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h3>Server-Sent Events (SSE) Protocol Schema</h3>
+      <p>The <code>/api/ai/chat</code> endpoint yields raw text chunks and structured JSON event frames:</p>
+      <pre><code>event: meta
+data: {"attempt":1,"notice":"Routing via economy tier"}
+
+event: status
+data: {"status":"searching","label":"Searching the live web..."}
+
+event: sources
+data: [{"title":"Node.js 22 Release Notes","url":"https://nodejs.org"}]
+
+event: reasoning
+data: "Thinking process: evaluating security implications..."
+
+event: chunk
+data: "Here is the exact explanation you requested..."
+
+event: title
+data: "Node.js 22 Overview"</code></pre>
+    </section>
+
+    <!-- SECTION 8: AI/LLM ROUTING & RAG -->
+    <section id="llm-routing">
+      <h2 class="section-title"><span class="section-title-num">08</span> AI/LLM Routing & Context Architecture</h2>
+
+      <p>
+        The platform features an intelligent <strong>4-Layer Cost Optimizer</strong> designed to avoid wasting high-end LLM compute on trivial queries.
+      </p>
+
+      <div class="diagram-container">
+        <pre class="mermaid">
+flowchart TD
+    Prompt[User Prompt & Context] --> L1[Layer 1: Prompt Classifier]
+    
+    subgraph L1_Details ["Layer 1: Classification"]
+        L1 --> R1[Regex Task Patterns<br/>casual, coding, math, research, etc.]
+        L1 --> R2[Token Estimator & Complexity Ranker]
+        L1 --> R3[LLM Fallback Classifier (if ambiguous)]
+    end
+
+    L1 --> L2[Layer 2: Family Selector]
+    subgraph L2_Details ["Layer 2: Capability Filter"]
+        L2 --> F1[Filter by Capabilities: Vision, JSON, Context Window]
+        L2 --> F2[Apply Family Preferences per Task Type]
+    end
+
+    L2 --> L3[Layer 3: Version Selector]
+    subgraph L3_Details ["Layer 3: Model Shortlist & Pricing"]
+        L3 --> V1[Calculate Reasoning Effort: none, low, medium, high]
+        L3 --> V2[Cap Model Tier by Plan: guest, free, pro]
+        L3 --> V3[Attach Real-Time Input/Output Pricing Estimates]
+    end
+
+    L3 --> L4[Layer 4: Cost Optimizer]
+    subgraph L4_Details ["Layer 4: Decision Execution"]
+        L4 --> C1{Strategy Type?}
+        C1 -->|Economy| PickCheap[Select Cheapest Model Meeting Quality Bar]
+        C1 -->|Hybrid / Auto| OpenRouterAuto[Route to OpenRouter Auto with Fallback]
+        C1 -->|Pinned| PickPinned[Use User-Selected Model]
+    end
+
+    L4 --> FinalDecision[Routing Decision -> OpenRouter Execution]
+        </pre>
+        <div class="diagram-caption">Figure 8.1: The 4-Layer LLM Routing Pipeline</div>
+      </div>
+
+      <div class="callout warning">
+        <div class="callout-title"><span class="proof-tag proof-fact">FACT</span> RAG & Vector Database Reality Check</div>
+        <p>
+          <strong>No Vector Database or Chunked RAG pipeline exists in this codebase.</strong><br>
+          Instead of embedding models and vector indexing (e.g., Pinecone/pgvector), the platform implements 
+          <strong>In-Context Project Injection</strong>:
+        </p>
+        <ul style="padding-left: 1.2rem; font-size: 0.9rem;">
+          <li>All uploaded project files are converted to plain text at upload time (<span class="file-ref">src/uploads/extract-text.ts</span>).</li>
+          <li>When chatting inside a project, <code>projectContextMessage()</code> concatenates files directly into a system message up to a hard budget of <strong>120,000 characters (~30,000 tokens)</strong>.</li>
+          <li>Files exceeding the 120,000 character budget are truncated with an explicit note.</li>
+        </ul>
+        <div style="margin-top: 0.6rem;">
+          <em>Code Proof:</em> <span class="file-ref">src/projects/projects.service.ts:10-12, 47-57</span>
+        </div>
+      </div>
+
+      <h3>Prompt Classifier Rules & Supported Tasks</h3>
+      <p>
+        The classifier identifies tasks through weighted English and Hinglish regex patterns:
+      </p>
+      <div class="table-responsive">
+        <table>
+          <thead>
+            <tr>
+              <th>Task Classification</th>
+              <th>Detection Signals (Regex Patterns)</th>
+              <th>Target Model Characteristics</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>casual</code></td>
+              <td>"hi", "hello", "kaise ho", "kya haal", "good morning"</td>
+              <td>Ultra-cheap / fast models (e.g. Llama 3 8B, Gemini Flash); reasoning disabled.</td>
+            </tr>
+            <tr>
+              <td><code>coding</code></td>
+              <td>"write code", "function", "code likh do", "react", "nestjs", "python"</td>
+              <td>High coding benchmark models (Claude 3.5 Sonnet, GPT-4o, Qwen Coder).</td>
+            </tr>
+            <tr>
+              <td><code>debugging</code></td>
+              <td>"error", "TypeError", "crash", "error aa raha hai", "fix karo"</td>
+              <td>Models with strong traceback analysis and high reasoning depth.</td>
+            </tr>
+            <tr>
+              <td><code>mathematical</code></td>
+              <td>"solve", "integral", "equation", "percentage", arithmetic expressions</td>
+              <td>Reasoning models with step-by-step thinking capability.</td>
+            </tr>
+            <tr>
+              <td><code>writing</code></td>
+              <td>"draft email", "letter", "application likh do", "translate"</td>
+              <td>High linguistic fluency and tone matching models.</td>
+            </tr>
+            <tr>
+              <td><code>research</code></td>
+              <td>"compare", "market analysis", "which is better", "latest trends"</td>
+              <td>Trigger for live web search plugin and long-form synthesis models.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- SECTION 9: AUTHENTICATION & SECURITY -->
+    <section id="auth-security">
+      <h2 class="section-title"><span class="section-title-num">09</span> Authentication & Security</h2>
+
+      <p>The system enforces multiple defensive layers to protect user identities, prevent financial exhaustion, and guard against proxy spoofing.</p>
+
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-title">Token Revocation & Versioning</div>
+          <p>
+            JWTs contain an internal <code>tokenVersion</code> claim.
+            Whenever a user changes their password, requests "log out everywhere", or deletes an account, 
+            the <code>tokenVersion</code> column in PostgreSQL is incremented. All previously issued JWTs fail signature validation instantly.
+          </p>
+          <div style="margin-top: 0.8rem;">
+            <span class="proof-tag proof-fact">FACT</span>
+            <span class="file-ref">prisma/schema.prisma:23-24</span> &nbsp;
+            <span class="file-ref">src/auth/jwt.strategy.ts:25-45</span>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">Proxy Secret & Client IP Verification</div>
+          <p>
+            To prevent users from spoofing <code>X-Forwarded-For</code> to bypass guest quotas, 
+            <code>clientIpMiddleware</code> requires a matching <code>X-Leo-Proxy-Secret</code> header verified using 
+            constant-time buffer comparison (<code>timingSafeEqual</code>).
+          </p>
+          <div style="margin-top: 0.8rem;">
+            <span class="proof-tag proof-fact">FACT</span>
+            <span class="file-ref">src/client-ip.ts:7-34</span>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">Per-User Throttler Protection</div>
+          <p>
+            Standard throttlers penalize all users under one IP when behind a reverse proxy.
+            <code>UserThrottlerGuard</code> decodes the JWT <code>sub</code> header safely without signature verification to bucket requests by 
+            <code>user:&lt;uuid&gt;</code>, ensuring heavy users do not block fellow users.
+          </p>
+          <div style="margin-top: 0.8rem;">
+            <span class="proof-tag proof-fact">FACT</span>
+            <span class="file-ref">src/user-throttler.guard.ts:9-32</span>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">Identity & Leak Guard</div>
+          <p>
+            Regex filters intercept identity inquiries ("Who created you?", "Which model is this?") and output a fixed "Ask Leo" brand reply.
+            Streaming buffers monitor output chunks in real time, masking mentions of OpenAI, Anthropic, or underlying providers.
+          </p>
+          <div style="margin-top: 0.8rem;">
+            <span class="proof-tag proof-fact">FACT</span>
+            <span class="file-ref">src/ai/identity-guard.ts:10-50</span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- SECTION 10: DEPLOYMENT ARCHITECTURE -->
+    <section id="deployment">
+      <h2 class="section-title"><span class="section-title-num">10</span> Deployment Architecture & Operations</h2>
+
+      <div class="diagram-container">
+        <pre class="mermaid">
+flowchart LR
+    subgraph Internet ["Public Internet"]
+        Users["HTTPS Client Traffic"]
+    end
+
+    subgraph Edge ["Edge Ingress"]
+        Traefik["Traefik / Nginx SSL Termination"]
+    end
+
+    subgraph NodeCluster ["Application Containers"]
+        NextServer["Next.js Web Container<br/>(Node 20+) Port 3000"]
+        NestServer["NestJS Backend Container<br/>(Node 20+) Port 3001"]
+    end
+
+    subgraph ManagedCloud ["Cloud Infrastructure"]
+        PostgresCloud[("Managed PostgreSQL 14+<br/>(Prisma Pool)")]
+        SupabaseCloud[("Supabase Object Storage<br/>(Private Bucket)")]
+        OpenRouterCloud["OpenRouter API"]
+        RazorpayCloud["Razorpay Webhooks"]
+    end
+
+    Users --> Traefik
+    Traefik --> NextServer
+    NextServer -->|Proxy Request + Secret| NestServer
+    NestServer --> PostgresCloud
+    NestServer --> SupabaseCloud
+    NestServer --> OpenRouterCloud
+    RazorpayCloud --> Traefik
+        </pre>
+        <div class="diagram-caption">Figure 10.1: Production Deployment & Container Network Topology</div>
+      </div>
+
+      <h3>Essential Environment Configuration</h3>
+      <div class="table-responsive">
+        <table>
+          <thead>
+            <tr>
+              <th>Variable Name</th>
+              <th>Required?</th>
+              <th>Operational Purpose</th>
+              <th>Source Reference</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>DATABASE_URL</code></td>
+              <td>Yes</td>
+              <td>PostgreSQL connection string with pooled connection options.</td>
+              <td><span class="file-ref">prisma/schema.prisma:9</span></td>
+            </tr>
+            <tr>
+              <td><code>OPENROUTER_API_KEY</code></td>
+              <td>Yes</td>
+              <td>API key used by <code>OpenRouterClient</code> to authenticate LLM and generation calls.</td>
+              <td><span class="file-ref">src/llm/openrouter.client.ts:85</span></td>
+            </tr>
+            <tr>
+              <td><code>JWT_SECRET</code></td>
+              <td>Yes</td>
+              <td>Symmetric secret for signing and validating session access tokens.</td>
+              <td><span class="file-ref">src/auth/jwt-secret.ts:1-20</span></td>
+            </tr>
+            <tr>
+              <td><code>PROXY_SECRET</code></td>
+              <td>Yes (Prod)</td>
+              <td>Shared secret between Next.js and NestJS to authenticate forwarded client IPs.</td>
+              <td><span class="file-ref">src/main.ts:24,43</span></td>
+            </tr>
+            <tr>
+              <td><code>SUPABASE_URL</code> & <code>SUPABASE_SERVICE_ROLE_KEY</code></td>
+              <td>Yes</td>
+              <td>Credentials for Supabase Storage REST API to persist file attachments.</td>
+              <td><span class="file-ref">src/uploads/storage.service.ts:11-15</span></td>
+            </tr>
+            <tr>
+              <td><code>RAZORPAY_KEY_ID</code> & <code>RAZORPAY_KEY_SECRET</code></td>
+              <td>Optional</td>
+              <td>Enables checkout orders and webhook signature verification for Pro subscriptions.</td>
+              <td><span class="file-ref">src/billing/billing.service.ts:33-35</span></td>
+            </tr>
+            <tr>
+              <td><code>SMTP_HOST</code>, <code>SMTP_USER</code>, <code>SMTP_PASS</code></td>
+              <td>Optional</td>
+              <td>Nodemailer transport credentials for delivering 6-digit confirmation codes.</td>
+              <td><span class="file-ref">src/mail/mail.service.ts:20-40</span></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- SECTION 11: AUDIT & GAP ANALYSIS -->
+    <section id="gap-analysis">
+      <h2 class="section-title"><span class="section-title-num">11</span> Audit & Implementation Gap Analysis</h2>
+
+      <p>
+        To maintain strict engineering accuracy, this section identifies fully functional vs partially implemented or planned modules.
+      </p>
+
+      <div class="table-responsive">
+        <table>
+          <thead>
+            <tr>
+              <th>Subsystem Component</th>
+              <th>Status</th>
+              <th>Internal Implementation Details</th>
+              <th>Audit Observation & File Proof</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>4-Layer LLM Router</strong></td>
+              <td><span class="proof-tag proof-fact">COMPLETE</span></td>
+              <td>Classifier, Family Selector, Version Selector, and Cost Optimizer are fully implemented and unit tested.</td>
+              <td><span class="file-ref">src/llm/llm-router.service.ts:30-80</span></td>
+            </tr>
+            <tr>
+              <td><strong>Video & GIF Pipeline</strong></td>
+              <td><span class="proof-tag proof-fact">COMPLETE</span></td>
+              <td>Video generation supported via OpenRouter; local conversion to animated GIF using FFmpeg child process.</td>
+              <td><span class="file-ref">src/videos/gif.ts:25-65</span></td>
+            </tr>
+            <tr>
+              <td><strong>RAG / Semantic Search</strong></td>
+              <td><span class="proof-tag proof-unimpl">NOT IMPLEMENTED</span></td>
+              <td>No embedding generation, vector store, or chunk retrieval exists. Context is passed entirely as raw text in prompts up to 120k chars.</td>
+              <td><span class="file-ref">src/projects/projects.service.ts:11</span> ("Bigger knowledge would need search over chunks (RAG); until then the rest is cut off.")</td>
+            </tr>
+            <tr>
+              <td><strong>Guest History Retention</strong></td>
+              <td><span class="proof-tag proof-fact">BY DESIGN</span></td>
+              <td>Guest conversations are purely ephemeral and stream directly to client; no database rows are created.</td>
+              <td><span class="file-ref">src/chat/chat.controller.ts:27</span></td>
+            </tr>
+            <tr>
+              <td><strong>Usage Counters Pruning</strong></td>
+              <td><span class="proof-tag proof-warn">PARTIAL</span></td>
+              <td>Daily rows are inserted into <code>usage_counters</code>, but there is no automated background cron job in code to delete stale records.</td>
+              <td><span class="file-ref">prisma/schema.prisma:115</span></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="callout">
+        <div class="callout-title">Architectural Summary for Incoming Engineers</div>
+        <p>
+          The codebase represents a clean, production-hardened NestJS microservice.
+          The core differentiator is the sophisticated <strong>cost optimization and identity protection layer</strong>. 
+          New developers can easily extend model catalogs via <code>src/llm/config/model-catalog.ts</code>, 
+          adjust quotas in <code>src/quota/quota.service.ts</code>, or implement vector RAG inside <code>src/projects/projects.service.ts</code>.
+        </p>
+      </div>
+    </section>
+
+  </main>
+
+  <script>
+    // Initialize Mermaid Diagrams
+    mermaid.initialize({
+      startOnLoad: true,
+      theme: 'dark',
+      securityLevel: 'loose',
+      fontFamily: 'Plus Jakarta Sans, sans-serif'
+    });
+
+    // Theme Toggle Functionality
+    function toggleTheme() {
+      const currentTheme = document.documentElement.getAttribute('data-theme') || 'dark';
+      const newTheme = currentTheme === 'dark' ? 'light' : 'dark';
+      document.documentElement.setAttribute('data-theme', newTheme);
+      localStorage.setItem('leogix_hld_theme', newTheme);
+      
+      const icon = document.getElementById('themeIcon');
+      const text = document.getElementById('themeText');
+      if (newTheme === 'light') {
+        icon.textContent = '🌙';
+        text.textContent = 'Dark';
+      } else {
+        icon.textContent = '☀️';
+        text.textContent = 'Light';
+      }
+    }
+
+    // Load Saved Theme
+    const savedTheme = localStorage.getItem('leogix_hld_theme');
+    if (savedTheme) {
+      document.documentElement.setAttribute('data-theme', savedTheme);
+      const icon = document.getElementById('themeIcon');
+      const text = document.getElementById('themeText');
+      if (savedTheme === 'light') {
+        icon.textContent = '🌙';
+        text.textContent = 'Dark';
+      }
+    }
+
+    // Mobile Sidebar Toggle
+    function toggleSidebar() {
+      const sidebar = document.getElementById('sidebar');
+      sidebar.classList.toggle('open');
+    }
+
+    // Nav Filter Search
+    function filterNav() {
+      const input = document.getElementById('searchInput');
+      const filter = input.value.toLowerCase();
+      const links = document.querySelectorAll('#navList li');
+      links.forEach(li => {
+        const text = li.textContent.toLowerCase();
+        li.style.display = text.includes(filter) ? '' : 'none';
+      });
+    }
+
+    // Scrollspy for Sidebar Active Links
+    window.addEventListener('scroll', () => {
+      const sections = document.querySelectorAll('section');
+      const navLinks = document.querySelectorAll('.nav-link');
+      let current = '';
+
+      sections.forEach(section => {
+        const sectionTop = section.offsetTop - 100;
+        if (window.pageYOffset >= sectionTop) {
+          current = section.getAttribute('id');
+        }
+      });
+
+      navLinks.forEach(link => {
+        link.classList.remove('active');
+        if (link.getAttribute('href') === `#${current}`) {
+          link.classList.add('active');
+        }
+      });
+    });
+  </script>
+</body>
+</html>
