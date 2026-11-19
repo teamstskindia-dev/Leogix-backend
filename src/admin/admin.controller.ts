@@ -73,6 +73,35 @@ export class AdminMediaQueryDto {
   before?: Date;
 }
 
+export class TransactionsQueryDto {
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  @Max(365)
+  days?: number;
+
+  @IsOptional()
+  @IsIn(['all', 'credit', 'debit'])
+  type?: 'all' | 'credit' | 'debit';
+
+  @IsOptional()
+  @IsString()
+  search?: string;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  @Max(200)
+  limit?: number;
+
+  @IsOptional()
+  @Type(() => Date)
+  @IsDate()
+  before?: Date;
+}
+
 /** Usage and cost tracking for the team (admin accounts only). */
 @ApiTags('Admin')
 @ApiBearerAuth('JWT-auth')
@@ -80,6 +109,30 @@ export class AdminMediaQueryDto {
 @UseGuards(JwtAuthGuard, AdminGuard)
 export class AdminController {
   constructor(private readonly admin: AdminService) {}
+
+  @ApiOperation({ summary: 'Get live OpenRouter wallet balance and API key status' })
+  @Get('wallet')
+  async wallet() {
+    return await this.admin.wallet();
+  }
+
+  @ApiOperation({ summary: 'Get unified wallet transaction history (credits & debits)' })
+  @Get('transactions')
+  async transactions(@Query() query: TransactionsQueryDto) {
+    return await this.admin.transactions({
+      days: query.days ?? 30,
+      type: query.type ?? 'all',
+      search: query.search,
+      limit: query.limit ?? 50,
+      before: query.before,
+    });
+  }
+
+  @ApiOperation({ summary: 'Get single request usage details by ID' })
+  @Get('requests/:id')
+  async requestDetails(@Param('id') id: string) {
+    return await this.admin.requestDetails(id);
+  }
 
   @ApiOperation({ summary: 'High-level usage, token spend, and user overview (Admin only)' })
   @Get('overview')
