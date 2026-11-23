@@ -4,6 +4,7 @@ import { affordableVideoModels, closestDuration, closestVideoAspect, VIDEO_MODEL
 import { VideoBlockedError, VideoFailedError, VideoGenerationService, type VideoPlan } from './video-generation.service.js';
 import { loadRoutingConfig } from '../llm/config/routing.config.js';
 import { byteRange } from '../uploads/uploads.controller.js';
+import { stripPlannerMeta } from '../images/image-intent.js';
 
 describe('isVideoRequest', () => {
   it.each([
@@ -223,6 +224,45 @@ describe('VideoGenerationService.plan', () => {
     expect((await svc.plan('club video with Gafur songs', false, 'r', 'pro')).note).toMatch(/gaana/);
     const asks = planner({ prompt: '', reply: 'Kis cheez ka video?', ask: true });
     expect((await asks.svc.plan('ek video aur', false, 'r', 'pro', {}, 'User: hi\nLeo: hello')).ask).toBe(true);
+  });
+
+  // A real reply sent to a user on 23 Nov 2026: the planner's own notes were shown after the reply
+  const SKETCH_REQUEST = 'Is photo se 10 second ki invitation video bana de, pencil sketching se Ram ji bante hue dikhne chahiye';
+  const LEAKED = 'The user requested a 10-second video. The prompt describes the elements of the invitation card coming to life through a sketching and drawing animation.';
+
+  it('never shows the planner talking about "the user" or "the prompt", in the reply or the note', async () => {
+    const { svc } = planner({ prompt: 'p', reply: `Ye raha aapka 10 second ka invitation video! ${LEAKED}`, note: LEAKED });
+    const plan = await svc.plan(SKETCH_REQUEST, true, 'r', 'pro');
+    expect(plan.reply).toBe('Ye raha aapka 10 second ka invitation video!');
+    expect(plan.note).toBeUndefined();
+  });
+
+  it('drops an English note for a Hinglish request, keeps a Hinglish one, and keeps an English one for English', async () => {
+    const english = planner({ prompt: 'p', reply: 'Ye raha aapka video!', note: 'Real songs cannot be used, so generic music was added.' });
+    expect((await english.svc.plan('ek club video bana do gaane ke saath', false, 'r', 'pro')).note).toBeUndefined();
+    const hinglish = planner({ prompt: 'p', reply: 'Ye raha aapka video!', note: 'Photo se video shuru hoti hai, isliye sketch se banta hua effect nahi aa sakta; humne photo ko halki motion di hai.' });
+    expect((await hinglish.svc.plan(SKETCH_REQUEST, true, 'r', 'pro')).note).toMatch(/sketch se banta hua effect nahi/);
+    const en = planner({ prompt: 'p', reply: "Here's your video!", note: 'Real songs cannot be used, so generic music was added.' });
+    expect((await en.svc.plan('a club video with a famous song', false, 'r', 'pro')).note).toMatch(/generic music/);
+  });
+
+  it('tells the planner to keep prompts focused, explain a sketch reveal, and pick quality for detailed requests', async () => {
+    const { svc, complete } = planner({ prompt: 'p', reply: 'Ye raha aapka video!' });
+    await svc.plan(SKETCH_REQUEST, true, 'r', 'pro');
+    const system = (complete.mock.calls[0] as any)[0].messages[0].content as string;
+    expect(system).toContain('video models get confused by crowded prompts');
+    expect(system).toContain('drawn, sketched or built up piece by piece');
+    expect(system).toContain('choose the best quality in the list for what it needs, not the cheapest');
+    expect(system).toContain('never about "the user"');
+  });
+});
+
+describe('stripPlannerMeta', () => {
+  it('removes only sentences about the user or the prompt', () => {
+    expect(stripPlannerMeta('Ye raha aapka video! The user wants 10 seconds. Enjoy!')).toBe('Ye raha aapka video! Enjoy!');
+    expect(stripPlannerMeta("Here's your watercolour red panda!")).toBe("Here's your watercolour red panda!");
+    expect(stripPlannerMeta('यह रहा आपका वीडियो। The prompt describes a temple.')).toBe('यह रहा आपका वीडियो।');
+    expect(stripPlannerMeta('The user requested a video.')).toBe('');
   });
 });
 

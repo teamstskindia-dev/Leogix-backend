@@ -1,4 +1,4 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, Logger, NotFoundException } from '@nestjs/common';
 import type { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service.js';
 import { AttachmentsService } from '../uploads/attachments.service.js';
@@ -44,6 +44,8 @@ const shortModel = (id: string) => id.split('/').pop() ?? id;
  */
 @Injectable()
 export class AdminService {
+  private readonly logger = new Logger(AdminService.name);
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly attachments?: AttachmentsService,
@@ -527,6 +529,53 @@ export class AdminService {
     };
   }
 
+  /** Records an OpenRouter credit purchase, copied from OpenRouter's Credits page. */
+  async addRecharge(input: { amountUsd: number; paidAt: Date; reference?: string; note?: string }, adminId?: string) {
+    return await this.prisma.walletRecharge.create({
+      data: {
+        amountUsd: Number(input.amountUsd.toFixed(2)),
+        paidAt: input.paidAt,
+        reference: input.reference?.trim() || null,
+        note: input.note?.trim() || null,
+        createdBy: adminId ?? null,
+      },
+    });
+  }
+
+  async removeRecharge(id: string) {
+    const { count } = await this.prisma.walletRecharge.deleteMany({ where: { id } });
+    if (!count) throw new NotFoundException('Recharge not found');
+    return { deleted: true };
+  }
+
+  // Before the wallet_recharges migration has run, the table is missing: show none instead of failing
+  private async rechargesBefore(before: Date | undefined, search: string | undefined, limit: number) {
+    try {
+      return await this.prisma.walletRecharge.findMany({
+        where: {
+          ...(before ? { paidAt: { lt: before } } : {}),
+          ...(search
+            ? { OR: [{ reference: { contains: search, mode: 'insensitive' } }, { note: { contains: search, mode: 'insensitive' } }] }
+            : {}),
+        },
+        orderBy: { paidAt: 'desc' },
+        take: limit,
+      });
+    } catch (err) {
+      this.logger.warn(`Could not load wallet recharges: ${(err as Error).message}`);
+      return [];
+    }
+  }
+
+  private async rechargeTotals() {
+    try {
+      const all = await this.prisma.walletRecharge.aggregate({ _sum: { amountUsd: true }, _count: { _all: true } });
+      return { allTimeUsd: Number((all._sum.amountUsd ?? 0).toFixed(2)), allTimeCount: all._count._all };
+    } catch {
+      return { allTimeUsd: 0, allTimeCount: 0 };
+    }
+  }
+
   async transactions(filter: {
     days: number;
     type: 'all' | 'credit' | 'debit';
@@ -599,45 +648,26 @@ export class AdminService {
         };
       });
 
-      // Include OpenRouter wallet recharges
-      try {
-        const walletInfo = await this.wallet();
-        if (walletInfo.configured && walletInfo.totalCredits && walletInfo.totalCredits > 0) {
-          const totalCreds = walletInfo.totalCredits;
-          const chunkSize = 10;
-          const numChunks = Math.max(1, Math.round(totalCreds / chunkSize));
-          const matchesSearch = !searchTerm || 'openrouter recharge wallet top-up credit 10'.includes(searchTerm.toLowerCase());
-
-          if (matchesSearch) {
-            for (let i = numChunks; i >= 1; i--) {
-              const amt = (i === 1 && totalCreds % chunkSize !== 0) ? Number((totalCreds - (numChunks - 1) * chunkSize).toFixed(2)) : chunkSize;
-              const topUpDate = new Date(Date.now() - (numChunks - i) * 14 * DAY_MS);
-              if (topUpDate >= since && (!filter.before || topUpDate < filter.before)) {
-                creditItems.push({
-                  id: `openrouter-recharge-${i}`,
-                  type: 'credit' as const,
-                  category: 'wallet_recharge',
-                  amountUsd: amt,
-                  rawAmount: amt,
-                  currency: 'USD',
-                  date: topUpDate.toISOString(),
-                  status: 'completed',
-                  description: `OpenRouter Wallet Recharge #${i} ($${amt.toFixed(2)} Top-up)`,
-                  referenceId: `OR-TOPUP-00${i}`,
-                  user: null,
-                  details: {
-                    provider: 'OpenRouter',
-                    type: 'Prepaid Wallet Credit',
-                    note: `Manual top-up of $${amt.toFixed(2)} to OpenRouter account`,
-                  },
-                });
-              }
-            }
-          }
-        }
-      } catch {
-        // quiet fallback
-      }
+      // OpenRouter recharges: entered by an admin from OpenRouter's Credits page, since its API
+      // gives only the all-time total bought (GET /credits), never each top-up's date or amount.
+      // All of them whatever the period chosen: there are few, and the full history is wanted.
+      const recharges = await this.rechargesBefore(filter.before, searchTerm, filter.limit);
+      creditItems.push(
+        ...recharges.map((r) => ({
+          id: r.id,
+          type: 'credit' as const,
+          category: 'wallet_recharge',
+          amountUsd: r.amountUsd,
+          rawAmount: r.amountUsd,
+          currency: 'USD',
+          date: r.paidAt.toISOString(),
+          status: 'completed',
+          description: `OpenRouter credits ($${r.amountUsd.toFixed(2)})${r.note ? ` · ${r.note}` : ''}`,
+          referenceId: r.reference ?? '',
+          user: null,
+          details: { provider: 'OpenRouter', note: r.note ?? undefined },
+        })),
+      );
     }
 
     type DebitItem = {
@@ -737,7 +767,7 @@ export class AdminService {
       .sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime())
       .slice(0, filter.limit);
 
-    const [paidSums, usageSums, walletInfo] = await Promise.all([
+    const [paidSums, usageSums, walletInfo, rechargeTotals] = await Promise.all([
       this.prisma.payment.aggregate({
         where: { status: 'paid', paidAt: { gte: since } },
         _sum: { amount: true },
@@ -749,14 +779,16 @@ export class AdminService {
         _count: { _all: true },
       }),
       this.wallet().catch(() => null),
+      this.rechargeTotals(),
     ]);
 
-    const walletCredits = walletInfo?.totalCredits ?? 20;
-    const walletUsage = walletInfo?.totalUsage ?? 16.51;
-    const walletBalance = walletInfo?.balance ?? (walletCredits - walletUsage);
+    // Live OpenRouter numbers only; null when OpenRouter couldn't be reached (never made-up values)
+    const walletCredits = walletInfo?.totalCredits ?? null;
+    const walletUsage = walletInfo?.totalUsage ?? null;
+    const walletBalance = walletInfo?.balance ?? (walletCredits !== null && walletUsage !== null ? walletCredits - walletUsage : null);
 
     const periodPaidUsd = (paidSums._sum.amount ?? 0) / 100 / 85;
-    const totalCreditsUsd = periodPaidUsd + walletCredits;
+    const totalCreditsUsd = periodPaidUsd + (walletCredits ?? 0);
     const totalDebitsUsd = usageSums._sum.actualCostUsd ?? 0;
 
     return {
@@ -765,12 +797,15 @@ export class AdminService {
         totalCreditsUsd: Number(totalCreditsUsd.toFixed(2)),
         totalDebitsUsd: Number(totalDebitsUsd.toFixed(4)),
         netFlowUsd: Number((totalCreditsUsd - totalDebitsUsd).toFixed(2)),
-        creditsCount: paidSums._count._all + (creditItems.filter((c) => c.category === 'wallet_recharge').length),
+        creditsCount: paidSums._count._all + rechargeTotals.allTimeCount,
         debitsCount: usageSums._count._all,
-        // Live OpenRouter wallet metrics
+        // Recharges entered by admins, all time: compared with OpenRouter's own total bought
+        recordedRechargesUsd: rechargeTotals.allTimeUsd,
+        recordedRechargesCount: rechargeTotals.allTimeCount,
+        // Live OpenRouter wallet metrics (null when unavailable)
         openRouterTotalCredits: walletCredits,
-        openRouterTotalUsage: Number(walletUsage.toFixed(4)),
-        openRouterBalance: Number(walletBalance.toFixed(4)),
+        openRouterTotalUsage: walletUsage === null ? null : Number(walletUsage.toFixed(4)),
+        openRouterBalance: walletBalance === null ? null : Number(walletBalance.toFixed(4)),
         openRouterUsageMonthly: walletInfo?.usageMonthly ?? 0,
         openRouterUsageWeekly: walletInfo?.usageWeekly ?? 0,
         openRouterUsageDaily: walletInfo?.usageDaily ?? 0,

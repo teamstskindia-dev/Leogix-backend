@@ -76,10 +76,27 @@ export function isHindiOrHinglish(text: string): boolean {
   return /[ऀ-ॿ]/.test(text) || HINGLISH_WORDS.test(text);
 }
 
-/** A planner's reply line, unless it answered a Hindi / Hinglish request in English: then the fallback (in the user's language). */
+// A sentence where the planner talks about its own work ("The user requested a 10-second video.
+// The prompt describes …") instead of to the user
+const PLANNER_META = /\b(?:the user(?:'s)?|user (?:requested|asked|wants|wanted|said)|the prompt|this prompt)\b/i;
+
+/** The planner's line without sentences about the request or the prompt, which are never meant for the user. */
+export function stripPlannerMeta(text: string): string {
+  return text
+    .split(/(?<=[.!?।])\s+/)
+    .filter((sentence) => !PLANNER_META.test(sentence))
+    .join(' ')
+    .trim();
+}
+
+/**
+ * A planner's line for the user (reply or note), without sentences about the request or the prompt;
+ * if what's left answers a Hindi / Hinglish request in English, the fallback (in the user's language).
+ */
 export function inUserLanguage(userText: string, reply: string, fallback: string): string {
-  if (!reply) return fallback;
-  return isHindiOrHinglish(userText) && !isHindiOrHinglish(reply) ? fallback : reply;
+  const clean = stripPlannerMeta(reply);
+  if (!clean) return fallback;
+  return isHindiOrHinglish(userText) && !isHindiOrHinglish(clean) ? fallback : clean;
 }
 
 // Words of a written-out image prompt: how it looks, is lit and is shot
