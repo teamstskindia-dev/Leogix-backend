@@ -1,7 +1,8 @@
-import { Controller, Get, Param, ParseUUIDPipe, Query, Req, Res, UseGuards } from '@nestjs/common';
+import { BadRequestException, Body, Controller, Delete, Get, Param, ParseUUIDPipe, Post, Query, Req, Res, UseGuards } from '@nestjs/common';
 import { ApiTags, ApiOperation, ApiBearerAuth } from '@nestjs/swagger';
 import { Type } from 'class-transformer';
-import { IsDate, IsIn, IsInt, IsOptional, IsString, Matches, Max, Min } from 'class-validator';
+import { IsDate, IsIn, IsInt, IsNumber, IsOptional, IsString, Matches, Max, MaxLength, Min } from 'class-validator';
+import type { AuthenticatedRequest } from '../auth/authenticated-request.js';
 import { Throttle } from '@nestjs/throttler';
 import type { Request, Response } from 'express';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard.js';
@@ -102,6 +103,29 @@ export class TransactionsQueryDto {
   before?: Date;
 }
 
+/** An OpenRouter credit purchase, copied by an admin from OpenRouter's Credits page. */
+export class CreateRechargeDto {
+  @Type(() => Number)
+  @IsNumber({ maxDecimalPlaces: 2 })
+  @Min(0.01)
+  @Max(100_000)
+  amountUsd!: number;
+
+  @Type(() => Date)
+  @IsDate()
+  paidAt!: Date;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(100)
+  reference?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(300)
+  note?: string;
+}
+
 /** Usage and cost tracking for the team (admin accounts only). */
 @ApiTags('Admin')
 @ApiBearerAuth('JWT-auth')
@@ -126,6 +150,19 @@ export class AdminController {
       limit: query.limit ?? 50,
       before: query.before,
     });
+  }
+
+  @ApiOperation({ summary: 'Record an OpenRouter credit purchase (its API has no purchase history)' })
+  @Post('recharges')
+  async addRecharge(@Body() dto: CreateRechargeDto, @Req() req: AuthenticatedRequest) {
+    if (dto.paidAt.getTime() > Date.now() + 5 * 60_000) throw new BadRequestException('The recharge date can’t be in the future.');
+    return await this.admin.addRecharge(dto, req.user?.id);
+  }
+
+  @ApiOperation({ summary: 'Delete a recorded OpenRouter credit purchase' })
+  @Delete('recharges/:id')
+  async removeRecharge(@Param('id', ParseUUIDPipe) id: string) {
+    return await this.admin.removeRecharge(id);
   }
 
   @ApiOperation({ summary: 'Get single request usage details by ID' })

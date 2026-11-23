@@ -9,6 +9,7 @@ import {
   ASPECT_RATIOS,
   closestAspect,
   findImageModel,
+  imageBudgetUsd,
   IMAGE_STYLES,
   pickImageModels,
   type AspectRatio,
@@ -94,13 +95,34 @@ const PLANNER_GUIDE = `You plan a picture for an AI image generator. Read the us
 - reply: one short friendly sentence to the user, in the same language and script they wrote in (Hinglish stays Hinglish in Latin letters), naming what THIS picture shows (for a request for a red panda painting: "Here's your watercolour red panda!"; in Hinglish: "Ye rahi aapki red panda painting!"). Never name anything that isn't in this picture. No questions, no description of how it was made.
 - If you keep a request tasteful instead of how it was asked (e.g. "hot clothes" or "sexy" become stylish, non-revealing clothes), say so honestly in the reply in a few words, in the user's language: "Ye rahi aapki photo, kapde stylish rakhe hain, revealing nahi." / "Here's your portrait, styled in elegant (not revealing) clothes." Never pretend it is exactly what was asked.
 - blocked: true only for sexual content or nudity, anything sexual involving someone who may be a minor, realistic pictures meant to deceive about a real person, graphic gore, or hate symbols. Then "prompt" is "" and "reply" politely says you can't create that, in the user's language.
-- model: the id of the image model below that will make the best picture for THIS request: match its "best for" to what the picture needs most (readable words → a text model; a real-looking photo or person → a photo model; art, anime, painting → an illustration model; a logo → a logo model; editing the user's photo → an editing model). When two fit equally, prefer the faster one.
+- model: the id of the image model below that will make the best picture for THIS request: match its "best for" to what the picture needs most (readable words → a text model; a real-looking photo or person → a photo model; art, anime, painting → an illustration model; a logo → a logo model; editing the user's photo → an editing model). Words to show in Hindi (Devanagari) or another non-Latin script → a qwen model when one is listed. A model marked "photos only" may be chosen only when "style" is "photo". When two fit equally, prefer the faster one.
+- Write "prompt" the way the chosen model's "prompt tip" says.
 - transparent: true only for a logo, icon or sticker the user wants on a transparent / no background, or a cut-out of a product.`;
 
-/** The models the planner may choose from, one line each. */
-const modelList = (models: ImageModel[]) =>
-  '\n\nImage models available for this user (id: best for; price; time):\n' +
-  models.map((m) => `- ${m.id}: ${m.bestFor}; $${m.estCostUsd.toFixed(3)}; ~${m.seconds}s`).join('\n');
+// How each family of image models reads a prompt best, so the planner writes for the model it picked
+const PROMPT_TIPS: [prefix: string, tip: string][] = [
+  ['openai/', 'clear, direct instructions; it follows long, detailed prompts precisely'],
+  ['google/', 'natural sentences describing the scene like a photographer: subject, setting, lighting, camera and lens'],
+  ['black-forest-labs/', 'a rich visual description; name the art style and medium in the first sentence'],
+  ['recraft/', 'short and specific (20 to 40 words): the subject, the design style (flat, vector, minimal, line art) and the colours; no long scene'],
+  ['qwen/', 'exact words in double quotes with their script and placement on the picture, then the layout and style'],
+];
+const promptTip = (m: ImageModel) => PROMPT_TIPS.find(([prefix]) => m.id.startsWith(prefix))?.[1] ?? 'a detailed visual description: subject, setting, composition, lighting and mood';
+
+/** The models the planner may choose from, one line each; ones above `generalBudgetUsd` are for photos only. */
+const modelList = (models: ImageModel[], generalBudgetUsd = Infinity) =>
+  '\n\nImage models available for this user (id: best for; prompt tip; price; time):\n' +
+  models
+    .map((m) => `- ${m.id}: ${m.bestFor}; prompt tip: ${promptTip(m)}; $${m.estCostUsd.toFixed(3)}; ~${m.seconds}s${m.estCostUsd > generalBudgetUsd + 1e-9 ? '; photos only' : ''}`)
+    .join('\n');
+
+/**
+ * The small model that plans each picture and video. A capable one writes much better prompts
+ * and picks better models, for a tiny fraction of an image's price (IMAGE_PLANNER_MODEL overrides).
+ */
+export function mediaPlannerModel(routingConfig: RoutingConfig, override = process.env.IMAGE_PLANNER_MODEL): string {
+  return override || (routingConfig.freeMode ? routingConfig.classifier.llmModel : 'anthropic/claude-haiku-5.5');
+}
 
 const OPTIONS_NOTE = (o: ImageOptions) =>
   `\n\nThe user chose${o.style ? ` the style "${o.style}"` : ''}${o.style && o.aspectRatio ? ' and' : ''}${o.aspectRatio ? ` the shape ${o.aspectRatio}` : ''}: use exactly that.`;
@@ -197,23 +219,28 @@ export class ImageGenerationService {
       modelId: pickImageModels(guessedStyle, tier)[0]?.id,
     };
     if (!this.client.isConfigured()) return fallback;
-    const choices = affordableImageModels(tier, references > 0);
+    // The kind isn't known yet: offer what a photo may use (free users get more for photos),
+    // marking the models other kinds can't use; a kind the user picked is used as is
+    const editing = references > 0;
+    const generalBudget = imageBudgetUsd(tier);
+    const offerBudget = imageBudgetUsd(tier, process.env, editing ? 'edit' : (options.style ?? 'photo'));
+    const choices = affordableImageModels(tier, editing, offerBudget);
     const shown = referenceUrls.slice(0, 2);
     try {
       const askPlanner = (withPictures: boolean) =>
         this.client.complete({
         requestId: `${requestId}:image-plan`,
-        model: process.env.IMAGE_PLANNER_MODEL || this.routingConfig.classifier.llmModel,
+        model: mediaPlannerModel(this.routingConfig),
         maxTokens: 600,
         temperature: 0.3,
         jsonMode: true,
-        timeoutMs: withPictures ? 20_000 : 10_000,
+        timeoutMs: withPictures ? 25_000 : 15_000,
         messages: [
           {
             role: 'system',
             content:
               PLANNER_GUIDE +
-              modelList(choices) +
+              modelList(choices, editing ? Infinity : generalBudget) +
               (references ? EDIT_NOTE(references) : '') +
               (options.style || options.aspectRatio ? OPTIONS_NOTE(options) : '') +
               (context ? CONTEXT_NOTE(context) : ''),
@@ -236,8 +263,8 @@ export class ImageGenerationService {
         : await askPlanner(false);
       const json = JSON.parse(res.content.slice(res.content.indexOf('{'), res.content.lastIndexOf('}') + 1));
       const style = references ? 'edit' : (options.style ?? IMAGE_STYLES.find((s) => s === json.style && s !== 'edit') ?? fallback.style);
-      // Only a model this user may use; otherwise the best ranked one for the kind of picture
-      const chosen = choices.find((m) => m.id === json.model);
+      // Only a model this user may use for this kind of picture; otherwise the best ranked one
+      const chosen = affordableImageModels(tier, editing, imageBudgetUsd(tier, process.env, style)).find((m) => m.id === json.model);
       return {
         style,
         aspectRatio: options.aspectRatio ?? ASPECT_RATIOS.find((r) => r === json.aspect_ratio) ?? fallback.aspectRatio,
@@ -300,7 +327,7 @@ export class ImageGenerationService {
   modelsToTry(plan: ImagePlan, tier: UserTier): ImageModel[] {
     const ranked = pickImageModels(plan.style, tier);
     const chosen = plan.modelId ? findImageModel(plan.modelId) : undefined;
-    const allowed = chosen && affordableImageModels(tier, plan.style === 'edit').some((m) => m.id === chosen.id);
+    const allowed = chosen && affordableImageModels(tier, plan.style === 'edit', imageBudgetUsd(tier, process.env, plan.style)).some((m) => m.id === chosen.id);
     return [...(allowed ? [chosen] : []), ...ranked.filter((m) => m.id !== chosen?.id)].slice(0, MAX_ATTEMPTS);
   }
 
