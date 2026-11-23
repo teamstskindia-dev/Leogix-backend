@@ -159,6 +159,21 @@ model LlmRequestLog {
   @@map("llm_request_logs")
 }
 
+// OpenRouter credit purchases, entered by an admin from OpenRouter's Credits page: its API
+// only gives the all-time total bought, never each top-up's date and amount
+model WalletRecharge {
+  id        String   @id @default(uuid())
+  amountUsd Float
+  paidAt    DateTime
+  reference String? // invoice / receipt number
+  note      String?
+  createdBy String? // admin user id
+  createdAt DateTime @default(now())
+
+  @@index([paidAt])
+  @@map("wallet_recharges")
+}
+
 model Message {
   id             String       @id @default(uuid())
   conversationId String

@@ -75,23 +75,34 @@ export const IMAGE_MODELS_BY_STYLE: Record<ImageStyle, ImageModel[]> = {
   edit: [M.nanoBanana, M.geminiFlashImage, M.gptSunburst, M.qwenPro, M.seedreamFlash, M.qwenTurbo, M.fluxKlein],
 };
 
-/** Highest expected price of one image per plan (USD). Guests can't create images. */
-export function imageBudgetUsd(tier: UserTier, env: Record<string, string | undefined> = process.env): number {
+// Realistic photos of people and edits of a user's photo are where cheap models look clearly worse,
+// so free users get a little more for those (Nano Banana 2.1); logos, art and text stay cheap
+const PHOTO_STYLES: ReadonlySet<ImageStyle> = new Set(['photo', 'edit']);
+
+/**
+ * Highest expected price of one image per plan (USD). Guests can't create images.
+ * Free: IMAGE_MAX_COST_FREE_USD ($0.02), or IMAGE_MAX_COST_FREE_PHOTO_USD ($0.04) for photos and edits.
+ */
+export function imageBudgetUsd(tier: UserTier, env: Record<string, string | undefined> = process.env, style?: ImageStyle): number {
   const num = (v: string | undefined, fallback: number) => (v !== undefined && v !== '' && Number.isFinite(Number(v)) ? Number(v) : fallback);
   if (tier === 'pro') return num(env.IMAGE_MAX_COST_PRO_USD, 0.1);
-  if (tier === 'free') return num(env.IMAGE_MAX_COST_FREE_USD, 0.02);
+  if (tier === 'free') {
+    const base = num(env.IMAGE_MAX_COST_FREE_USD, 0.02);
+    // Never below the general budget, so lowering the photo one can't take models away
+    return style && PHOTO_STYLES.has(style) ? Math.max(base, num(env.IMAGE_MAX_COST_FREE_PHOTO_USD, 0.04)) : base;
+  }
   return 0;
 }
 
 /** Every model this plan can use for this request (all of them must accept a picture to edit one). */
-export function affordableImageModels(tier: UserTier, editing: boolean, budgetUsd = imageBudgetUsd(tier)): ImageModel[] {
+export function affordableImageModels(tier: UserTier, editing: boolean, budgetUsd = imageBudgetUsd(tier, process.env, editing ? 'edit' : undefined)): ImageModel[] {
   const pool = IMAGE_MODELS.filter((m) => m.estCostUsd <= budgetUsd && (!editing || m.acceptsImages));
   // Never leave a paying user empty-handed: the cheapest suitable model
   return pool.length ? pool : [...IMAGE_MODELS].filter((m) => !editing || m.acceptsImages).sort((a, b) => a.estCostUsd - b.estCostUsd).slice(0, 1);
 }
 
 /** The ranked models for this kind of picture and plan: the best affordable one first, then backups. */
-export function pickImageModels(style: ImageStyle, tier: UserTier, budgetUsd = imageBudgetUsd(tier)): ImageModel[] {
+export function pickImageModels(style: ImageStyle, tier: UserTier, budgetUsd = imageBudgetUsd(tier, process.env, style)): ImageModel[] {
   const allowed = new Set(affordableImageModels(tier, style === 'edit', budgetUsd).map((m) => m.id));
   const ranked = IMAGE_MODELS_BY_STYLE[style].filter((m) => allowed.has(m.id));
   return ranked.length ? ranked : affordableImageModels(tier, style === 'edit', budgetUsd);

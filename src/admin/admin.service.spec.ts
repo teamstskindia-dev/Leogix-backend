@@ -1,4 +1,4 @@
-import { ForbiddenException } from '@nestjs/common';
+import { ForbiddenException, NotFoundException } from '@nestjs/common';
 import { AdminService } from './admin.service.js';
 import { AdminGuard, effectiveRole, isAdminEmail } from '../auth/admin.js';
 
@@ -30,6 +30,68 @@ describe('admin role', () => {
     expect(guard.canActivate(ctx('admin'))).toBe(true);
     expect(() => guard.canActivate(ctx('user'))).toThrow(ForbiddenException);
     expect(() => guard.canActivate(ctx())).toThrow(ForbiddenException);
+  });
+});
+
+describe('AdminService wallet recharges', () => {
+  const originalKeys = { api: process.env.OPENROUTER_API_KEY, mgmt: process.env.OPENROUTER_MANAGEMENT_KEY };
+  beforeEach(() => {
+    // No OpenRouter key: wallet() answers "not configured" without calling the network
+    delete process.env.OPENROUTER_API_KEY;
+    delete process.env.OPENROUTER_MANAGEMENT_KEY;
+  });
+  afterEach(() => {
+    for (const [name, value] of [['OPENROUTER_API_KEY', originalKeys.api], ['OPENROUTER_MANAGEMENT_KEY', originalKeys.mgmt]] as const) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  });
+
+  const makePrisma = (walletRecharge: Record<string, unknown>) => ({
+    payment: { findMany: vi.fn(async () => []), aggregate: vi.fn(async () => ({ _sum: { amount: 0 }, _count: { _all: 0 } })) },
+    llmRequestLog: { findMany: vi.fn(async () => []), aggregate: vi.fn(async () => ({ _sum: { actualCostUsd: 0 }, _count: { _all: 0 } })) },
+    user: { findMany: vi.fn(async () => []) },
+    walletRecharge,
+  });
+
+  it('lists recharges with the real dates an admin entered, and never invents any', async () => {
+    const recharges = [
+      { id: 'r2', amountUsd: 10, paidAt: new Date('2026-11-13T09:15:00Z'), reference: 'INV-2', note: null },
+      { id: 'r1', amountUsd: 10, paidAt: new Date('2026-10-12T10:40:00Z'), reference: null, note: 'first top-up' },
+    ];
+    const findMany = vi.fn(async (_args: unknown) => recharges);
+    const prisma = makePrisma({ findMany, aggregate: vi.fn(async () => ({ _sum: { amountUsd: 20 }, _count: { _all: 2 } })) });
+    // A short period still lists every recharge: the full history is always shown
+    const res = await new AdminService(prisma as any).transactions({ days: 7, type: 'credit', limit: 50 });
+    expect((findMany.mock.calls[0][0] as { where: { paidAt?: unknown } }).where.paidAt).toBeUndefined();
+    expect(res.transactions.map((t) => [t.category, t.date, t.amountUsd])).toEqual([
+      ['wallet_recharge', '2026-11-13T09:15:00.000Z', 10],
+      ['wallet_recharge', '2026-10-12T10:40:00.000Z', 10],
+    ]);
+    expect(res.transactions.some((t) => t.referenceId.startsWith('OR-TOPUP'))).toBe(false);
+    expect(res.summary).toMatchObject({ creditsCount: 2, recordedRechargesUsd: 20, recordedRechargesCount: 2 });
+    // OpenRouter unreachable: no made-up wallet numbers
+    expect(res.summary).toMatchObject({ openRouterTotalCredits: null, openRouterTotalUsage: null, openRouterBalance: null });
+  });
+
+  it('shows no recharges (instead of failing) before the wallet_recharges migration has run', async () => {
+    const missing = vi.fn(async () => {
+      throw new Error('The table `public.wallet_recharges` does not exist in the current database.');
+    });
+    const prisma = makePrisma({ findMany: missing, aggregate: missing });
+    const res = await new AdminService(prisma as any).transactions({ days: 30, type: 'all', limit: 50 });
+    expect(res.transactions).toEqual([]);
+    expect(res.summary).toMatchObject({ creditsCount: 0, recordedRechargesUsd: 0 });
+  });
+
+  it('adds a recharge rounded to cents with the admin who entered it, and 404s a missing one on delete', async () => {
+    const create = vi.fn(async ({ data }) => ({ id: 'r', ...data }));
+    const deleteMany = vi.fn().mockResolvedValueOnce({ count: 1 }).mockResolvedValueOnce({ count: 0 });
+    const svc = new AdminService({ walletRecharge: { create, deleteMany } } as any);
+    await svc.addRecharge({ amountUsd: 10.004, paidAt: new Date('2026-11-13T09:15:00Z'), reference: '  INV-2 ', note: '' }, 'admin-1');
+    expect(create.mock.calls[0][0].data).toEqual({ amountUsd: 10, paidAt: new Date('2026-11-13T09:15:00Z'), reference: 'INV-2', note: null, createdBy: 'admin-1' });
+    expect(await svc.removeRecharge('r')).toEqual({ deleted: true });
+    await expect(svc.removeRecharge('nope')).rejects.toBeInstanceOf(NotFoundException);
   });
 });
 

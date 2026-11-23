@@ -1,6 +1,6 @@
-import { blockedImageReply, ImageBlockedError, ImageGenerationService } from './image-generation.service.js';
+import { blockedImageReply, ImageBlockedError, ImageGenerationService, mediaPlannerModel } from './image-generation.service.js';
 import { guessAspectRatio, guessImageStyle, isImageEditRequest, isImageRequest } from './image-intent.js';
-import { affordableImageModels, closestAspect, findImageModel, IMAGE_MODELS, IMAGE_MODELS_BY_STYLE, IMAGE_STYLES, pickImageModels } from './image-models.js';
+import { affordableImageModels, closestAspect, findImageModel, imageBudgetUsd, IMAGE_MODELS, IMAGE_MODELS_BY_STYLE, IMAGE_STYLES, pickImageModels } from './image-models.js';
 import { imageProgressLabel } from '../ai/ai.service.js';
 import { loadRoutingConfig } from '../llm/config/routing.config.js';
 import { loadOpenRouterSettings } from '../llm/openrouter.settings.js';
@@ -74,12 +74,26 @@ describe('pickImageModels', () => {
     expect(pickImageModels('text', 'pro')[0].id).toBe('openai/gpt-image-2.5-sunburst');
     expect(pickImageModels('illustration', 'pro')[0].id).toBe('black-forest-labs/flux-3-image');
     expect(pickImageModels('logo', 'pro')[0].id).toBe('recraft/recraft-v4.1');
-    // Free (up to $0.02 an image): GPT Image 2.5 measured $0.014, so free users get it too
-    expect(pickImageModels('photo', 'free')[0].id).toBe('openai/gpt-image-2.5-sunburst');
+    // Free: up to $0.04 for photos and edits (Nano Banana 2.1), $0.02 for everything else
+    expect(pickImageModels('photo', 'free')[0].id).toBe('google/gemini-nano-banana-2.1');
+    expect(pickImageModels('edit', 'free')[0].id).toBe('google/gemini-nano-banana-2.1');
     expect(pickImageModels('text', 'free')[0].id).toBe('openai/gpt-image-2.5-sunburst');
     expect(pickImageModels('illustration', 'free')[0].id).toBe('openai/gpt-image-2.5-sunburst');
+    const freeLimit = (style: string) => (style === 'photo' || style === 'edit' ? 0.04 : 0.02);
     for (const tier of ['free', 'pro'] as const)
-      for (const style of IMAGE_STYLES) for (const m of pickImageModels(style, tier)) expect(m.estCostUsd).toBeLessThanOrEqual(tier === 'free' ? 0.02 : 0.1);
+      for (const style of IMAGE_STYLES) for (const m of pickImageModels(style, tier)) expect(m.estCostUsd).toBeLessThanOrEqual(tier === 'free' ? freeLimit(style) : 0.1);
+  });
+
+  it('free budgets: photos and edits get more, other kinds stay cheap, and env vars change both', () => {
+    expect(imageBudgetUsd('free', {})).toBe(0.02);
+    expect(imageBudgetUsd('free', {}, 'logo')).toBe(0.02);
+    expect(imageBudgetUsd('free', {}, 'photo')).toBe(0.04);
+    expect(imageBudgetUsd('free', {}, 'edit')).toBe(0.04);
+    expect(imageBudgetUsd('free', { IMAGE_MAX_COST_FREE_PHOTO_USD: '0.02' }, 'photo')).toBe(0.02);
+    // The photo budget never drops below the general one
+    expect(imageBudgetUsd('free', { IMAGE_MAX_COST_FREE_USD: '0.05', IMAGE_MAX_COST_FREE_PHOTO_USD: '0.01' }, 'photo')).toBe(0.05);
+    expect(imageBudgetUsd('pro', {}, 'photo')).toBe(0.1);
+    expect(imageBudgetUsd('guest', {}, 'photo')).toBe(0);
   });
 
   it('every kind of picture has models for both plans, and every catalog model is ranked somewhere', () => {
@@ -147,8 +161,42 @@ describe('ImageGenerationService', () => {
     for (const bad of ['google/gemini-3-pro-image', 'made-up/model']) {
       const { service } = make(JSON.stringify({ style: 'photo', aspect_ratio: '1:1', model: bad, prompt: 'p', reply: 'r', blocked: false }));
       const plan = await service.plan('a cat on a sofa', 0, 'r', 'free');
-      expect(plan.modelId).toBe('openai/gpt-image-2.5-sunburst');
+      expect(plan.modelId).toBe('google/gemini-nano-banana-2.1');
     }
+  });
+
+  it('free users: a "photos only" model is offered to the planner but refused for other kinds', async () => {
+    const { service, client } = make(JSON.stringify({ style: 'illustration', aspect_ratio: '1:1', model: 'google/gemini-nano-banana-2.1', prompt: 'p', reply: 'r', blocked: false }));
+    const plan = await service.plan('anime girl in the rain', 0, 'r', 'free');
+    const system = (client.complete.mock.calls[0] as any)[0].messages[0].content as string;
+    expect(system).toMatch(/google\/gemini-nano-banana-2\.1:.*photos only/);
+    expect(system).not.toMatch(/openai\/gpt-image-2\.5-sunburst:.*photos only/);
+    // Illustration on the free plan: Nano Banana is above its $0.02, so the ranked best is used
+    expect(plan.modelId).toBe('openai/gpt-image-2.5-sunburst');
+    expect(service.modelsToTry({ ...plan, modelId: 'google/gemini-nano-banana-2.1' }, 'free')[0].id).not.toBe('google/gemini-nano-banana-2.1');
+  });
+
+  it('free users: the planner may pick Nano Banana for a photo, and a chosen style hides "photos only" models', async () => {
+    const photo = make(JSON.stringify({ style: 'photo', aspect_ratio: '1:1', model: 'google/gemini-nano-banana-2.1', prompt: 'p', reply: 'r', blocked: false }));
+    expect((await photo.service.plan('a man walking in Delhi at night', 0, 'r', 'free')).modelId).toBe('google/gemini-nano-banana-2.1');
+    const logo = make(JSON.stringify({ style: 'logo', aspect_ratio: '1:1', model: 'recraft/recraft-v4.1-flash', prompt: 'p', reply: 'r', blocked: false }));
+    await logo.service.plan('logo for my cafe', 0, 'r', 'free', { style: 'logo' });
+    expect((logo.client.complete.mock.calls[0] as any)[0].messages[0].content).not.toContain('google/gemini-nano-banana-2.1:');
+  });
+
+  it('gives the planner a prompt tip per model and the Hindi-text rule', async () => {
+    const { service, client } = make('{}');
+    await service.plan('diwali ka poster banao "शुभ दीपावली" likh ke', 0, 'r', 'pro');
+    const system = (client.complete.mock.calls[0] as any)[0].messages[0].content as string;
+    expect(system).toMatch(/recraft\/recraft-v4\.1:.*prompt tip: short and specific/);
+    expect(system).toMatch(/qwen\/qwen-image-2\.1-pro:.*prompt tip: exact words in double quotes/);
+    expect(system).toContain('Hindi (Devanagari) or another non-Latin script → a qwen model');
+  });
+
+  it('plans with a capable model: Claude Haiku by default, the free classifier in free mode, IMAGE_PLANNER_MODEL wins', async () => {
+    expect(mediaPlannerModel(loadRoutingConfig({}), '')).toBe('anthropic/claude-haiku-5.5');
+    expect(mediaPlannerModel(loadRoutingConfig({ ROUTER_FREE_MODE: 'true' }), '')).toBe(loadRoutingConfig({ ROUTER_FREE_MODE: 'true' }).classifier.llmModel);
+    expect(mediaPlannerModel(loadRoutingConfig({}), 'google/gemini-2.5-flash')).toBe('google/gemini-2.5-flash');
   });
 
   it('the style and shape the user picked win over the planner', async () => {
@@ -211,7 +259,7 @@ describe('ImageGenerationService', () => {
     fetchImpl.mockResolvedValue(fail(400, 'Seedream blocked this request through content moderation.'));
     const err = await service.generate({ style: 'photo', aspectRatio: '1:1', prompt: 'Doraemon', reply: '', blocked: false, method: 'llm' }, 'free').catch((e) => e);
     expect(err).toBeInstanceOf(ImageBlockedError);
-    expect(err.detail).toBe('openai/gpt-image-2.5-sunburst: Seedream blocked this request through content moderation.');
+    expect(err.detail).toBe('google/gemini-nano-banana-2.1: Seedream blocked this request through content moderation.');
     expect(fetchImpl).toHaveBeenCalledTimes(1);
   });
 

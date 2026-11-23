@@ -30,9 +30,7 @@ export function snippetAround(content: string, words: string[], before = 40, aft
 @Injectable()
 export class ChatService {
   private readonly logger = new Logger(ChatService.name);
-
-  constructor(private readonly prisma: PrismaService) {}
-
+  constructor(private readonly prisma: PrismaService) { }
   async getAllConversations(userId: string) {
     return await this.prisma.conversation.findMany({
       where: { userId },
@@ -65,7 +63,8 @@ export class ChatService {
     const recent = days ? { updatedAt: { gte: new Date(Date.now() - days * 86_400_000) } } : {};
     const owned = { userId, ...recent };
 
-    // Two queries at once: chats with any word in the title, messages with any word
+    // Two queries at once: chats with any word in the title, messages w
+    // ith any word
     const [byTitle, byMessage] = await Promise.all([
       this.prisma.conversation.findMany({
         where: { ...owned, OR: words.map((w) => ({ title: { contains: w, mode: 'insensitive' as const } })) },

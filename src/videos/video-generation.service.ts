@@ -17,6 +17,7 @@ import {
   type VideoModel,
 } from './video-models.js';
 import { inUserLanguage } from '../images/image-intent.js';
+import { mediaPlannerModel } from '../images/image-generation.service.js';
 import { guessVideoAspect, guessVideoSeconds, lacksVideoSubject, secondsFromContext, wantsSound } from './video-intent.js';
 
 /** What to film, decided from the user's request before any video model is called. */
@@ -200,13 +201,15 @@ const PLANNER_GUIDE = `You plan a short video clip for an AI video generator. Re
 - seconds: the length the user asked for, in this message or earlier in the conversation; otherwise 5.
 - audio: true only when the user wants sound: someone speaking or singing, dialogue, music, sound effects or ambient noise.
 - prompt: a detailed English prompt for the generator, 40 to 100 words: the subject, what moves and how (the action developing from start to end, not one motion repeated), the camera, the setting, lighting, mood and style (realistic, cinematic, anime, 3D cartoon). Keep every detail the user gave. Words someone must say go in double quotes, copied exactly (keep their language). Negative constraints: when the user says NOT to show something ("nature mat dikhao", "no text", "avoid cartoons", "don't include people", "yee sab nhi dikhana"), you MUST strictly omit and exclude those elements from the prompt. Never put in things the user explicitly asked to leave out. Speech: when the user wants a narration, voiceover, news anchor, dialogue or someone speaking, write the actual lines to be spoken in double quotes, in the language the user wants (Hindi in Devanagari, e.g. "नमस्कार, भारत टाइम्स में आपका स्वागत है"), taken from the narration or script they gave (here or earlier in the conversation), shortened to fit the clip (about 2 to 3 words per second), and say who speaks, in which language and in what tone ("a warm, emotional female voice narrates in Hindi: ..."). Never leave speech as just "someone speaking in Hindi".
+  Keep it focused: video models get confused by crowded prompts. One main subject, one clear main action that develops from start to end, and one camera move (or two blended smoothly). When the user lists many separate effects or elements, keep the one or two that matter most to them and describe those well, instead of listing everything.
   The generator makes ONE continuous shot, no scene cuts. Make it lively: the camera moves (slow push-in, pull-out, orbit around the subject, tracking, crane or drone rise), and when the user asks for different angles, zoom in / zoom out, cinematic or dynamic shots, combine those camera moves within the one shot so the view keeps changing. Say "static camera" only when the user asks for a still camera. A dance shows varied moves, not the same step repeated.
 - use_picture: only matters when a picture is attached: true when the clip should start from that picture (bring it to life, a drone shot of that building); false when the picture is a storyboard, collage, comic strip, floor plan, sketch or reference sheet and the user wants a video of what it describes. Otherwise true.
 - reply: one short friendly sentence to the user, in the same language and script they wrote in (Hinglish stays Hinglish in Latin letters; a Hinglish request never gets an English reply), naming only the subject, e.g. "Here's your video of the kitten playing!" or "Ye raha aapka Diwali video!". The clip doesn't exist yet: never claim text on screen, a song or music, several angles or scenes, a famous style or anything else you can't be sure it will show. No questions.
-- note: usually "". When the user asks for something a single clip can't do, one or two short sentences in their language saying what you did instead: several scenes, cuts, transitions or editing (one continuous shot with a moving camera instead); a specific real song, singer or film music (real songs can't be used; generic music or sound instead, or none); part two or continuing the exact previous clip (a new clip of the same scene, the exact clip can't be continued); exact text or a logo on screen (it may not come out accurate). Never mention the length; the app handles that.
+- note: usually "". When the user asks for something a single clip can't do, one or two short sentences in their language saying what you did instead: several scenes, cuts, transitions or editing (one continuous shot with a moving camera instead); a specific real song, singer or film music (real songs can't be used; generic music or sound instead, or none); part two or continuing the exact previous clip (a new clip of the same scene, the exact clip can't be continued); exact text or a logo on screen (it may not come out accurate); the attached picture being drawn, sketched or built up piece by piece (the clip starts from the finished picture, so it brings that picture to life with motion instead). Never mention the length; the app handles that.
+- "reply" and "note" are shown to the user word for word: talk to them, never about "the user", the request or the prompt.
 - ask: true when neither the message nor the conversation says what the video should show (e.g. just "video banao", "make a video", or asking general video capability). Then "prompt" is "" and "reply" asks, in the user's language, what the video should show, with one or two short example ideas.
 - blocked: true only for sexual content or nudity, anything sexual involving someone who may be a minor, realistic videos meant to deceive about a real person, graphic gore, or hate symbols. Then "prompt" is "" and "reply" politely says you can't create that, in the user's language.
-- model: the id of the video model below that will make the best clip for THIS request: match its "best for" to what the clip needs most (sound or speech → a model with sound; anime or cartoon → an animation model; cinematic product or travel shots → a cinematic model). When two fit equally, prefer the faster and cheaper one.`;
+- model: the id of the video model below that will make the best clip for THIS request: match its "best for" to what the clip needs most (sound or speech → a model with sound; anime or cartoon → an animation model; cinematic product or travel shots → a cinematic model). For a simple everyday clip, prefer the faster and cheaper one. For a detailed, artistic or cinematic request (an invitation, an ad, a product or travel shot, many details described), choose the best quality in the list for what it needs, not the cheapest.`;
 
 const modelList = (models: VideoModel[], seconds: number) =>
   '\n\nVideo models available for this user (id: best for; price for this clip; time):\n' +
@@ -293,11 +296,11 @@ export class VideoGenerationService {
       const askPlanner = (withPicture: boolean) =>
         this.client.complete({
         requestId: `${requestId}:video-plan`,
-        model: process.env.VIDEO_PLANNER_MODEL || process.env.IMAGE_PLANNER_MODEL || this.routingConfig.classifier.llmModel,
+        model: mediaPlannerModel(this.routingConfig, process.env.VIDEO_PLANNER_MODEL || process.env.IMAGE_PLANNER_MODEL),
         maxTokens: 800,
         temperature: 0.3,
         jsonMode: true,
-        timeoutMs: withPicture ? 20_000 : 10_000,
+        timeoutMs: withPicture ? 25_000 : 15_000,
         messages: [
           {
             role: 'system',
@@ -334,6 +337,8 @@ export class VideoGenerationService {
       // planner only fills in when they gave none in words (e.g. "same one but longer"), otherwise 5
       const wanted = said ?? (Number.isFinite(asked) && asked >= 1 ? Math.round(asked) : undefined);
       const ask = json.ask === true && !fromImage && typeof json.reply === 'string' && !!json.reply.trim();
+      // Shown to the user as is: the same language and no-meta checks as the reply
+      const note = typeof json.note === 'string' ? inUserLanguage(text, json.note.trim().slice(0, 400), '') : '';
       const plan: VideoPlan = {
         aspectRatio: options.aspectRatio ?? VIDEO_ASPECT_RATIOS.find((r) => r === json.aspect_ratio) ?? fallback.aspectRatio,
         seconds: wanted ? Math.min(wanted, gif ? MAX_GIF_SECONDS : Infinity, maxVideoSeconds(tier)) : seconds,
@@ -343,7 +348,7 @@ export class VideoGenerationService {
         blocked: json.blocked === true,
         ...(ask ? { ask: true } : {}),
         ...(fromImage && json.use_picture === false ? { usePicture: false } : {}),
-        ...(typeof json.note === 'string' && json.note.trim() ? { note: json.note.trim().slice(0, 400) } : {}),
+        ...(note ? { note } : {}),
         method: 'llm',
       };
       if (written) plan.askedSeconds = written;
