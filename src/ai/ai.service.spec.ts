@@ -688,10 +688,40 @@ describe('AiService video creation', () => {
     expect(tracker.recordVideo.mock.calls[0][1]).toMatchObject({ status: 'success', costUsd: 0.15 });
   });
 
+  it('a clip whose quality check still finds an important miss is not counted against the daily limit, and says so', async () => {
+    const prisma = withPlaceholder();
+    const { service, quota, attachments, videos } = makeService(prisma);
+    attachments.createGenerated.mockResolvedValue({ id: 'vid-1', name: 'leo-video.mp4', kind: 'video', mimeType: 'video/mp4', size: 10 });
+    videos.generate.mockResolvedValueOnce({
+      data: Buffer.from('v'), mediaType: 'video/mp4', model: { id: 'google/veo-3.1-lite', name: 'Veo' }, seconds: 8, costUsd: 0.4, latencyMs: 1, fallbackCount: 0,
+      retryCount: 1,
+      quality: { evaluated: true, passed: false, score: 30, checks: [], retryable: [{ id: 'subject', label: 'Main subject', passed: false, severity: 'critical' }], latencyMs: 1 },
+    } as any);
+    const prepared = await service.prepare(ask('make a video of animals talking in the forest'), OWNER as any);
+    const events = await collect(service.streamVideo(prepared as any));
+    expect(quota.releaseMedia).toHaveBeenCalledOnce();
+    expect(events.find((e) => e.type === 'chunk').content).toMatch(/wasn't counted against your daily limit/);
+  });
+
   it('the "Create video" mode makes a video whatever the wording', async () => {
     const { service } = makeService();
     const prepared = await service.prepare(ask('sunset at Goa beach', { mode: 'video' }), OWNER as any);
     expect('video' in prepared).toBe(true);
+  });
+
+  it('a scene with a length in seconds but no word "video" is checked by the intent model and becomes a video', async () => {
+    const { service, images } = makeService(withPlaceholder());
+    images.intent.mockResolvedValueOnce('video');
+    const text = 'two friends arguing about cricket at a tea stall, one says Virat is the best, other says Rohit, speak in English, 10 sec';
+    const prepared = await service.prepare(ask(text), OWNER as any);
+    expect(images.intent).toHaveBeenCalledOnce();
+    expect('video' in prepared).toBe(true);
+  });
+
+  it('a plain question without a length or media words never asks the intent model', async () => {
+    const { service, images } = makeService();
+    await service.prepare(ask('who is the best batsman, Virat or Rohit?'), OWNER as any);
+    expect(images.intent).not.toHaveBeenCalled();
   });
 
   it('"isko video bana do" right after Leo made a picture starts the clip from that picture', async () => {

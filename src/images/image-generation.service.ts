@@ -140,7 +140,7 @@ const CONTEXT_NOTE = (context: string) =>
 const INTENT_GUIDE = `You decide what the user's LAST message asks Ask Leo to make now. The app creates pictures, videos and GIFs itself; you only decide, by the meaning of the message in any language or spelling (English, Hindi, Hinglish, typos). Reply with JSON only: {"action": "create" | "edit" | "video" | "animate" | "gif" | "animate_gif" | "none"}
 - "create": a new picture now ("image generate krke do bhai", "ek banner bana do", "realistic sa bana ke do", "show me how it would look", "ek aur bana do"), including a picture described earlier in the chat.
 - "edit": a change to the existing picture ("make it realistic", "usmein products bhi dikhao", "background dark karo", "text bada karo").
-- "video": a new video, clip or reel ("ek chhota video bana do", "ek reel chahiye").
+- "video": a new video, clip or reel ("ek chhota video bana do", "ek reel chahiye"), also a scene or action described with a length in seconds even without the word video ("two friends arguing about cricket at a tea stall, 10 sec", "jungle mein sher daudta hua 8 second"). A question or a text task with a time ("explain photosynthesis in 30 seconds", "a 10 second ad script") stays "none".
 - "animate": the existing picture turned into a video ("isko video bana do", "make it move", "animate this").
 - "gif": a new GIF or animated sticker made from a description ("a gif of a dancing cat", "happy diwali ka gif bana do").
 - "animate_gif": the existing picture turned into a GIF or animated image ("is image ka gif bana do", "convert this to gif", "same ka animated gif", "this is not a gif, make it animated").

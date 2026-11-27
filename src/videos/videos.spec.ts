@@ -150,9 +150,23 @@ describe('VideoGenerationService', () => {
     expect(closestDuration(svc.modelsToTry({ ...plan, seconds: 10 }, 'free')[0], 10, 5)).toBe(5);
   });
 
-  it('with sound wanted, the model that makes sound is tried first', () => {
+  it('with sound wanted, models that make sound are tried: Grok first (it makes sound too), Veo as the backup', () => {
     const svc = make(async () => json({}));
-    expect(svc.modelsToTry({ ...plan, audio: true, modelId: undefined }, 'free')[0].id).toBe(VIDEO_MODELS.veoLite.id);
+    expect(svc.modelsToTry({ ...plan, audio: true, modelId: undefined }, 'free').map((m) => m.id)).toEqual([VIDEO_MODELS.grokLite.id, VIDEO_MODELS.veoLite.id]);
+  });
+
+  it('Grok is asked for sound with generate_audio when the clip has sound', async () => {
+    const bodies: any[] = [];
+    const svc = make(async (url, init) => {
+      if (url.endsWith('/videos')) {
+        bodies.push(JSON.parse(String(init?.body)));
+        return json({ id: 'g' }, 202);
+      }
+      if (url.endsWith('/videos/g')) return json({ status: 'completed', usage: { cost: 0.3 } });
+      return new Response(new Uint8Array([1]), { headers: { 'Content-Type': 'video/mp4' } });
+    });
+    await svc.generate({ ...plan, audio: true, seconds: 10, modelId: undefined }, 'pro');
+    expect(bodies[0]).toMatchObject({ model: VIDEO_MODELS.grokLite.id, duration: 10, generate_audio: true });
   });
 });
 

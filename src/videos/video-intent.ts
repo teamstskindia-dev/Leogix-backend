@@ -1,5 +1,34 @@
 import type { VideoAspectRatio } from './video-models.js';
-import { asksYesOrNo } from '../images/image-intent.js';
+import { asksYesOrNo, isHindiOrHinglish } from '../images/image-intent.js';
+
+const SPOKEN_LANGUAGES: [string, RegExp][] = [
+  ['English', /\benglish\b|अंग्रेज़?ी/i],
+  ['Hindi', /\bhindi\b|हिंदी|हिन्दी/i],
+  ['Punjabi', /\bpunjabi\b/i],
+  ['Marathi', /\bmarathi\b/i],
+  ['Tamil', /\btamil\b/i],
+  ['Telugu', /\btelugu\b/i],
+  ['Bengali', /\bbengali|bangla\b/i],
+  ['Gujarati', /\bgujarati\b/i],
+  ['Kannada', /\bkannada\b/i],
+  ['Malayalam', /\bmalayalam\b/i],
+  ['Urdu', /\burdu\b/i],
+  ['Spanish', /\bspanish\b/i],
+  ['French', /\bfrench\b/i],
+  ['Arabic', /\barabic\b/i],
+];
+
+/**
+ * The language the clip's speech must be in: the one the user names ("in English", "Hindi mein
+ * bolo"); otherwise the language they wrote in (English → English; Hindi or Hinglish → Hindi).
+ * Fixed in code, so the planner can't swap an English request's dialogue to Hindi (27 Nov 2026).
+ */
+export function spokenLanguage(text: string): string {
+  const named = SPOKEN_LANGUAGES.filter(([, re]) => re.test(text));
+  // One language named: that one. Several ("English subtitles, Hindi voice"): leave it to the planner's reading of the words
+  if (named.length === 1) return named[0][0];
+  return isHindiOrHinglish(text) ? 'Hindi' : 'English';
+}
 
 // Things a video can be
 const VIDEO = String.raw`(?:video|videos|clip|clips|reel|reels|short|shorts|animation|animated video|gif|vlog|vdo|vedio|vidoe)`;
@@ -86,8 +115,28 @@ export function guessVideoSeconds(text: string): number | undefined {
   return undefined;
 }
 
+const SOUND_WORD = String.raw`(?:sound|sounds|audio|voice|voices|awaaz|awaz|aawaz|avaaz|aavaz)`;
+const NO_SOUND = new RegExp(
+  [
+    // "without voice", "no sound", "bina awaaz ke", "without any audio"
+    String.raw`\b(?:without|no|bina|bagair|bager|minus)\s+(?:any\s+|koi\s+)?${SOUND_WORD}\b`,
+    // "silent video", "mute", "soundless"
+    String.raw`\b(?:silent|silently|mute|muted|soundless|voiceless|no-sound|no-audio)\b`,
+    // "awaaz nahi chahiye", "sound off", "voice mat dalo", "audio band"
+    String.raw`\b${SOUND_WORD}\s+(?:nahi|nhi|nahin|mat|band|off|hata\w*|remove)\b`,
+    String.raw`\b(?:remove|turn off|switch off|hata do|hatao)\s+(?:the\s+)?${SOUND_WORD}\b`,
+  ].join('|') + '|बिना आवाज|आवाज़? (?:नहीं|मत)|म्यूट|साइलेंट',
+  'i',
+);
+
+/** The user asks for a clip WITHOUT sound ("without voice", "silent", "bina awaaz ke", "mute"). */
+export function wantsNoSound(text: string): boolean {
+  return NO_SOUND.test(text);
+}
+
 /** The user wants sound: speech, a song, music or sound effects. */
 export function wantsSound(text: string): boolean {
+  if (wantsNoSound(text)) return false;
   return /\b(sound|audio|voice|voiceover|voice-over|speak|speaking|says?|saying|talk|talking|dialogue|narrat\w*|anchor|announc\w*|music|song|sing|singing|bolta|bolti|bole|bolte|bolni|bolna|awaaz|awaz|aawaz|gaana|gana|music ke saath)\b|आवाज़|आवाज|ऑडियो/i.test(text);
 }
 

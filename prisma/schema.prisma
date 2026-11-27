@@ -159,6 +159,58 @@ model LlmRequestLog {
   @@map("llm_request_logs")
 }
 
+// One row per video generation attempt (the first clip and any automatic retry): the routing
+// decision, cost, time and the quality check. Thumbs up / down come from message_feedback through
+// messageId. Unlike llm_request_logs, the (enhanced, English) video prompt is kept unless
+// VIDEO_LOG_PROMPTS=false, to see which instructions the models miss.
+model VideoGenerationLog {
+  id              String   @id @default(uuid())
+  requestId       String
+  // 0 = first clip, 1 = automatic retry
+  attempt         Int      @default(0)
+  userId          String?
+  conversationId  String?
+  // The assistant message the clip was delivered with (its thumbs up / down)
+  messageId       String?
+  userTier        String
+  modelId         String
+  // Vendor part of the model id (x-ai, google, bytedance…): the Video API does not report the serving provider
+  provider        String
+  routingMode     String   // smart | planner | legacy
+  routeReason     String   @db.Text
+  plannerModelId  String?  // the planner LLM's own suggestion, kept for comparison
+  prompt          String?  @db.Text
+  style           String?  // realistic | cinematic | animation | stylised
+  complexity      String?  // simple | detailed
+  requestedSeconds Int
+  seconds         Int?
+  aspectRatio     String
+  audio           Boolean  @default(false)
+  fromImage       Boolean  @default(false)
+  estCostUsd      Float
+  actualCostUsd   Float?   // usage.cost reported by OpenRouter
+  evalCostUsd     Float?   // the vision model's quality check
+  latencyMs       Int?
+  status          String   // success | failed | rejected
+  errorKind       String?
+  errorDetail     String?  @db.Text
+  evaluated       Boolean  @default(false)
+  qualityScore    Int?
+  qualityPassed   Boolean?
+  qualityChecks   Json?
+  failedChecks    String[]
+  retryReason     String?  @db.Text
+  // This attempt's clip is the one the user got
+  delivered       Boolean  @default(false)
+  createdAt       DateTime @default(now())
+
+  @@index([createdAt])
+  @@index([modelId, createdAt])
+  @@index([requestId])
+  @@index([messageId])
+  @@map("video_generation_logs")
+}
+
 // OpenRouter credit purchases, entered by an admin from OpenRouter's Credits page: its API
 // only gives the all-time total bought, never each top-up's date and amount
 model WalletRecharge {
