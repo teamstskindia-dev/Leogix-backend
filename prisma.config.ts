@@ -11,7 +11,10 @@ export default defineConfig({
   engine: "classic",
   datasource: {
     // `prisma generate` (run on every npm install) doesn't connect, so it must work without a
-    // database URL; commands that do connect (migrate, studio) still fail if it's missing
-    url: process.env.DATABASE_URL ?? "",
+    // database URL; commands that do connect (migrate, studio) still fail if it's missing.
+    // CLI only (the app reads DATABASE_URL from schema.prisma): DIRECT_URL is Supabase's session
+    // pooler (port 5432), because migrate needs a database lock that the transaction pooler
+    // (port 6543, DATABASE_URL) can't hold, and hangs there
+    url: process.env.DIRECT_URL || process.env.DATABASE_URL || "",
   },
 });

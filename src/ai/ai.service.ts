@@ -8,6 +8,7 @@ import {
   HttpStatus,
   Inject,
   NotFoundException,
+  Optional,
   PayloadTooLargeException,
   ServiceUnavailableException,
 } from '@nestjs/common';
@@ -34,15 +35,18 @@ import {
   failedVideoReply,
   gifFallbackReply,
   lengthNote,
+  notCountedNote,
   VideoBlockedError,
   VideoGenerationService,
   videoPendingReply,
+  type GeneratedVideo,
   type VideoOptions,
   type VideoPlan,
 } from '../videos/video-generation.service.js';
-import { asksVideoChange, isVideoRequest, mentionsVideo, wantsGif } from '../videos/video-intent.js';
+import { asksVideoChange, guessVideoSeconds, isVideoRequest, mentionsVideo, wantsGif } from '../videos/video-intent.js';
+import { VideoIntelligenceService, type IntelligentVideo } from '../videos/video-intelligence.service.js';
 import { videoToGif } from '../videos/gif.js';
-import { maxVideoSeconds } from '../videos/video-models.js';
+import { closestDuration, maxVideoSeconds, videoCostUsd } from '../videos/video-models.js';
 
 // Leo's pictures in this many of its latest replies can still be changed ("usmein products dikhao")
 const RECENT_IMAGE_REPLIES = 3;
@@ -354,6 +358,8 @@ export class AiService {
     private readonly images: ImageGenerationService,
     private readonly videos: VideoGenerationService,
     private readonly projects: ProjectsService,
+    // Quality check + cost-limited retry around the video models; without it, clips are made directly
+    @Optional() private readonly videoIntelligence?: VideoIntelligenceService,
   ) {}
 
   getAvailableModels() {
@@ -819,7 +825,10 @@ export class AiService {
     // Logged in: the message's meaning decides (a small model with the recent chat), not word lists,
     // whenever it could be about pictures, videos or GIFs or follows one of Leo's pictures
     const rules = byRules();
-    if (!rules && !recent.length && !recentVideo && !mentionsPictures(text) && !mentionsVideo(text)) return null;
+    // A scene with a length in seconds ("two friends arguing at a tea stall, 10 sec") is usually a
+    // clip even without the word "video": the intent model decides (27 Nov 2026, it went to chat)
+    const clipLength = guessVideoSeconds(text) !== undefined;
+    if (!rules && !recent.length && !recentVideo && !mentionsPictures(text) && !mentionsVideo(text) && !clipLength) return null;
     // What the user told Leo before ("discuss image ideas before creating") steers the decision
     const memories = (loaded.memories ?? []).map((m) => m.content);
     let intent = await this.images.intent(text, context, recent.length > 0 || attached.length > 0, randomUUID(), !!recentVideo, memories);
@@ -1082,7 +1091,13 @@ export class AiService {
     // A storyboard / collage / floor plan is read for its scenes, not used as the first frame
     const image = plan.usePicture === false ? undefined : picture;
     const toTry = this.videos.modelsToTry(plan, track.userTier, !!image);
-    const usage = { style: `${plan.aspectRatio} ${plan.seconds}s`, method: plan.method, candidates: toTry.map((m) => m.id), estCostUsd: toTry[0] ? toTry[0].usdPerSecond * plan.seconds : 0 };
+    const usage = {
+      style: `${plan.aspectRatio} ${plan.seconds}s`,
+      method: plan.method,
+      candidates: toTry.map((m) => m.id),
+      // At the length the model will actually make, with or without sound
+      estCostUsd: toTry[0] ? videoCostUsd(toTry[0], toTry[0].durations ? closestDuration(toTry[0], plan.seconds, maxVideoSeconds(track.userTier)) : plan.seconds, plan.audio) : 0,
+    };
 
     if (plan.blocked || plan.ask) {
       if (plan.blocked) this.tracker.recordVideo(track, { ...usage, reason: 'blocked by the planner', latencyMs: Date.now() - startedAt, status: 'rejected', errorKind: 'blocked', fallbackCount: 0 });
@@ -1095,7 +1110,7 @@ export class AiService {
     }
 
     const gif = !!prepared.video.options?.gif;
-    const label = videoProgressLabel(plan, !!image, gif);
+    let label = videoProgressLabel(plan, !!image, gif);
     yield { type: 'status', status: 'generating_video', label };
     // From here the job owns the counted clip: it gives it back if the clip fails
     started.kept = true;
@@ -1108,13 +1123,32 @@ export class AiService {
 
     const job = (async (): Promise<{ created?: PublicAttachment; reply: string }> => {
       try {
-        const video = await this.videos.generate(plan, track.userTier, image);
+        const video: Partial<IntelligentVideo> & GeneratedVideo = this.videoIntelligence
+          ? await this.videoIntelligence.generate({
+              plan,
+              tier: track.userTier,
+              image,
+              userText: prepared.userText,
+              requestId: track.requestId,
+              userId,
+              conversationId: prepared.conversationId,
+              messageId: prepared.conversationId ? prepared.replyId : undefined,
+              onRetry: () => (label = gif ? 'Improving your GIF (one more try)…' : 'Improving your video (one more try)…'),
+            })
+          : await this.videos.generate(plan, track.userTier, image);
+        const quality = video.quality;
+        const retryCount = video.retryCount ?? 0;
+        // Billing rule: a clip counts against the daily limit when it delivers the request. When the
+        // quality check (after any retry) still finds an important miss, the allowance is given back.
+        const missed = !!quality?.evaluated && quality.retryable.length > 0;
+        if (missed) await this.quota.releaseMedia(mediaKey).catch(() => undefined);
         const day = new Date().toISOString().slice(0, 10);
         let created: PublicAttachment;
         let reply = [
           plan.reply,
           plan.askedSeconds && video.seconds < plan.askedSeconds ? lengthNote(prepared.userText, plan.askedSeconds, video.seconds, maxVideoSeconds(track.userTier), plan.audio) : '',
           plan.note ?? '',
+          missed ? notCountedNote(prepared.userText) : '',
         ]
           .filter(Boolean)
           .join(' ');
@@ -1134,11 +1168,16 @@ export class AiService {
           ...usage,
           style: `${plan.aspectRatio} ${video.seconds}s`,
           finalModel: video.model.id,
-          reason: `${plan.aspectRatio} ${video.seconds}s${image ? ' from a picture' : ''}${plan.audio ? ' with sound' : ''} (${plan.method}): ${video.model.name}${video.failures?.length ? ` | failed first: ${video.failures.join('; ')}` : ''}`,
-          costUsd: video.costUsd,
+          reason:
+            `${plan.aspectRatio} ${video.seconds}s${image ? ' from a picture' : ''}${plan.audio ? ' with sound' : ''} (${plan.method}${plan.routingMode ? `, ${plan.routingMode} routing` : ''}): ${video.model.name}` +
+            `${plan.routeReason ? ` | ${plan.routeReason}` : ''}${video.failures?.length ? ` | failed first: ${video.failures.join('; ')}` : ''}${retryCount ? ' | retried once after the quality check' : ''}`,
+          // Every clip paid for in this request (a retry included)
+          costUsd: video.totalCostUsd ?? video.costUsd,
           latencyMs: video.latencyMs,
           status: 'success',
           fallbackCount: video.fallbackCount,
+          retryCount,
+          validation: quality?.evaluated ? `quality ${quality.passed ? 'pass' : 'fail'} ${quality.score}` : quality?.skipped ? `quality not checked: ${quality.skipped}`.slice(0, 120) : undefined,
         });
         if (pending) {
           await this.prisma.message.update({ where: { id: pending.id }, data: { content: reply, model: video.model.id } });

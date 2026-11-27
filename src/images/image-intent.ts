@@ -96,7 +96,11 @@ export function stripPlannerMeta(text: string): string {
 export function inUserLanguage(userText: string, reply: string, fallback: string): string {
   const clean = stripPlannerMeta(reply);
   if (!clean) return fallback;
-  return isHindiOrHinglish(userText) && !isHindiOrHinglish(clean) ? fallback : clean;
+  if (isHindiOrHinglish(userText)) return isHindiOrHinglish(clean) ? clean : fallback;
+  // An English request gets no Hindi / Hinglish reply ("Ye raha aapka jungle video" for an English
+  // request, 27 Nov 2026). Two Hinglish words at least, so a stray "ka" in a name doesn't count.
+  const hinglishWords = clean.match(new RegExp(HINGLISH_WORDS.source, 'gi'))?.length ?? 0;
+  return /[ऀ-ॿ]/.test(clean) || hinglishWords >= 2 ? fallback : clean;
 }
 
 // Words of a written-out image prompt: how it looks, is lit and is shot
