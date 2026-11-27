@@ -8,6 +8,7 @@ import type { Request, Response } from 'express';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard.js';
 import { AdminGuard } from '../auth/admin.js';
 import { AdminService } from './admin.service.js';
+import { VideoAnalyticsService } from '../videos/video-analytics.service.js';
 import { byteRange, INLINE_TYPES } from '../uploads/uploads.controller.js';
 
 export class OverviewQueryDto {
@@ -132,7 +133,16 @@ export class CreateRechargeDto {
 @Controller('admin')
 @UseGuards(JwtAuthGuard, AdminGuard)
 export class AdminController {
-  constructor(private readonly admin: AdminService) {}
+  constructor(
+    private readonly admin: AdminService,
+    private readonly videoAnalytics: VideoAnalyticsService,
+  ) {}
+
+  @ApiOperation({ summary: 'Video generation quality, retries, feedback and cost per successful video, per model (Admin only)' })
+  @Get('video-analytics')
+  async videoAnalyticsSummary(@Query() query: OverviewQueryDto) {
+    return await this.videoAnalytics.summary(query.days ?? 30);
+  }
 
   @ApiOperation({ summary: 'Get live OpenRouter wallet balance and API key status' })
   @Get('wallet')

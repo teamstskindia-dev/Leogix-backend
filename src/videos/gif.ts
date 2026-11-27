@@ -41,7 +41,7 @@ export function gifFilter(fps: number, side: number, colors: number): string {
   );
 }
 
-function run(binary: string, args: string[], timeoutMs: number): Promise<void> {
+export function run(binary: string, args: string[], timeoutMs: number): Promise<void> {
   return new Promise((resolve, reject) => {
     execFile(binary, args, { timeout: timeoutMs, windowsHide: true, maxBuffer: 4 * 1024 * 1024 }, (err, _out, stderr) =>
       err ? reject(new Error(`ffmpeg failed: ${String(stderr || err.message).trim().split('\n').slice(-2).join(' ').slice(0, 300)}`)) : resolve(),

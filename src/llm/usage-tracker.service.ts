@@ -27,6 +27,9 @@ export interface ImageUsage {
   status: 'success' | 'failed' | 'rejected';
   errorKind?: string;
   fallbackCount: number;
+  // Videos: automatic retries after the quality check, and its verdict ("quality pass 82")
+  retryCount?: number;
+  validation?: string;
 }
 
 export type TrackOutcome =
@@ -147,8 +150,8 @@ export class UsageTrackerService {
       actualCostUsd: r.costUsd ?? null,
       costSource: r.costUsd !== undefined ? 'provider' : null,
       latencyMs: r.latencyMs,
-      validation: null,
-      retryCount: 0,
+      validation: r.validation ?? null,
+      retryCount: r.retryCount ?? 0,
       fallbackCount: r.fallbackCount,
       status: r.status,
       errorKind: r.errorKind ?? null,
