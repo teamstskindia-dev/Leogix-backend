@@ -55,7 +55,9 @@ export function loadVideoIntelligenceConfig(env: Record<string, string | undefin
     evalTimeoutMs: num(env.VIDEO_EVAL_TIMEOUT_MS, 30_000, 5_000, 120_000),
     evalMinScore: num(env.VIDEO_EVAL_MIN_SCORE, 60, 0, 100),
     retryOnMotion: bool(env.VIDEO_RETRY_ON_MOTION, false),
-    maxAutoRetries: Math.round(num(env.VIDEO_MAX_AUTO_RETRIES, 1, 0, MAX_AUTO_RETRIES)),
+    // Off by default (owner's call, 28 Nov 2026): a retry doubled a 5 s clip to $0.30 and came out
+    // worse. The check still runs after delivery, for the analytics. VIDEO_MAX_AUTO_RETRIES=1 turns it on.
+    maxAutoRetries: Math.round(num(env.VIDEO_MAX_AUTO_RETRIES, 0, 0, MAX_AUTO_RETRIES)),
     maxRequestCostUsd: {
       guest: 0,
       // Defaults: room for a second cheap clip (e.g. two 5 s Grok clips, $0.30) but not two clips with sound
