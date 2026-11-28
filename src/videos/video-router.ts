@@ -125,10 +125,15 @@ export function parseRequirements(raw: unknown, text: string, audio: boolean): V
 export function requiredRatings(req: VideoRequirements, audio: boolean): Partial<Record<VideoNeed, number>> {
   const bar = req.complexity === 'detailed' ? 4 : 3;
   const needs: Partial<Record<VideoNeed, number>> = { adherence: bar };
-  if (req.style === 'realistic') needs.realism = bar;
+  // Real-looking people, animals and action need a strong realistic model even for a simple
+  // request (owner's call, 28 Nov 2026): Veo, not the cheapest all-rounder
+  if (req.style === 'realistic') {
+    needs.realism = 4;
+    needs.motion = 4;
+  }
   if (req.style === 'cinematic') {
     needs.cinematic = bar;
-    needs.realism = 3;
+    needs.realism = 4;
   }
   if (req.style === 'animation') needs.animation = 4;
   if (req.complexity === 'detailed' || req.mustShow.length >= 4) needs.detail = Math.max(needs.detail ?? 0, bar);
