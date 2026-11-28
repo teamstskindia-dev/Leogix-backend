@@ -62,20 +62,24 @@ describe('pricing and model settings', () => {
 });
 
 describe('routeVideo', () => {
-  it('a simple everyday clip goes to the cheapest suitable model', () => {
-    expect(route({ tier: 'free' }).ranked[0].id).toBe(VIDEO_MODELS.grokLite.id);
+  const stylised = req({ style: 'stylised', priorities: ['adherence'] });
+
+  it('a realistic clip goes to Veo even when simple (28 Nov: Grok looked unreal); a stylised one to the cheapest, Grok', () => {
+    expect(route({ tier: 'free' }).ranked[0].id).toBe(VIDEO_MODELS.veoLite.id);
+    expect(route({ tier: 'free', requirements: stylised }).ranked[0].id).toBe(VIDEO_MODELS.grokLite.id);
   });
 
-  it('sound goes to Grok (cheapest, makes sound), Veo is the next choice; models without sound only after them', () => {
-    const r = route({ tier: 'free', audio: true });
+  it('sound: realistic on Veo, stylised on Grok (it makes sound too); models without sound only after them', () => {
+    expect(route({ tier: 'free', audio: true }).ranked[0].id).toBe(VIDEO_MODELS.veoLite.id);
+    const r = route({ tier: 'free', audio: true, requirements: stylised });
     expect(r.ranked.slice(0, 2).map((m) => m.id)).toEqual([VIDEO_MODELS.grokLite.id, VIDEO_MODELS.veoLite.id]);
-    expect(route({ tier: 'free', audio: true, exclude: [VIDEO_MODELS.grokLite.id] }).ranked[0].id).toBe(VIDEO_MODELS.veoLite.id);
   });
 
-  it('a 10-second clip with sound can be made (Grok makes 1-15 s; Veo stops at 8)', () => {
-    const r = route({ tier: 'pro', audio: true, seconds: 10, exactLength: true });
+  it('10 seconds with sound: a stylised clip gets all 10 s on Grok; a realistic one stays on Veo (8 s at most)', () => {
+    const r = route({ tier: 'pro', audio: true, seconds: 10, exactLength: true, requirements: stylised });
     expect(r.ranked[0].id).toBe(VIDEO_MODELS.grokLite.id);
     expect(videoCostUsd(r.ranked[0], 10, true)).toBeCloseTo(0.3);
+    expect(route({ tier: 'pro', audio: true, seconds: 10, exactLength: true }).ranked[0].id).toBe(VIDEO_MODELS.veoLite.id);
   });
 
   it('animation goes to the animation model when the plan can afford it, and to the best fit otherwise', () => {
@@ -88,21 +92,19 @@ describe('routeVideo', () => {
 
   it('a detailed cinematic clip gets a strong model: the cheaper one when the length may vary, the exact length when it was written', () => {
     const detailed = req({ style: 'cinematic', complexity: 'detailed', priorities: ['cinematic'] });
-    // Grok meets the bar and is cheapest
-    expect(route({ requirements: detailed }).ranked[0].id).toBe(VIDEO_MODELS.grokLite.id);
-    // Without Grok (e.g. its clips keep failing): Veo when the length may vary, Seedance Mini for a written length
-    const noGrok = [VIDEO_MODELS.grokLite.id];
-    expect(route({ requirements: detailed, exclude: noGrok }).ranked[0].id).toBe(VIDEO_MODELS.veoLite.id);
-    expect(route({ requirements: detailed, exactLength: true, exclude: noGrok }).ranked[0].id).toBe(VIDEO_MODELS.seedanceMini.id);
-    // Never the 480p model for a detailed clip
-    expect(route({ requirements: detailed, exclude: noGrok }).ranked.slice(0, 2).map((m) => m.id)).not.toContain(VIDEO_MODELS.seedanceFast.id);
+    // Veo when the length may vary, Seedance Mini for a written length
+    expect(route({ requirements: detailed }).ranked[0].id).toBe(VIDEO_MODELS.veoLite.id);
+    expect(route({ requirements: detailed, exactLength: true }).ranked[0].id).toBe(VIDEO_MODELS.seedanceMini.id);
+    // Never the 480p model or the all-rounder for a detailed clip
+    expect(route({ requirements: detailed }).ranked.slice(0, 2).map((m) => m.id)).not.toContain(VIDEO_MODELS.seedanceFast.id);
+    expect(route({ requirements: detailed }).ranked.slice(0, 2).map((m) => m.id)).not.toContain(VIDEO_MODELS.grokLite.id);
   });
 
   it('a model whose checked clips keep failing is passed over (with enough samples)', () => {
     const stats = new Map([[VIDEO_MODELS.grokLite.id, { samples: 50, passRate: 0.3 }]]);
-    expect(route({ tier: 'free', stats }).ranked[0].id).not.toBe(VIDEO_MODELS.grokLite.id);
+    expect(route({ tier: 'free', stats, requirements: stylised }).ranked[0].id).not.toBe(VIDEO_MODELS.grokLite.id);
     const few = new Map([[VIDEO_MODELS.grokLite.id, { samples: 3, passRate: 0 }]]);
-    expect(route({ tier: 'free', stats: few }).ranked[0].id).toBe(VIDEO_MODELS.grokLite.id);
+    expect(route({ tier: 'free', stats: few, requirements: stylised }).ranked[0].id).toBe(VIDEO_MODELS.grokLite.id);
   });
 
   it('respects exclusions and a cost cap (used for retries)', () => {
@@ -221,7 +223,8 @@ describe('VideoIntelligenceService (check + one cost-limited retry)', () => {
   const basePlan: VideoPlan = { aspectRatio: '16:9', seconds: 5, audio: false, prompt: 'A red car on a beach.', reply: 'ok', blocked: false, method: 'llm', requirements: req(), routingMode: 'smart' };
 
   const make = (reports: VideoQualityReport[], over: Partial<VideoIntelligenceConfig> = {}) => {
-    const config = { ...loadVideoIntelligenceConfig({}), ...over };
+    // These tests are about the retry, which is off by default: turned on here
+    const config = { ...loadVideoIntelligenceConfig({ VIDEO_MAX_AUTO_RETRIES: '1' }), ...over };
     const videos = new VideoGenerationService({ isConfigured: () => false } as any, { apiKey: 'k', baseUrl: 'x', appName: 'a' }, loadRoutingConfig({}), config);
     const generate = vi.spyOn(videos, 'generate');
     const quality = { unavailable: () => undefined, evaluate: vi.fn(async () => reports.shift() ?? report()) };
@@ -230,6 +233,17 @@ describe('VideoIntelligenceService (check + one cost-limited retry)', () => {
     return { svc, generate, quality, analytics };
   };
   const run = (svc: VideoIntelligenceService, tier: 'free' | 'pro' = 'free', plan = basePlan) => svc.generate({ plan, tier, userText: 'red car', requestId: 'r', messageId: 'm1' });
+
+  it('by default there is no automatic retry: one paid clip, checked after delivery for the analytics', async () => {
+    const { svc, generate, quality } = make([miss('must_1')], { maxAutoRetries: loadVideoIntelligenceConfig({}).maxAutoRetries });
+    expect(loadVideoIntelligenceConfig({}).maxAutoRetries).toBe(0);
+    generate.mockResolvedValueOnce(clip());
+    const v = await run(svc);
+    expect(generate).toHaveBeenCalledTimes(1);
+    expect(v.retryCount).toBe(0);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(quality.evaluate).toHaveBeenCalledOnce();
+  });
 
   it('a clip that passes is delivered as is: one paid clip, one check', async () => {
     const { svc, generate, analytics } = make([report()]);

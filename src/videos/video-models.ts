@@ -76,14 +76,13 @@ export const VIDEO_MODELS = {
     durations: range(1, 15),
     aspectRatios: ['16:9', '9:16', '1:1'],
     seconds: 35,
-    // The default model (27 Nov 2026): it made most clips until 25 Nov, when the owner found the
-    // quality good, and the catalog lists generate_audio for it. Its sound and lip-sync are not
-    // measured yet: watch the analytics (thumbs, quality checks) and lower ratings.audio with
-    // VIDEO_MODEL_OVERRIDES if dialogue clips do worse than on Veo.
+    // Makes sound (the catalog lists generate_audio). Realism and action are weaker than Veo's
+    // (28 Nov 2026: a "mouse hits a six" clip looked unreal and the action was weak), so realistic
+    // clips go to Veo and Grok makes the cartoon / stylised ones and anything Veo can't afford.
     audio: true,
     audioParam: true,
     acceptsImage: true,
-    ratings: { realism: 4, motion: 4, cinematic: 4, animation: 3, detail: 4, adherence: 4, audio: 4 },
+    ratings: { realism: 3, motion: 3, cinematic: 3, animation: 3, detail: 4, adherence: 4, audio: 4 },
   },
   veoLite: {
     id: 'google/veo-3.1-lite',

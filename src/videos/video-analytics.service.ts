@@ -172,9 +172,15 @@ export class VideoAnalyticsService {
   private async feedbackFor(rows: Row[]): Promise<Map<string, string>> {
     const ids = [...new Set(rows.filter((r) => r.delivered && r.messageId).map((r) => r.messageId!))];
     const out = new Map<string, string>();
-    for (let i = 0; i < ids.length; i += 1000) {
-      const found = await this.prisma.messageFeedback.findMany({ where: { messageId: { in: ids.slice(i, i + 1000) } }, select: { messageId: true, rating: true } });
-      for (const f of found) out.set(f.messageId, f.rating);
+    try {
+      for (let i = 0; i < ids.length; i += 1000) {
+        const found = await this.prisma.messageFeedback.findMany({ where: { messageId: { in: ids.slice(i, i + 1000) } }, select: { messageId: true, rating: true } });
+        for (const f of found) out.set(f.messageId, f.rating);
+      }
+    } catch (err) {
+      // e.g. the message_feedback table is missing in the database (seen 28 Nov 2026): the
+      // analytics still work, without thumbs up / down
+      this.logger.warn(`Could not read message feedback: ${(err as Error).message.split('\n').pop()}`);
     }
     return out;
   }
