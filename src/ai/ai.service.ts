@@ -896,7 +896,18 @@ export class AiService {
     const promptText = text || 'Bring the attached picture to life';
 
     const prepared: PreparedVideo = {
-      video: { userId: user.id, image, options: { aspectRatio: dto.videoOptions?.aspectRatio, ...(request.gif ? { gif: true } : {}) }, context: request.context },
+      video: {
+        userId: user.id,
+        image,
+        options: {
+          aspectRatio: dto.videoOptions?.aspectRatio,
+          audio: dto.videoOptions?.audio,
+          style: dto.videoOptions?.style,
+          camera: dto.videoOptions?.camera,
+          ...(request.gif ? { gif: true } : {}),
+        },
+        context: request.context,
+      },
       track: { requestId, userId: user.id, conversationId: dto.conversationId, userTier },
       userText: promptText,
       replyId: randomUUID(),

@@ -192,6 +192,10 @@ export function routeVideo(input: RouteInput): RouteDecision {
   });
   const suitable = (x: (typeof info)[number]) => x.fit >= 1 - 1e-9 && x.soundOk && x.pictureOk && !x.failing;
   const byPrice = (a: (typeof info)[number], b: (typeof info)[number]) => {
+    if (requirements.style === 'realistic' || requirements.style === 'cinematic') {
+      const realismDiff = (b.m.ratings.realism ?? 0) - (a.m.ratings.realism ?? 0);
+      if (realismDiff !== 0) return realismDiff;
+    }
     const close = Math.abs(a.rate - b.rate) <= 0.05 * Math.max(a.rate, b.rate);
     if (!close) return a.rate - b.rate;
     if (a.fit !== b.fit) return b.fit - a.fit;
