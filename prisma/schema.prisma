@@ -53,6 +53,7 @@ model Conversation {
   updatedAt DateTime  @updatedAt
 
   @@index([userId, updatedAt])
+  @@index([title(ops: raw("gin_trgm_ops"))], type: Gin, map: "conversations_title_trgm_idx")
   @@index([projectId, updatedAt])
   @@map("conversations")
 }
@@ -151,6 +152,11 @@ model LlmRequestLog {
   fallbackCount            Int      @default(0)
   status                   String   // success | aborted | failed | rejected
   errorKind                String?
+  // The closest prompt type (pgvector), its similarity, and whether its models chose the answer
+  // (false: none of them was eligible, or nothing matched, and the task rules chose)
+  promptType               String?
+  promptTypeSimilarity     Float?
+  promptTypeRouted         Boolean  @default(false)
   createdAt                DateTime @default(now())
 
   @@index([createdAt])
@@ -240,9 +246,12 @@ model Message {
   attachments    Attachment[]
   // The user's thumbs up / down on this reply
   feedback       MessageFeedback?
+  videoJob       VideoJob?
   createdAt      DateTime     @default(now())
 
   @@index([conversationId, createdAt])
+  // Chat search (ILIKE on the text): trigram index, see migration 15_search_trgm
+  @@index([content(ops: raw("gin_trgm_ops"))], type: Gin, map: "messages_content_trgm_idx")
   @@map("messages")
 }
 
@@ -315,4 +324,71 @@ model Project {
 
   @@index([userId, updatedAt])
   @@map("projects")
+}
+
+// Text prompt types (casual, chain-of-thought, JSON, coding, formal...) and the five models that
+// answer each one best, with a percentage. Synced from src/llm/prompt-types/prompt-type-catalog.ts
+// on startup. The router embeds the user's prompt and finds the closest types with pgvector.
+model PromptType {
+  // The type's number in the catalog (1-54)
+  id             Int                          @id
+  family         String
+  name           String
+  description    String                       @db.Text
+  examples       String[]
+  // The type's name, description and examples as an embedding (pgvector, cosine distance)
+  embedding      Unsupported("vector(1536)")?
+  embeddingModel String?
+  // What was embedded, and the whole catalog entry: only changed types are rewritten / re-embedded
+  textHash       String
+  dataHash       String
+  models         PromptTypeModel[]
+  createdAt      DateTime                     @default(now())
+  updatedAt      DateTime                     @updatedAt
+
+  @@map("prompt_types")
+}
+
+model PromptTypeModel {
+  promptTypeId  Int
+  promptType    PromptType @relation(fields: [promptTypeId], references: [id], onDelete: Cascade)
+  // Exact OpenRouter model id (must be in the text model catalog)
+  modelId       String
+  rank          Int
+  // Percent: a type's five models add up to 100
+  weight        Int
+  // Model price in USD per 1M tokens: the live OpenRouter price when known, else the catalog's
+  inputPerMTok  Float
+  outputPerMTok Float
+  // live | stale | fallback
+  pricingSource String
+  createdAt     DateTime   @default(now())
+  updatedAt     DateTime   @updatedAt
+
+  @@id([promptTypeId, modelId])
+  @@index([modelId])
+  @@map("prompt_type_models")
+}
+
+// A video being made by the provider (one per reply). The provider's job id is kept, so a clip
+// still being made when the server restarts or crashes is picked up again and delivered (see
+// VideoRecoveryService) instead of being lost. The owning process touches heartbeatAt every minute.
+model VideoJob {
+  messageId      String   @id
+  userId         String
+  conversationId String
+  providerJobId  String?
+  modelId        String?
+  seconds        Int?
+  gif            Boolean  @default(false)
+  // The video prompt (the attachment's description) and what Leo says when it is delivered
+  prompt         String?  @db.Text
+  reply          String   @db.Text
+  status         String   @default("running") // running | done | failed
+  heartbeatAt    DateTime @default(now())
+  createdAt      DateTime @default(now())
+  message        Message  @relation(fields: [messageId], references: [id], onDelete: Cascade)
+
+  @@index([status, heartbeatAt])
+  @@map("video_jobs")
 }

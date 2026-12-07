@@ -84,6 +84,9 @@ export class UsageTrackerService {
       fallbackCount: result?.fallbackCount ?? ('fallbackCount' in outcome ? outcome.fallbackCount : 0),
       status: outcome.status,
       errorKind: 'errorKind' in outcome ? outcome.errorKind : null,
+      promptType: decision?.matchedPromptTypes?.types[0]?.name ?? null,
+      promptTypeSimilarity: decision?.matchedPromptTypes?.types[0]?.similarity ?? null,
+      promptTypeRouted: !!decision?.promptTypes,
     };
 
     // Structured log line (JSON) for log pipelines
@@ -93,6 +96,8 @@ export class UsageTrackerService {
         requestId: row.requestId,
         status: row.status,
         task: row.taskType,
+        promptType: row.promptType,
+        promptTypeRouted: row.promptTypeRouted,
         complexity: row.complexity,
         method: row.classificationMethod,
         selected: row.selectedModel,

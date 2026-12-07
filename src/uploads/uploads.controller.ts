@@ -72,6 +72,15 @@ export class UploadsController {
     return await this.attachments.library(req.user!.id, { before: query.before ? new Date(query.before) : undefined, kind: query.kind });
   }
 
+  // A signed storage link for one of the user's pictures / videos / PDFs ({ url: null } for other
+  // files, or when storage can't sign: then use :id/content). A page full of pictures asks for many.
+  @ApiOperation({ summary: 'Short-lived direct link to an attachment (pictures, videos, PDFs)' })
+  @Throttle({ short: { limit: 60, ttl: 1000 }, medium: { limit: 400, ttl: 10_000 }, long: { limit: 1500, ttl: 60_000 } })
+  @Get(':id/link')
+  async link(@Param('id', ParseUUIDPipe) id: string, @Query('download') download: string | undefined, @Req() req: AuthenticatedRequest) {
+    return { url: await this.attachments.signedLink(req.user!.id, id, download === '1') };
+  }
+
   // Reading the user's own files: a Library or a chat full of pictures and videos asks for many at
   // once (videos in several parts), far more than the default limit of 5 a second
   @ApiOperation({ summary: 'Stream or download attachment content by ID' })

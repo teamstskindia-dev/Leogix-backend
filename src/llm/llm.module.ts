@@ -13,6 +13,7 @@ import { CostOptimizerService } from './layers/cost-optimizer.service.js';
 import { LlmRouterService } from './llm-router.service.js';
 import { LlmGatewayService } from './llm-gateway.service.js';
 import { UsageTrackerService } from './usage-tracker.service.js';
+import { PromptTypeService } from './prompt-types/prompt-type.service.js';
 
 // ConfigModule has already loaded .env into process.env when these factories run
 const readEnv = (config: ConfigService) => new Proxy({}, { get: (_t, key: string) => config.get<string>(key) });
@@ -39,10 +40,21 @@ const readEnv = (config: ConfigService) => new Proxy({}, { get: (_t, key: string
     FamilySelectorService,
     VersionSelectorService,
     CostOptimizerService,
+    // Text prompt types in pgvector: synced on startup, matched per prompt by the router
+    PromptTypeService,
     LlmRouterService,
     LlmGatewayService,
     UsageTrackerService,
   ],
-  exports: [LlmRouterService, LlmGatewayService, UsageTrackerService, ModelRegistryService, OpenRouterClient, ROUTING_CONFIG, OPENROUTER_SETTINGS],
+  exports: [
+    LlmRouterService,
+    LlmGatewayService,
+    UsageTrackerService,
+    ModelRegistryService,
+    OpenRouterClient,
+    PromptTypeService,
+    ROUTING_CONFIG,
+    OPENROUTER_SETTINGS,
+  ],
 })
 export class LlmModule {}

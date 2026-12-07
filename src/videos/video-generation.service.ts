@@ -86,6 +86,19 @@ export interface GeneratedVideo {
   failures?: string[];
 }
 
+/** A job the provider accepted: what a restarted server needs to pick it up again. */
+export interface SubmittedVideoJob {
+  id: string;
+  modelId: string;
+  seconds: number;
+}
+
+/** One look at a provider job. */
+export type VideoJobState =
+  | { state: 'running'; status?: string }
+  | { state: 'failed'; reason: string }
+  | { state: 'done'; data: Buffer; mediaType: string; costUsd?: number };
+
 /** The video model refused the request for content reasons: another model won't help. */
 export class VideoBlockedError extends HttpException {
   constructor(
@@ -527,7 +540,13 @@ export class VideoGenerationService {
   }
 
   /** Makes the clip with the chosen model, trying one backup when a model fails. */
-  async generate(plan: VideoPlan, tier: UserTier, image?: string, onStatus?: (status: string) => void): Promise<GeneratedVideo> {
+  async generate(
+    plan: VideoPlan,
+    tier: UserTier,
+    image?: string,
+    onStatus?: (status: string) => void,
+    onSubmitted?: (job: SubmittedVideoJob) => void,
+  ): Promise<GeneratedVideo> {
     if (!this.isConfigured()) throw new ServiceUnavailableException('Video creation is not available right now.');
     const models = this.modelsToTry(plan, tier, !!image);
     const startedAt = Date.now();
@@ -538,7 +557,7 @@ export class VideoGenerationService {
       const model = models[i];
       const seconds = closestDuration(model, plan.seconds, maxVideoSeconds(tier));
       try {
-        const video = await this.callModel(model, plan, seconds, image, onStatus);
+        const video = await this.callModel(model, plan, seconds, image, onStatus, onSubmitted);
         return { ...video, model, seconds, latencyMs: Date.now() - startedAt, fallbackCount: i, ...(failures.length ? { failures } : {}) };
       } catch (err) {
         if (err instanceof VideoBlockedError) throw err;
@@ -585,7 +604,51 @@ export class VideoGenerationService {
     return { submit, job, message: String(job?.error?.message ?? job?.error ?? `HTTP ${submit.status}`) };
   }
 
-  private async callModel(model: VideoModel, plan: VideoPlan, seconds: number, image?: string, onStatus?: (status: string) => void) {
+  /**
+   * Polls a job once: still running, failed (with the provider's reason) or done (the clip is
+   * downloaded). Used while waiting, and by VideoRecoveryService for a job a restart left behind.
+   * A poll that doesn't get through counts as running (tried again later).
+   */
+  async checkJob(jobId: string, missingIsFailed = false): Promise<VideoJobState> {
+    const poll = await this.fetchImpl(`${this.settings.baseUrl}/videos/${encodeURIComponent(jobId)}`, {
+      headers: this.headers(),
+      signal: AbortSignal.timeout(30_000),
+    }).catch(() => undefined);
+    if (!poll?.ok) {
+      // The provider no longer knows the job (when resuming one): it will never finish
+      if (missingIsFailed && poll?.status === 404) return { state: 'failed', reason: 'job not found' };
+      return { state: 'running' };
+    }
+    const state: any = await poll.json().catch(() => ({}));
+    if (state.status === 'completed') {
+      const content = await this.fetchImpl(`${this.settings.baseUrl}/videos/${encodeURIComponent(jobId)}/content?index=0`, {
+        headers: this.headers(),
+        signal: AbortSignal.timeout(120_000),
+      });
+      if (!content.ok) throw new Error(`Video download failed (HTTP ${content.status})`);
+      const type = content.headers.get('content-type') ?? '';
+      const cost = Number(state.usage?.cost);
+      return {
+        state: 'done',
+        data: Buffer.from(await content.arrayBuffer()),
+        mediaType: /^video\/(mp4|webm|quicktime)$/.test(type) ? type : 'video/mp4',
+        costUsd: Number.isFinite(cost) ? cost : undefined,
+      };
+    }
+    if (['failed', 'cancelled', 'expired'].includes(state.status)) {
+      return { state: 'failed', reason: String(state.error?.message ?? state.error ?? state.status) };
+    }
+    return { state: 'running', status: typeof state.status === 'string' ? state.status : undefined };
+  }
+
+  private async callModel(
+    model: VideoModel,
+    plan: VideoPlan,
+    seconds: number,
+    image?: string,
+    onStatus?: (status: string) => void,
+    onSubmitted?: (job: SubmittedVideoJob) => void,
+  ) {
     // The prompt and optional fields as this model takes them (negative prompt, generate_audio)
     const adapted = adaptVideoRequest(model, plan.prompt, plan.audio, plan.requirements);
     const base = {
@@ -602,35 +665,23 @@ export class VideoGenerationService {
       ({ submit, job, message } = await this.submitJob({ ...base, prompt: adapted.promptWithoutOptional }));
     }
     if (!submit.ok || !job?.id) throw this.failure(model, submit.status, message);
+    try {
+      onSubmitted?.({ id: String(job.id), modelId: model.id, seconds });
+    } catch {
+      // Remembering the job is best effort; the clip is still made
+    }
 
     const deadline = Date.now() + JOB_TIMEOUT_MS;
     while (Date.now() < deadline) {
       await new Promise((r) => setTimeout(r, this.pollIntervalMs));
-      const poll = await this.fetchImpl(`${this.settings.baseUrl}/videos/${encodeURIComponent(job.id)}`, {
-        headers: this.headers(),
-        signal: AbortSignal.timeout(30_000),
-      }).catch(() => undefined);
-      // A failed poll is retried on the next round
-      if (!poll?.ok) continue;
-      const state: any = await poll.json().catch(() => ({}));
-      if (typeof state.status === 'string') onStatus?.(state.status);
-      if (state.status === 'completed') {
-        const content = await this.fetchImpl(`${this.settings.baseUrl}/videos/${encodeURIComponent(job.id)}/content?index=0`, {
-          headers: this.headers(),
-          signal: AbortSignal.timeout(120_000),
-        });
-        if (!content.ok) throw new Error(`Video download failed (HTTP ${content.status})`);
-        const type = content.headers.get('content-type') ?? '';
-        const cost = Number(state.usage?.cost);
-        return {
-          data: Buffer.from(await content.arrayBuffer()),
-          mediaType: /^video\/(mp4|webm|quicktime)$/.test(type) ? type : 'video/mp4',
-          costUsd: Number.isFinite(cost) ? cost : undefined,
-        };
+      const result = await this.checkJob(String(job.id));
+      if (result.state === 'running') {
+        if (result.status) onStatus?.(result.status);
+        continue;
       }
-      if (['failed', 'cancelled', 'expired'].includes(state.status)) {
-        throw this.failure(model, 200, String(state.error?.message ?? state.error ?? state.status));
-      }
+      onStatus?.(result.state === 'done' ? 'completed' : 'failed');
+      if (result.state === 'failed') throw this.failure(model, 200, result.reason);
+      return { data: result.data, mediaType: result.mediaType, costUsd: result.costUsd };
     }
     throw new Error(`Video job ${job.id} took longer than ${JOB_TIMEOUT_MS / 60_000} minutes`);
   }

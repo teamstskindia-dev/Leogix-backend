@@ -57,6 +57,8 @@ const IMAGE_TYPES: Record<string, string> = { 'image/jpeg': 'jpg', 'image/png': 
 // Videos Leo makes (never uploaded by users)
 const VIDEO_TYPES: Record<string, string> = { 'video/mp4': 'mp4', 'video/webm': 'webm', 'video/quicktime': 'mov' };
 const LEGACY_OFFICE: Record<string, string> = { doc: 'docx', xls: 'xlsx', ppt: 'pptx' };
+// Files the browser may load from a signed storage link (shown in the page, never run as a page)
+const SIGNABLE_TYPES = new Set([...Object.keys(IMAGE_TYPES), ...Object.keys(VIDEO_TYPES), 'application/pdf']);
 
 /** The file really is what it claims to be (magic bytes), so a renamed file can't slip through. */
 function looksLike(kind: 'jpg' | 'png' | 'webp' | 'gif' | 'pdf', b: Buffer) {
@@ -360,6 +362,24 @@ export class AttachmentsService {
     }
   }
 
+  /**
+   * A short-lived link to one of the user's pictures, videos or PDFs, so the browser loads it
+   * straight from storage (with byte ranges for video) instead of through this server's memory.
+   * Null for other files: documents are always sent through the backend as plain-text downloads.
+   */
+  async signedLink(userId: string, id: string, download = false): Promise<string | null> {
+    const row = await this.prisma.attachment.findFirst({ where: { id, userId }, select: { storagePath: true, mimeType: true, name: true } });
+    if (!row) throw new NotFoundException('File not found');
+    if (!SIGNABLE_TYPES.has(row.mimeType) || !this.storage.isConfigured()) return null;
+    try {
+      return await this.storage.signedUrl(row.storagePath, download ? row.name : undefined);
+    } catch (err) {
+      // The caller falls back to sending the bytes itself
+      this.logger.warn(`Could not sign ${row.storagePath}: ${(err as Error).message}`);
+      return null;
+    }
+  }
+
   /** Allows an admin to read any attachment by id. */
   async contentForAdmin(id: string): Promise<{ row: Attachment; data: Buffer }> {
     const row = await this.prisma.attachment.findFirst({ where: { id } });
@@ -380,6 +400,7 @@ export class AttachmentsService {
     if (row.messageId) throw new BadRequestException('This file was already sent and stays with its message.');
     await this.prisma.attachment.delete({ where: { id } });
     this.videoCache.delete(row.storagePath);
+    this.storage.forget(row.storagePath);
     await this.storage.remove(row.storagePath);
     return { success: true };
   }

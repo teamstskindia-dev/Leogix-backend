@@ -110,6 +110,21 @@ export class OpenRouterClient {
     return this.client;
   }
 
+  /** Embeddings (OpenRouter's /embeddings), one vector per input, in the order given. */
+  async embed(params: { requestId: string; model: string; input: string[]; timeoutMs: number }): Promise<number[][]> {
+    if (!params.input.length) return [];
+    const res = await this.getClient().embeddings.create(
+      // Floats as-is: without this the SDK asks for base64, which not every provider returns
+      { model: params.model, input: params.input, encoding_format: 'float' },
+      { timeout: params.timeoutMs, headers: { 'X-Request-Id': params.requestId } },
+    );
+    const data = [...(res.data ?? [])].sort((a, b) => a.index - b.index);
+    if (data.length !== params.input.length) {
+      throw new OpenRouterError('server', `Expected ${params.input.length} embeddings, got ${data.length}`);
+    }
+    return data.map((d) => d.embedding as number[]);
+  }
+
   private buildBody(params: ChatParams, stream: boolean) {
     const plugins: Record<string, unknown>[] = [];
     if (params.autoRouter) {
@@ -273,6 +288,10 @@ export class OpenRouterClient {
     } catch (err) {
       throw OpenRouterClient.toError(err, params.signal);
     }
+    // The SDK ends an aborted stream quietly instead of throwing (openai 6.x). Without this, a
+    // stall cut by the gateway's watchdog (or the user's Stop) looked like a finished, empty
+    // answer: "Model returned an empty response", and the stalled model was picked again (Dec 2026)
+    if (params.signal?.aborted) throw new OpenRouterError('aborted', 'Request aborted');
     yield { type: 'done', finishReason, servedModel, usage };
   }
 }

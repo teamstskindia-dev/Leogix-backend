@@ -54,7 +54,22 @@ async function bootstrap() {
     allowedHeaders: ['Content-Type', 'Authorization'],
   });
 
-  // Swagger OpenAPI Documentation
+  if (isProduction && !process.env.ADMIN_EMAILS) {
+    logger.warn('ADMIN_EMAILS is not set: no email is an admin (only accounts with role "admin" in the database)');
+  }
+
+  // Swagger OpenAPI documentation: not public in production (it maps every endpoint for an
+  // attacker) unless SWAGGER_ENABLED=true
+  if (!isProduction || process.env.SWAGGER_ENABLED === 'true') setupSwagger(app);
+
+  app.enableShutdownHooks();
+  const port = process.env.PORT ?? 8080;
+  await app.listen(port);
+  logger.log(`Ask Leo backend is running on port ${port}`);
+  printStartupBanner({ port, environment: process.env.NODE_ENV ?? 'development' });
+}
+
+function setupSwagger(app: NestExpressApplication) {
   const swaggerConfig = new DocumentBuilder()
     .setTitle('Ask Leo API - Leogix Backend')
     .setDescription(
@@ -89,11 +104,5 @@ async function bootstrap() {
     },
     customSiteTitle: 'Ask Leo API Documentation',
   });
-
-  app.enableShutdownHooks();
-  const port = process.env.PORT ?? 8080;
-  await app.listen(port);
-  logger.log(`Ask Leo backend is running on port ${port}`);
-  printStartupBanner({ port, environment: process.env.NODE_ENV ?? 'development' });
 }
 void bootstrap();

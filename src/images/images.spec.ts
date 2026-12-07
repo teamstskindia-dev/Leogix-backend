@@ -1,5 +1,5 @@
 import { blockedImageReply, ImageBlockedError, ImageGenerationService, mediaPlannerModel } from './image-generation.service.js';
-import { guessAspectRatio, guessImageStyle, isImageEditRequest, isImageRequest } from './image-intent.js';
+import { asksForCode, guessAspectRatio, guessImageStyle, isImageEditRequest, isImageRequest } from './image-intent.js';
 import { affordableImageModels, closestAspect, findImageModel, imageBudgetUsd, IMAGE_MODELS, IMAGE_MODELS_BY_STYLE, IMAGE_STYLES, pickImageModels } from './image-models.js';
 import { imageProgressLabel } from '../ai/ai.service.js';
 import { loadRoutingConfig } from '../llm/config/routing.config.js';
@@ -288,5 +288,28 @@ describe('ImageGenerationService.intent after a video', () => {
 
   it('with no picture and no video, "edit" is a new picture as before', async () => {
     expect(await answering('edit').intent('make it darker', '', false, 'r')).toBe('create');
+  });
+});
+
+describe('asksForCode', () => {
+  it.each([
+    'mujhe ek php ka page bana ke do with modern design and layout',
+    'create a landing page with a hero banner and modern design',
+    'html css se ek portfolio website bana do',
+    'react me login form with modern UI banao',
+    'build me a dashboard layout in tailwind',
+    'ek todo app bana do javascript me',
+  ])('is code, never a picture: %s', (text) => {
+    expect(asksForCode(text)).toBe(true);
+    expect(isImageRequest(text)).toBe(false);
+  });
+
+  it.each([
+    'mere website ka logo bana do',
+    'create an image of a modern office',
+    'is landing page ka mockup image bana do',
+    'app icon design karo',
+  ])('a picture named outright is still a picture: %s', (text) => {
+    expect(asksForCode(text)).toBe(false);
   });
 });

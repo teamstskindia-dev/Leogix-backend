@@ -6,6 +6,7 @@ import {
   ServiceUnavailableException,
   BadRequestException,
   Logger,
+  Optional,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { JwtService } from '@nestjs/jwt';
@@ -19,6 +20,7 @@ import { AuthTokenService } from './auth-token.service.js';
 import { MailService, actionEmail, codeEmail } from '../mail/mail.service.js';
 import { getJwtSecret } from './jwt-secret.js';
 import { effectiveRole } from './admin.js';
+import { StorageService } from '../uploads/storage.service.js';
 
 // Sign-up email codes
 const SIGNUP_CODE_TTL_MS = 10 * 60 * 1000; // 10 minutes
@@ -86,6 +88,8 @@ export class AuthService {
     private readonly config: ConfigService,
     private readonly tokens: AuthTokenService,
     private readonly mail: MailService,
+    // Deleting the account also deletes the user's files from storage
+    @Optional() private readonly storage?: StorageService,
   ) {}
 
   private toSession(user: SessionUser) {
@@ -456,10 +460,22 @@ export class AuthService {
     if (confirmation !== 'DELETE') {
       throw new BadRequestException('Type DELETE to confirm account deletion');
     }
+    // Every file the user uploaded or Leo made for them: deleted from storage once the account is gone
+    const files = await this.prisma.attachment.findMany({ where: { userId }, select: { storagePath: true } });
     await this.prisma.$transaction([
       this.prisma.llmRequestLog.updateMany({ where: { userId }, data: { userId: null, conversationId: null } }),
+      // Video logs keep their cost / quality numbers, but nothing that points to the person or what they asked for
+      this.prisma.videoGenerationLog.updateMany({
+        where: { userId },
+        data: { userId: null, conversationId: null, messageId: null, prompt: null },
+      }),
       this.prisma.user.delete({ where: { id: userId } }),
     ]);
+    if (files.length && this.storage) {
+      const paths = files.map((f) => f.storagePath);
+      paths.forEach((p) => this.storage!.forget(p));
+      void this.storage.removeMany(paths);
+    }
     return { ok: true };
   }
 }

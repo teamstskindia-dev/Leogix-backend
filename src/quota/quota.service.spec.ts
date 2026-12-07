@@ -183,4 +183,24 @@ describe('voice typing and prompt improvements (useHelper)', () => {
     // Another guest (another IP) still has theirs
     await expect(service.useHelper({ tier: 'guest', ip: '198.51.100.1' }, 'voice')).resolves.toBeUndefined();
   });
+
+  it('never lets messages sent at the same moment go over the daily limit', async () => {
+    const { service, counters } = makeService({ QUOTA_FREE_DAILY_MESSAGES: '3' });
+    const free = { tier: 'free' as const, userId: 'u1' };
+    // All five pass the read-only check first, as parallel requests would
+    await Promise.all(Array.from({ length: 5 }, () => service.check(free)));
+    const results = await Promise.allSettled(Array.from({ length: 5 }, () => service.consume(free)));
+    expect(results.filter((r) => r.status === 'fulfilled')).toHaveLength(3);
+    const rejected = results.find((r) => r.status === 'rejected') as PromiseRejectedResult;
+    expect(rejected.reason).toBeInstanceOf(QuotaExceededException);
+    expect(counters.get('user:u1:2026-10-10')).toBe(3);
+  });
+
+  it('gives back a lost video to the day it was counted on', async () => {
+    const { service, counters } = makeService();
+    await service.reserveMedia({ tier: 'free', userId: 'u1' }, 'video');
+    service.now = () => new Date('2026-10-11T10:00:00Z'); // the next day
+    await service.releaseMedia(service.mediaKeyFor('u1', 'video', new Date('2026-10-10T10:00:00Z')));
+    expect(counters.get('video:user:u1:2026-10-10')).toBe(0);
+  });
 });

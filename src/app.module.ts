@@ -1,7 +1,9 @@
-import { Module } from '@nestjs/common';
-import { ConfigModule } from '@nestjs/config';
+import { Logger, Module } from '@nestjs/common';
+import { ConfigModule, ConfigService } from '@nestjs/config';
 import { ThrottlerModule } from '@nestjs/throttler';
 import { UserThrottlerGuard } from './user-throttler.guard.js';
+import { RedisThrottlerStorage } from './redis-throttler.storage.js';
+import { MaintenanceModule } from './maintenance/maintenance.module.js';
 import { APP_GUARD } from '@nestjs/core';
 import { AppController } from './app.controller.js';
 import { AppService } from './app.service.js';
@@ -23,23 +25,25 @@ import { ProjectsModule } from './projects/projects.module.js';
       isGlobal: true,
       envFilePath: '.env',
     }),
-    ThrottlerModule.forRoot([
-      {
-        name: 'short',
-        ttl: 1000,
-        limit: 5,
+    ThrottlerModule.forRootAsync({
+      inject: [ConfigService],
+      useFactory: (config: ConfigService) => {
+        // REDIS_URL: limits shared by every instance and kept across restarts. Without it they are
+        // kept in this process only (fine for one instance; with several, each counts separately).
+        const redisUrl = config.get<string>('REDIS_URL');
+        if (!redisUrl && config.get<string>('NODE_ENV') === 'production') {
+          new Logger('Throttler').warn('REDIS_URL is not set: rate limits are per instance and reset on every restart');
+        }
+        return {
+          throttlers: [
+            { name: 'short', ttl: 1000, limit: 5 },
+            { name: 'medium', ttl: 10000, limit: 30 },
+            { name: 'long', ttl: 60000, limit: 100 },
+          ],
+          ...(redisUrl ? { storage: new RedisThrottlerStorage(redisUrl) } : {}),
+        };
       },
-      {
-        name: 'medium',
-        ttl: 10000,
-        limit: 30,
-      },
-      {
-        name: 'long',
-        ttl: 60000,
-        limit: 100,
-      },
-    ]),
+    }),
     PrismaModule,
     AuthModule,
     LlmModule,
@@ -51,6 +55,7 @@ import { ProjectsModule } from './projects/projects.module.js';
     ChatModule,
     AdminModule,
     ProjectsModule,
+    MaintenanceModule,
   ],
   controllers: [AppController],
   providers: [

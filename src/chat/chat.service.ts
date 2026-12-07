@@ -1,5 +1,6 @@
-import { BadRequestException, Injectable, Logger, NotFoundException } from '@nestjs/common';
+import { BadRequestException, Injectable, Logger, NotFoundException, Optional } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service.js';
+import { StorageService } from '../uploads/storage.service.js';
 import { DEFAULT_MODEL } from '../ai/models.js';
 import { CreateConversationDto, type FeedbackRating, UpdateConversationDto } from './dto/conversation.dto.js';
 
@@ -10,6 +11,9 @@ const MESSAGE_SEARCH_LIMIT = 400;
 const PUBLIC_CONVERSATION = { id: true, title: true, pinnedAt: true, projectId: true, createdAt: true, updatedAt: true } as const;
 // A video reply still without its clip after this long was lost (e.g. a server restart)
 const VIDEO_PENDING_MS = 10 * 60_000;
+// Messages per page when a chat is opened (older ones load on request)
+const MESSAGE_PAGE = 100;
+const MAX_MESSAGE_PAGE = 200;
 
 /** A short plain-text excerpt of a message around the first matched word. */
 export function snippetAround(content: string, words: string[], before = 40, after = 90) {
@@ -30,7 +34,10 @@ export function snippetAround(content: string, words: string[], before = 40, aft
 @Injectable()
 export class ChatService {
   private readonly logger = new Logger(ChatService.name);
-  constructor(private readonly prisma: PrismaService) { }
+  constructor(
+    private readonly prisma: PrismaService,
+    @Optional() private readonly storage?: StorageService,
+  ) {}
   async getAllConversations(userId: string) {
     return await this.prisma.conversation.findMany({
       where: { userId },
@@ -119,13 +126,21 @@ export class ChatService {
       .map(({ id, title, updatedAt, best }) => ({ id, title, updatedAt, snippet: best ? snippetAround(best.content, words) : '' }));
   }
 
-  async getConversation(id: string, userId: string) {
+  /**
+   * A chat with its latest messages (MESSAGE_PAGE by default). `before` (a message id from an
+   * earlier page) returns the messages before it; `hasMore` says whether older ones remain.
+   */
+  async getConversation(id: string, userId: string, opts: { before?: string; limit?: number } = {}) {
+    const limit = Math.min(Math.max(opts.limit ?? MESSAGE_PAGE, 1), MAX_MESSAGE_PAGE);
     const conversation = await this.prisma.conversation.findFirst({
       where: { id, userId },
       select: {
         ...PUBLIC_CONVERSATION,
         messages: {
-          orderBy: { createdAt: 'asc' },
+          // Newest first (one extra to know whether older ones remain), shown oldest first below
+          orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+          take: limit + 1,
+          ...(opts.before ? { cursor: { id: opts.before }, skip: 1 } : {}),
           select: {
             id: true,
             role: true,
@@ -143,13 +158,17 @@ export class ChatService {
       throw new NotFoundException('Conversation not found');
     }
 
+    const hasMore = conversation.messages.length > limit;
+    const page = conversation.messages.slice(0, limit).reverse();
+
     // The model stays server-side; the page only learns that a video is still being made, so it
     // can show progress and pick the clip up when it is ready
     const now = Date.now();
-    const ratings = await this.feedbackFor(conversation.messages.map((m) => m.id));
+    const ratings = await this.feedbackFor(page.map((m) => m.id));
     return {
       ...conversation,
-      messages: conversation.messages.map(({ model, ...m }) => ({
+      hasMore,
+      messages: page.map(({ model, ...m }) => ({
         ...m,
         ...(model === 'video' && !m.attachments.length && now - m.createdAt.getTime() < VIDEO_PENDING_MS ? { videoPending: true } : {}),
         ...(ratings.has(m.id) ? { feedback: ratings.get(m.id) } : {}),
@@ -230,11 +249,22 @@ export class ChatService {
   }
 
   async deleteConversation(id: string, userId: string) {
+    // The chat's files (uploads and what Leo made) are deleted with it: the database rows go by
+    // cascade, the files in storage are removed here. Project files belong to no message and stay.
+    const files = await this.prisma.attachment.findMany({
+      where: { userId, message: { conversationId: id } },
+      select: { storagePath: true },
+    });
     const result = await this.prisma.conversation.deleteMany({
       where: { id, userId },
     });
     if (result.count === 0) {
       throw new NotFoundException('Conversation not found');
+    }
+    if (files.length && this.storage) {
+      const paths = files.map((f) => f.storagePath);
+      paths.forEach((p) => this.storage!.forget(p));
+      void this.storage.removeMany(paths);
     }
     return { id, deleted: true };
   }

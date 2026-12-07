@@ -15,6 +15,9 @@ services:
       - -c
       - DATABASE_URL="$${DIRECT_URL:-$$DATABASE_URL}" node_modules/.bin/prisma migrate deploy && exec node dist/main.js
     restart: unless-stopped
+    # On a restart the API stops taking new videos and gives the ones being made up to 4 minutes
+    # (SHUTDOWN_VIDEO_WAIT_MS) to finish; Docker must wait longer than that before killing it
+    stop_grace_period: 5m
     # Loopback only: reachable from this server, not from the internet
     ports:
       - "${API_PUBLISH:-127.0.0.1:8080}:8080"
@@ -29,7 +32,8 @@ services:
   watchtower:
     image: containrrr/watchtower
     restart: unless-stopped
-    command: ["--scope", "leogix", "--interval", "300", "--cleanup"]
+    # --stop-timeout: Watchtower's own default is 10s, which would cut off videos being made
+    command: ["--scope", "leogix", "--interval", "300", "--cleanup", "--stop-timeout", "300s"]
     environment:
       # Docker 29+ rejects the older API version this client asks for by default
       DOCKER_API_VERSION: "1.44"

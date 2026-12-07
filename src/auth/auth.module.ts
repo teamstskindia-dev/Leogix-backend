@@ -7,9 +7,12 @@ import { AuthController } from './auth.controller.js';
 import { JwtStrategy } from './jwt.strategy.js';
 import { getJwtSecret } from './jwt-secret.js';
 import { AuthTokenService } from './auth-token.service.js';
+import { UploadsModule } from '../uploads/uploads.module.js';
 
 @Module({
   imports: [
+    // Storage: deleting an account deletes the user's files
+    UploadsModule,
     PassportModule.register({ defaultStrategy: 'jwt' }),
     JwtModule.registerAsync({
       imports: [ConfigModule],
