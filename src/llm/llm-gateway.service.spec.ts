@@ -122,9 +122,34 @@ describe('LlmGatewayService.complete', () => {
     const { gateway, decision, messages, client, config } = await setup();
     client.complete.mockRejectedValue(new OpenRouterError('server', '500', 500));
     await expect(gateway.complete(decision, messages)).rejects.toBeInstanceOf(GenerationError);
-    const maxCalls = (1 + config.maxRetriesSameModel) * (1 + Math.min(config.maxFallbacks, decision.fallbacks.length));
+    const planned = [decision.selected, ...decision.fallbacks.slice(0, config.maxFallbacks)].map((c) => c.model.id);
+    // The last-resort model is one more, unless it was already in the plan
+    const models = planned.length + (planned.includes(config.lastResortModel) ? 0 : 1);
+    const maxCalls = (1 + config.maxRetriesSameModel) * models;
     expect(client.complete).toHaveBeenCalledTimes(maxCalls);
-    expect(maxCalls).toBeLessThanOrEqual(4);
+    expect(maxCalls).toBeLessThanOrEqual(6);
+  });
+
+  it('when every planned model fails before answering, a last-resort model answers (no "couldn\'t answer")', async () => {
+    const { gateway, decision, messages, client, config } = await setup();
+    const planned = [decision.selected, ...decision.fallbacks.slice(0, config.maxFallbacks)];
+    expect(planned.map((c) => c.model.id)).not.toContain(config.lastResortModel);
+    const empty = async function* () {
+      yield { type: 'done' as const, finishReason: 'stop', servedModel: 'x', usage: {} };
+    };
+    // An empty answer is not retried on the same model: one call per planned model
+    for (let i = 0; i < planned.length; i++) client.stream.mockReturnValueOnce(empty());
+    client.stream.mockReturnValueOnce(streamOf('saved by the last resort'));
+    const events = await collect(gateway.stream(decision, messages));
+    expect(events.at(-1).result).toMatchObject({ content: 'saved by the last resort' });
+    expect(client.stream.mock.calls.at(-1)![0].model).toBe(config.lastResortModel);
+  });
+
+  it('the last resort can be switched off', async () => {
+    const { gateway, decision, messages, client } = await setup(undefined, { ROUTER_LAST_RESORT_MODEL: '' });
+    client.complete.mockRejectedValue(new OpenRouterError('server', '500', 500));
+    await expect(gateway.complete(decision, messages)).rejects.toBeInstanceOf(GenerationError);
+    expect(client.complete.mock.calls.map((c: any[]) => c[0].model)).not.toContain('google/gemini-2.5-flash-lite');
   });
 
   it('stops immediately on auth/billing errors', async () => {
@@ -300,6 +325,43 @@ describe('LlmGatewayService thinking + stall handling', () => {
     const events = await collect(gateway.stream(decision, messages, { signal: user.signal }));
     expect(events.at(-1).result.aborted).toBe(true);
     expect(client.stream).toHaveBeenCalledTimes(1);
+  });
+
+  // Sends its first token only after `ms` (a model thinking silently), then answers
+  function slowStart(ms: number) {
+    return (params: { signal?: AbortSignal }) =>
+      (async function* () {
+        await new Promise((resolve, reject) => {
+          const t = setTimeout(resolve, ms);
+          params.signal?.addEventListener('abort', () => {
+            clearTimeout(t);
+            reject(Object.assign(new Error('aborted'), { name: 'AbortError' }));
+          });
+        });
+        yield { type: 'delta' as const, content: 'x = 42' };
+        yield { type: 'done' as const, finishReason: 'stop', servedModel: 'x', usage: { inputTokens: 10, outputTokens: 5 } };
+      })();
+  }
+
+  it('gives a model that thinks first longer for its first token (maths answers were cut off at 25 s, Dec 2026)', async () => {
+    const { gateway, decision, messages, client, config } = await setup();
+    (config as any).streamIdleTimeoutMs = 30;
+    (config as any).reasoningFirstTokenTimeoutMs = 500;
+    const thinking = { ...decision, selected: { ...decision.selected, model: { ...decision.selected.model, reasoning: true } }, reasoningEffort: 'high' as const };
+    client.stream.mockImplementationOnce(slowStart(120));
+    const events = await collect(gateway.stream(thinking, messages));
+    expect(client.stream).toHaveBeenCalledTimes(1);
+    expect(events.at(-1).result).toMatchObject({ content: 'x = 42', fallbackCount: 0 });
+  });
+
+  it('a model that does not think keeps the short wait', async () => {
+    const { gateway, decision, messages, client, config } = await setup();
+    (config as any).streamIdleTimeoutMs = 30;
+    (config as any).reasoningFirstTokenTimeoutMs = 500;
+    const plain = { ...decision, selected: { ...decision.selected, model: { ...decision.selected.model, reasoning: false } } };
+    client.stream.mockImplementationOnce(slowStart(120)).mockReturnValueOnce(streamOf('backup answer'));
+    const events = await collect(gateway.stream(plain, messages));
+    expect(events.at(-1).result).toMatchObject({ content: 'backup answer', fallbackCount: 1 });
   });
 });
 

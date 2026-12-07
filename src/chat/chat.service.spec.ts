@@ -16,6 +16,7 @@ function makePrisma() {
       deleteMany: vi.fn(),
     },
     message: { findMany: vi.fn().mockResolvedValue([]) },
+    attachment: { findMany: vi.fn().mockResolvedValue([]) },
   };
 }
 
@@ -75,6 +76,34 @@ describe('ChatService ownership', () => {
     prisma.conversation.deleteMany.mockResolvedValue({ count: 0 });
     await expect(service.deleteConversation(CONV_ID, OTHER)).rejects.toBeInstanceOf(NotFoundException);
     expect(prisma.conversation.deleteMany.mock.calls[0][0].where).toEqual({ id: CONV_ID, userId: OTHER });
+  });
+
+  it("deletes the chat's files from storage with it, never another user's", async () => {
+    const storage = { removeMany: vi.fn().mockResolvedValue(undefined), forget: vi.fn() };
+    service = new ChatService(prisma as any, storage as any);
+    prisma.attachment.findMany.mockResolvedValue([{ storagePath: `${OWNER}/generated/v.mp4` }]);
+    prisma.conversation.deleteMany.mockResolvedValue({ count: 1 });
+    await service.deleteConversation(CONV_ID, OWNER);
+    expect(prisma.attachment.findMany.mock.calls[0][0].where).toEqual({ userId: OWNER, message: { conversationId: CONV_ID } });
+    expect(storage.removeMany).toHaveBeenCalledWith([`${OWNER}/generated/v.mp4`]);
+
+    // Not the owner: nothing is removed from storage
+    storage.removeMany.mockClear();
+    prisma.conversation.deleteMany.mockResolvedValue({ count: 0 });
+    await expect(service.deleteConversation(CONV_ID, OTHER)).rejects.toBeInstanceOf(NotFoundException);
+    expect(storage.removeMany).not.toHaveBeenCalled();
+  });
+
+  it('opens a chat with its latest page of messages, oldest first, and says whether older ones remain', async () => {
+    const createdAt = new Date();
+    const msg = (id: string) => ({ id, role: 'user', content: id, createdAt, model: null, attachments: [] });
+    // Newest first, one more than the page asked for
+    prisma.conversation.findFirst.mockResolvedValue({ id: CONV_ID, messages: [msg('m3'), msg('m2'), msg('m1')] });
+    const chat = await service.getConversation(CONV_ID, OWNER, { limit: 2, before: '11111111-1111-4111-8111-111111111111' });
+    const args = prisma.conversation.findFirst.mock.calls[0][0];
+    expect(args.select.messages).toMatchObject({ take: 3, cursor: { id: '11111111-1111-4111-8111-111111111111' }, skip: 1 });
+    expect(chat.messages.map((m) => m.id)).toEqual(['m2', 'm3']);
+    expect(chat.hasMore).toBe(true);
   });
 });
 
@@ -213,9 +242,10 @@ describe('ChatService feedback', () => {
     const createdAt = new Date();
     prisma.conversation.findFirst.mockResolvedValue({
       id: CONV_ID,
+      // The database returns the newest first; the chat shows them oldest first
       messages: [
-        { id: MSG_ID, role: 'assistant', content: 'hi', createdAt, model: 'x', attachments: [] },
         { id: 'other', role: 'assistant', content: 'yo', createdAt, model: 'x', attachments: [] },
+        { id: MSG_ID, role: 'assistant', content: 'hi', createdAt, model: 'x', attachments: [] },
       ],
     });
     prisma.messageFeedback.findMany.mockResolvedValue([{ messageId: MSG_ID, rating: 'up' }]);

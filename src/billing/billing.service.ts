@@ -169,6 +169,7 @@ export class BillingService {
     }
 
     const event = JSON.parse(rawBody.toString('utf8'));
+    if (event?.event === 'refund.processed') return await this.handleRefund(event);
     if (event?.event !== 'payment.captured' && event?.event !== 'order.paid') {
       return { ok: true, ignored: event?.event };
     }
@@ -183,6 +184,40 @@ export class BillingService {
     }
     await this.activate(entity.order_id, entity.id);
     return { ok: true };
+  }
+
+  /**
+   * Razorpay "refund.processed" (Dashboard → Webhooks): a fully refunded payment takes back the
+   * Pro days it granted (Pro ends now if none are left). Partial refunds keep the plan.
+   */
+  private async handleRefund(event: any) {
+    const payment = event?.payload?.payment?.entity;
+    if (!payment?.order_id) return { ok: true, ignored: 'no payment entity' };
+    const row = await this.prisma.payment.findUnique({ where: { orderId: payment.order_id } });
+    if (!row) return { ok: true, ignored: 'unknown order' };
+    const refunded = Number(payment.amount_refunded ?? event?.payload?.refund?.entity?.amount ?? 0);
+    if (refunded < row.amount) {
+      this.logger.warn(`Partial refund (${refunded}/${row.amount}) for order ${row.orderId}: plan kept`);
+      return { ok: true, ignored: 'partial refund' };
+    }
+    return await this.revoke(row.orderId);
+  }
+
+  /** Marks a paid order refunded and removes the Pro days it granted. Only the first call changes anything. */
+  async revoke(orderId: string) {
+    return await this.prisma.$transaction(async (tx) => {
+      const { count } = await tx.payment.updateMany({ where: { orderId, status: 'paid' }, data: { status: 'refunded' } });
+      const payment = await tx.payment.findUnique({ where: { orderId } });
+      if (!count || !payment?.userId) return { ok: true, revoked: false };
+      const user = await tx.user.findUnique({ where: { id: payment.userId }, select: { plan: true, planExpiresAt: true } });
+      if (!user || user.plan !== 'pro' || !user.planExpiresAt) return { ok: true, revoked: false };
+      const now = this.now();
+      const left = new Date(user.planExpiresAt.getTime() - payment.periodDays * 24 * 60 * 60 * 1000);
+      const data = left > now ? { planExpiresAt: left } : { plan: 'free', planExpiresAt: null };
+      await tx.user.update({ where: { id: payment.userId }, data });
+      this.logger.log(`Refund for order ${orderId}: Pro ${left > now ? `now ends ${left.toISOString()}` : 'ended'} for user ${payment.userId}`);
+      return { ok: true, revoked: true };
+    });
   }
 
   /**

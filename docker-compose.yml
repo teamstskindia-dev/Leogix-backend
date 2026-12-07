@@ -20,7 +20,8 @@ x-app: &app
 
 services:
   db:
-    image: postgres:17-alpine
+    # Postgres 17 with the pgvector extension (prompt type matching)
+    image: pgvector/pgvector:pg17
     restart: unless-stopped
     environment:
       POSTGRES_USER: leogix

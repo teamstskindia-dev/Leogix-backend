@@ -55,3 +55,17 @@ export class SearchConversationsDto {
   @Max(3650)
   days?: number;
 }
+
+// Opening a chat: its latest messages, or the page before an already shown message
+export class ConversationPageDto {
+  @IsOptional()
+  @IsUUID()
+  before?: string;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  @Max(200)
+  limit?: number;
+}

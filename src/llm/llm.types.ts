@@ -177,6 +177,36 @@ export interface RoutingDecision {
   webSearchOnDemand?: boolean;
   // Same id for every message of a chat: OpenRouter keeps the chat on the same model and server
   sessionId?: string;
+  // Set when the model was chosen from the matched prompt types (not the family rules)
+  promptTypes?: PromptTypeMatch;
+  // The closest prompt types (pgvector), also when the family rules chose the model (none of the
+  // types' models was eligible): recorded in the request log
+  matchedPromptTypes?: PromptTypeMatch;
+}
+
+// ---------- Prompt types (pgvector) ----------
+
+export interface MatchedPromptType {
+  id: number;
+  family: string;
+  name: string;
+  // Cosine similarity to the prompt (0..1)
+  similarity: number;
+}
+
+export interface PromptTypeModelScore {
+  modelId: string;
+  // The matched types' percentages for this model, weighted by how close each type is (0..100)
+  percent: number;
+  // Price stored with the type (USD per 1M tokens)
+  inputPerMTok: number;
+  outputPerMTok: number;
+}
+
+export interface PromptTypeMatch {
+  types: MatchedPromptType[];
+  // Best first
+  models: PromptTypeModelScore[];
 }
 
 export interface RouteRequest {
@@ -188,6 +218,9 @@ export interface RouteRequest {
   pinnedModelId?: string;
   // Uploaded images in the request: only vision-capable models qualify
   requiresVision?: boolean;
+  // Whether the latest message itself carries the files (false: they were sent earlier in the chat).
+  // Only files sent now make the image / document prompt type lead the routing.
+  filesInLatestMessage?: boolean;
   // Tokens the text of `messages` doesn't show (images, PDFs), for context and cost estimates
   extraInputTokens?: number;
   // The chat this message belongs to (or the request for guests)
@@ -196,7 +229,7 @@ export interface RouteRequest {
 
 // ---------- Execution / tracking ----------
 
-export type ValidationOutcome = 'passed' | 'empty' | 'invalid_json' | 'truncated' | 'missing_code' | 'skipped';
+export type ValidationOutcome = 'passed' | 'empty' | 'invalid_json' | 'truncated' | 'missing_code' | 'repetitive' | 'skipped';
 
 export interface UsageRecord {
   inputTokens?: number;

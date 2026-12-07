@@ -28,6 +28,10 @@ function makePrisma(existingOwner: string = OWNER.id, title = 'New Chat', summar
       upsert: vi.fn().mockResolvedValue({ id: CONV_ID, userId: existingOwner, title, summary }),
       update: vi.fn().mockResolvedValue({}),
     },
+    videoJob: {
+      create: vi.fn().mockResolvedValue({}),
+      updateMany: vi.fn().mockResolvedValue({ count: 1 }),
+    },
     message: {
       create: vi.fn().mockResolvedValue({}),
     },
@@ -327,6 +331,28 @@ describe('AiService.generateChat', () => {
     expect(events.find((e) => e.type === 'sources')?.sources).toEqual([{ title: 'BBC', url: 'https://bbc.com/x' }]);
   });
 
+  // Dec 2026: only typing dots for 10-30 seconds looked stuck; Leo now says what it is doing
+  it('says what it is working on, and that it is still working after a fallback', async () => {
+    const { service, gateway } = makeService(undefined, async () => ({
+      ...fakeDecision,
+      classification: { taskType: 'coding', complexity: 'low' },
+      showThinking: false,
+    }));
+    gateway.stream.mockImplementation(async function* () {
+      yield { type: 'model', candidate: fakeDecision.selected };
+      yield { type: 'model', candidate: fakeDecision.selected };
+      yield { type: 'delta', content: 'Here is the page.' };
+      yield { type: 'done', result: { content: 'Here is the page.', candidate: fakeDecision.selected, usage: {}, aborted: false } };
+    });
+    const prepared = await service.prepareChat({ prompt: 'php ka page bana do' });
+    const events: any[] = [];
+    for await (const ev of service.streamChat(prepared)) events.push(ev);
+    const statuses = events.filter((e) => e.type === 'status');
+    expect(statuses[0]).toEqual({ type: 'status', status: 'working', label: 'Writing the code' });
+    expect(statuses[1]).toEqual({ type: 'status', status: 'working', label: 'Still working on it' });
+    expect(statuses).toHaveLength(2);
+  });
+
   it('answers without searching once the daily searches are used up', async () => {
     const { service, quota } = makeService();
     quota.canSearch.mockResolvedValue(false);
@@ -418,7 +444,7 @@ describe('AiService.generateChat', () => {
     const prepared = await service.prepareChat({ prompt: 'hello' });
     const events = [];
     for await (const ev of service.streamChat(prepared)) events.push(ev);
-    expect(events[0]).toEqual({ type: 'meta', attempt: 1, notice: undefined });
+    expect(events.find((e: any) => e.type === 'meta')).toEqual({ type: 'meta', attempt: 1, notice: undefined });
     expect(JSON.stringify(events)).not.toMatch(/gpt-oss|GPT-OSS/);
   });
 });
@@ -686,6 +712,26 @@ describe('AiService video creation', () => {
     expect(prisma.message.update).toHaveBeenCalledWith(expect.objectContaining({ where: { id: 'reply-1' }, data: expect.objectContaining({ content: "Here's your video!" }) }));
     expect(attachments.linkToMessage).toHaveBeenCalledWith(OWNER.id, ['vid-1'], 'reply-1');
     expect(tracker.recordVideo.mock.calls[0][1]).toMatchObject({ status: 'success', costUsd: 0.15 });
+    // Remembered for a restart, and marked done once delivered
+    expect(prisma.videoJob.create).toHaveBeenCalledWith({ data: expect.objectContaining({ messageId: 'reply-1', userId: OWNER.id, conversationId: CONV_ID, gif: false }) });
+    expect(prisma.videoJob.updateMany).toHaveBeenCalledWith({ where: { messageId: 'reply-1', status: 'running' }, data: { status: 'done' } });
+  });
+
+  it('the provider job id is saved as soon as the provider accepts it, so a restart can resume it', async () => {
+    const prisma = withPlaceholder();
+    const { service, attachments, videos } = makeService(prisma);
+    attachments.createGenerated.mockResolvedValue({ id: 'vid-1', name: 'leo-video.mp4', kind: 'video', mimeType: 'video/mp4', size: 10 });
+    const original = videos.generate.getMockImplementation();
+    videos.generate.mockImplementationOnce(async (...args: any[]) => {
+      args[4]?.({ id: 'job-42', modelId: 'google/veo-3.1-lite', seconds: 8 });
+      return original!(...(args as []));
+    });
+    const prepared = await service.prepare(ask('ek reel bana do jisme baarish mein chai ka cup ho'), OWNER as any);
+    await collect(service.streamVideo(prepared as any));
+    expect(prisma.videoJob.updateMany).toHaveBeenCalledWith({
+      where: { messageId: 'reply-1', status: 'running' },
+      data: expect.objectContaining({ providerJobId: 'job-42', modelId: 'google/veo-3.1-lite', seconds: 8 }),
+    });
   });
 
   it('a clip whose quality check still finds an important miss is not counted against the daily limit, and says so', async () => {
@@ -1063,5 +1109,192 @@ describe('speed: lookups that do not depend on each other run at once', () => {
     await pending;
     // Loaded once and reused for the answer, not asked for again
     expect(userMemory.list).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('AiService: a Sudoku photo', () => {
+  const FILE_ID = '1c2d3e4f-5a6b-4c7d-8e9f-0a1b2c3d4e5f';
+  const ROWS = ['53..7....', '6..195...', '.98....6.', '8...6...3', '4..8.3..1', '7...2...6', '.6....28.', '...419..5', '....8..79'];
+  const withPhoto = (content: string) => ({ messages: [{ role: 'user' as const, content, attachmentIds: [FILE_ID] }], conversationId: CONV_ID });
+
+  function setup(reply = JSON.stringify({ rows: ROWS })) {
+    const { service, attachments, router } = makeService(makePrisma(OWNER.id));
+    attachments.findOwned.mockResolvedValue(new Map([[FILE_ID, { id: FILE_ID, name: 'sudoku.jpeg', kind: 'image' }]]));
+    attachments.buildModelInput.mockResolvedValue({ messages: [], routerMessages: [], requiresVision: true, extraInputTokens: 800 });
+    attachments.imageDataUrls.mockResolvedValue(['data:image/jpeg;base64,SUDOKU']);
+    // The vision model is mocked: no real call
+    const client = (service as any).client;
+    client.isConfigured = () => true;
+    client.complete.mockResolvedValue({ content: reply });
+    return { service, client, router };
+  }
+
+  it('reads the grid from the photo and gives the model the verified solution', async () => {
+    const { service, client } = setup();
+    const prepared = await service.prepareChat(withPhoto('solve this sudoku and tell how u solve this step by step'), OWNER as any);
+    const read = client.complete.mock.calls.find((c: any[]) => String(c[0].requestId).endsWith(':sudoku-picture'))[0];
+    expect(read.messages[1].content[1]).toEqual({ type: 'image_url', image_url: { url: 'data:image/jpeg;base64,SUDOKU' } });
+    const system = prepared.messages[0].content as string;
+    expect(system).toContain('read from the picture');
+    expect(system).toContain('5 3 4 | 6 7 8 | 9 1 2');
+  });
+
+  it('leaves other photos alone', async () => {
+    const { service, client } = setup();
+    const prepared = await service.prepareChat(withPhoto('what is in this photo?'), OWNER as any);
+    expect(client.complete.mock.calls.some((c: any[]) => String(c[0].requestId).endsWith(':sudoku-picture'))).toBe(false);
+    expect(prepared.messages[0].content).not.toContain('Sudoku check');
+  });
+
+  it('answers normally when the photo cannot be read', async () => {
+    const { service } = setup('{"rows": []}');
+    const prepared = await service.prepareChat(withPhoto('solve this sudoku'), OWNER as any);
+    expect(prepared.messages[0].content).not.toContain('Sudoku check');
+  });
+
+  // Real chat, Dec 2026: the one vision model stalled on the photo, the read timed out and the
+  // answer was the well-known example grid. Two models read at once; the first whole grid wins.
+  it('reads the photo with the second model when the first one stalls', async () => {
+    const { service, client } = setup();
+    client.complete.mockImplementation(async (p: any) => {
+      if (p.model === 'anthropic/claude-haiku-5.5') throw new Error('Request timed out');
+      return { content: JSON.stringify({ rows: ROWS }) };
+    });
+    const prepared = await service.prepareChat(withPhoto('solve this'), OWNER as any);
+    const models = client.complete.mock.calls.map((c: any[]) => c[0]).filter((p: any) => p.requestId.endsWith(':sudoku-picture'));
+    expect(models.map((p: any) => p.model)).toEqual(['anthropic/claude-haiku-5.5', 'google/gemini-2.5-flash-lite']);
+    // Haiku copies digits without thinking (thinking made it slow enough to time out)
+    expect(models[0].reasoningEffort).toBe('none');
+    expect(models[1].reasoningEffort).toBeUndefined();
+    expect(prepared.messages[0].content).toContain('5 3 4 | 6 7 8 | 9 1 2');
+  });
+
+  // Real chat, Dec 2026: the fast model put four lone digits one column right ("column 6 has two
+  // 8s"), its read came back first and won, and the user was told the puzzle can't be solved
+  const PHOTO = ['....7....', '..14287..', '..7...6..', '....3....', '.3.....1.', '79.....84', '....4....', '....8....', '826159473'];
+  const MISREAD = ['.....7...', '..14287..', '..7...6..', '.....3...', '.3.....1.', '79.....84', '.....4...', '.....8...', '826159473'];
+  const later = (ms: number, rows: string[]) => new Promise((r) => setTimeout(() => r({ content: JSON.stringify({ rows }) }), ms));
+
+  it('uses the read that can be solved, not the misread that came back first', async () => {
+    const { service, client } = setup();
+    client.complete.mockImplementation((p: any) =>
+      p.requestId.endsWith(':sudoku-picture') ? (p.model === 'google/gemini-2.5-flash-lite' ? later(1, MISREAD) : later(20, PHOTO)) : later(0, []),
+    );
+    const prepared = await service.prepareChat(withPhoto('solve this sudoku and tell me step by step how u solved'), OWNER as any);
+    const system = systemText(prepared);
+    expect(system).not.toContain("can't be solved");
+    expect(system).toContain('. . . | . 7 . | . . .');
+    expect(readCalls(client)).toHaveLength(2);
+  });
+
+  it('re-reads with a stronger model when every read breaks the rules', async () => {
+    const { service, client } = setup();
+    client.complete.mockImplementation((p: any) =>
+      !p.requestId.endsWith(':sudoku-picture') ? later(0, []) : p.model === 'anthropic/claude-sonnet-5.5' ? later(1, PHOTO) : later(1, MISREAD),
+    );
+    const prepared = await service.prepareChat(withPhoto('solve this sudoku'), OWNER as any);
+    const recheck = readCalls(client).map((c: any[]) => c[0]).find((p: any) => p.model === 'anthropic/claude-sonnet-5.5');
+    expect(recheck.messages[0].content).toContain('column 6 has two 8s');
+    expect(systemText(prepared)).not.toContain("can't be solved");
+    expect(systemText(prepared)).toContain('. . . | . 7 . | . . .');
+  });
+
+  it('shows the misread grid in a code block and asks to check it when the re-read is wrong too', async () => {
+    const { service, client } = setup();
+    client.complete.mockImplementation((p: any) => (p.requestId.endsWith(':sudoku-picture') ? later(1, MISREAD) : later(0, [])));
+    const prepared = await service.prepareChat(withPhoto('solve this sudoku'), OWNER as any);
+    const system = systemText(prepared);
+    expect(system).toContain("can't be solved as written: column 6 has two 8s");
+    expect(system).toContain('```\n. . . | . . 7 | . . .');
+    // The two quick reads and one re-check, no more
+    expect(readCalls(client)).toHaveLength(3);
+  });
+
+  it('does not wait for the slower model once a read has exactly one solution', async () => {
+    const { service, client } = setup();
+    client.complete.mockImplementation((p: any) =>
+      !p.requestId.endsWith(':sudoku-picture') ? later(0, []) : p.model === 'google/gemini-2.5-flash-lite' ? later(1, ROWS) : new Promise(() => {}),
+    );
+    const prepared = await service.prepareChat(withPhoto('solve this'), OWNER as any);
+    expect(systemText(prepared)).toContain('5 3 4 | 6 7 8 | 9 1 2');
+  });
+
+  it('still forbids a made-up grid when no model can read the photo', async () => {
+    const { service, client } = setup();
+    client.complete.mockRejectedValue(new Error('Request timed out'));
+    const prepared = await service.prepareChat(withPhoto('solve this'), OWNER as any);
+    const system = prepared.messages[0].content as string;
+    expect(system).toContain('could not read it automatically');
+    expect(system).toContain('Never give a well-known example Sudoku');
+    expect(prepared.decision.webSearchOnDemand).toBeFalsy();
+  });
+
+  it('adds nothing when the photo is not a Sudoku', async () => {
+    const { service } = setup('{"rows": []}');
+    const prepared = await service.prepareChat(withPhoto('solve this'), OWNER as any);
+    expect(prepared.messages[0].content).not.toContain('Sudoku check');
+    expect(prepared.messages[0].content).not.toContain('could not read it automatically');
+  });
+
+  const readCalls = (client: any) => client.complete.mock.calls.filter((c: any[]) => String(c[0].requestId).endsWith(':sudoku-picture'));
+  const systemText = (prepared: any) => prepared.messages.filter((m: any) => m.role === 'system').map((m: any) => m.content).join('\n');
+
+  // Real chat, Dec 2026: "solve this" + a Sudoku photo was answered with a made-up grid
+  it('reads a photo sent with just "solve this"', async () => {
+    const { service, client } = setup();
+    const prepared = await service.prepareChat(withPhoto('solve this'), OWNER as any);
+    expect(readCalls(client).length).toBeGreaterThan(0);
+    expect(systemText(prepared)).toContain('5 3 4 | 6 7 8 | 9 1 2');
+  });
+
+  // Real chat, Dec 2026: a Sudoku photo sent alone got web results about "image summarizer tools"
+  it('reads a photo sent without text, and does not search the web for it', async () => {
+    const { service, client } = setup();
+    const prepared = await service.prepareChat(withPhoto(''), OWNER as any);
+    expect(readCalls(client).length).toBeGreaterThan(0);
+    expect(prepared.decision.webSearch).toBeFalsy();
+    expect(prepared.decision.webSearchOnDemand).toBeFalsy();
+  });
+
+  // Real chat, Dec 2026: "ok give me final solve sudoku" got "please upload the image" though it was sent earlier
+  it('reads the photo sent earlier when a follow-up asks to solve the Sudoku', async () => {
+    const { service, client, router } = setup();
+    const prepared = await service.prepareChat(
+      {
+        messages: [
+          { role: 'user', content: 'solve this', attachmentIds: [FILE_ID] },
+          { role: 'assistant', content: 'Here is the solved Sudoku puzzle: …' },
+          { role: 'user', content: 'you mean solved by u sudoku is not correct' },
+          { role: 'assistant', content: 'Yes, my earlier grid was wrong.' },
+          { role: 'user', content: 'ok give me final solve sudoku' },
+        ],
+        conversationId: CONV_ID,
+      } as any,
+      OWNER as any,
+    );
+    expect(readCalls(client).length).toBeGreaterThan(0);
+    const system = systemText(prepared);
+    expect(system).toContain('5 3 4 | 6 7 8 | 9 1 2');
+    expect(system).toContain('never ask the user to upload it again');
+    expect(prepared.decision.webSearchOnDemand).toBeFalsy();
+    // The photo was sent earlier: it does not make this an "Image + text" question
+    expect((router.route.mock.calls as any[])[0][0].filesInLatestMessage).toBe(false);
+  });
+
+  it('does not re-read an earlier photo for an unrelated follow-up', async () => {
+    const { service, client } = setup();
+    const prepared = await service.prepareChat(
+      {
+        messages: [
+          { role: 'user', content: 'solve this sudoku', attachmentIds: [FILE_ID] },
+          { role: 'assistant', content: 'Here is the solved Sudoku puzzle: …' },
+          { role: 'user', content: 'ok tell what is the capital of france' },
+        ],
+        conversationId: CONV_ID,
+      } as any,
+      OWNER as any,
+    );
+    expect(readCalls(client)).toHaveLength(0);
+    expect(systemText(prepared)).not.toContain('Sudoku check');
   });
 });

@@ -18,7 +18,8 @@ function makeService(env: Record<string, string> = {}, dbUser: { plan: string; p
       findUnique: vi.fn(async ({ where }: any) => payments.get(where.orderId) ?? null),
       updateMany: vi.fn(async ({ where, data }: any) => {
         const p = payments.get(where.orderId);
-        if (!p || p.status === 'paid') return { count: 0 };
+        // { status: 'paid' } (refund) or { status: { not: 'paid' } } (activation)
+        if (!p || (where.status === 'paid' ? p.status !== 'paid' : p.status === 'paid')) return { count: 0 };
         Object.assign(p, data);
         return { count: 1 };
       }),
@@ -143,6 +144,53 @@ describe('BillingService', () => {
       const raw = body(100);
       await expect(service.handleWebhook(raw, sig(raw))).resolves.toMatchObject({ ignored: 'amount mismatch' });
       expect(users.get('u1').plan).toBe('free');
+    });
+
+    const refund = (amountRefunded: number) =>
+      Buffer.from(
+        JSON.stringify({
+          event: 'refund.processed',
+          payload: {
+            refund: { entity: { id: 'rfnd_1', payment_id: 'pay_9', amount: amountRefunded } },
+            payment: { entity: { id: 'pay_9', order_id: 'order_ABC', amount: 49900, amount_refunded: amountRefunded, currency: 'INR' } },
+          },
+        }),
+      );
+
+    it('takes Pro back after a full refund, only once', async () => {
+      const { service, users, payments } = makeService();
+      await service.createOrder(user);
+      const paid = body();
+      await service.handleWebhook(paid, sig(paid));
+      expect(users.get('u1').plan).toBe('pro');
+
+      const raw = refund(49900);
+      await expect(service.handleWebhook(raw, sig(raw))).resolves.toMatchObject({ revoked: true });
+      expect(users.get('u1')).toMatchObject({ plan: 'free', planExpiresAt: null });
+      expect(payments.get('order_ABC').status).toBe('refunded');
+      // Razorpay retries webhooks: a repeat changes nothing
+      await expect(service.handleWebhook(raw, sig(raw))).resolves.toMatchObject({ revoked: false });
+    });
+
+    it('a refund of one renewal keeps the rest of the stacked Pro time', async () => {
+      const { service, users } = makeService({}, { plan: 'pro', planExpiresAt: new Date(NOW.getTime() + 10 * DAY) });
+      await service.createOrder(user);
+      const paid = body();
+      await service.handleWebhook(paid, sig(paid));
+      expect(users.get('u1').planExpiresAt).toEqual(new Date(NOW.getTime() + 40 * DAY));
+      const raw = refund(49900);
+      await service.handleWebhook(raw, sig(raw));
+      expect(users.get('u1')).toMatchObject({ plan: 'pro', planExpiresAt: new Date(NOW.getTime() + 10 * DAY) });
+    });
+
+    it('keeps the plan after a partial refund', async () => {
+      const { service, users } = makeService();
+      await service.createOrder(user);
+      const paid = body();
+      await service.handleWebhook(paid, sig(paid));
+      const raw = refund(10000);
+      await expect(service.handleWebhook(raw, sig(raw))).resolves.toMatchObject({ ignored: 'partial refund' });
+      expect(users.get('u1').plan).toBe('pro');
     });
   });
 });

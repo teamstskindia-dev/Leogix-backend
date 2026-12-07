@@ -12,6 +12,8 @@ const WORTH_REMEMBERING = new RegExp(
     String.raw`\b(remember|don'?t forget|keep in mind|note that|from now on|going forward|always|never|forget (that|it|this|what)|stop calling)\b`,
     String.raw`\b(call me|address me|my name is|my name'?s|i am an? |i'?m an? |i work|i study|i live|i'?m from|i prefer|i like|i love|i hate|i don'?t like|my (wife|husband|son|daughter|kids?|mom|dad|partner|birthday|company|team|startup|project|job|boss|goal)s?)\b`,
     String.raw`\b(yaad rakh|yaad rakhna|yaad rakho|bhool jao|bhool ja|mat bhoolna|aage se|hamesha|kabhi mat|mujhe .{0,25}\b(bulao|bulana|bolo|bolna|kaho|kehna)|mera naam|meri (company|beti|wife|biwi|job)|mera (beta|project|business|birthday|kaam)|main .{0,30}\b(hoon|hu|karta|karti|padhta|padhti))\b`,
+    // "this side Amit", "Amit here, from Pune", "mujhe short answers pasand hain"
+    String.raw`\b(this side|myself)\b|^\s*[a-z][a-z.'-]{1,29}\s+here\b|\bpasand\b`,
     'याद रख|मेरा नाम|मुझे .{0,20}(बुलाओ|बुलाना|कहो)|भूल जाओ',
   ].join('|'),
   'i',
@@ -84,13 +86,16 @@ export class UserMemoryService {
   ) {}
 
   /**
-   * People introduce themselves in endless ways ("this side Amit", "Amit here", "main Amit"), so every
-   * real message is checked (one tiny background call). Only bare greetings and one-word replies are
-   * skipped, unless they clearly ask to remember something.
+   * Whether a message is worth one background model call to update the memory.
+   * MEMORY_LEARN_MODE=explicit (default): only messages that look like a fact or preference about
+   * the user (name, "call me", "remember", "I work…", "mera naam…"), so ordinary questions cost no
+   * extra call. MEMORY_LEARN_MODE=all: every real message (only greetings and one-word replies are
+   * skipped); catches more ways of saying things, at one extra call per message.
    */
-  static isWorthChecking(text: string) {
+  static isWorthChecking(text: string, mode = process.env.MEMORY_LEARN_MODE) {
     const t = text.trim();
     if (WORTH_REMEMBERING.test(t)) return true;
+    if (mode !== 'all') return false;
     const words = t.split(/\s+/).filter(Boolean).length;
     if (words < 3) return false;
     return !/^(hi+|hello+|hey+|ok(ay)?|thanks?|thank you|good (morning|night|evening)|bye)[\s!.?]*$/i.test(t);

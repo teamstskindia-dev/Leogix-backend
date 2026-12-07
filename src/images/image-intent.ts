@@ -124,10 +124,30 @@ export function looksLikeImagePrompt(text: string): boolean {
   return terms >= 3 && t.split('\n').filter((l) => l.trim()).length <= 3;
 }
 
+// Something built with code: a language, a framework, or a page / site / app to be built
+const CODE_LANGUAGE =
+  /\b(?:php|html5?|css3?|javascript|js|typescript|ts|jsx|tsx|react(?:\.?js)?|next\.?js|vue(?:\.?js)?|angular|svelte|node(?:\.?js)?|express|laravel|django|flask|python|java|kotlin|swift|flutter|dart|c\+\+|c#|golang|rust|ruby|rails|sql|mysql|bootstrap|tailwind|jquery|wordpress|shopify liquid|json|xml|yaml|api|backend|frontend|front-end|full-?stack)(?![\w+#])/i;
+const CODE_THING =
+  /\b(?:code|coding|program|script|function|class|component|website|web ?site|web ?page|webpage|web app|webapp|landing page|home ?page|login page|signup page|sign-?up page|contact page|about page|page|pages|site|portfolio site|app|application|dashboard|admin panel|form|template|layout|navbar|nav bar|footer|header section|hero section|ui|ux|frontend|backend|plugin|extension|bot|chatbot|api|endpoint|database|schema|query|algorithm|calculator|todo|to-do|crud|game)\b/i;
+// A picture named outright: "website ka logo bana do", "landing page ka mockup image", "app icon image"
+const EXPLICIT_PICTURE =
+  /\b(?:image|images|picture|pictures|pic|pics|photo|photos|photograph|logo|logos|icon|poster|wallpaper|thumbnail|illustration|drawing|painting|sketch|artwork|sticker|avatar|tasveer|tasvir|photu|foto|png|jpe?g)\b|(?:तस्वीर|फोटो|इमेज|चित्र|लोगो|पोस्टर)/i;
+
+/**
+ * The user wants something built with code ("mujhe ek php ka page bana ke do with modern design
+ * and layout", "create a landing page with a hero banner", "react login form banao"): a text answer
+ * with the code, never a picture or video, unless they name a picture outright ("website ka logo").
+ */
+export function asksForCode(text: string): boolean {
+  const t = text.trim();
+  if (EXPLICIT_PICTURE.test(t)) return false;
+  return CODE_LANGUAGE.test(t) || CODE_THING.test(t);
+}
+
 /** The user asks Leo to create a picture ("make an image of…", "logo banao", "draw a dragon"). */
 export function isImageRequest(text: string): boolean {
   const t = text.trim();
-  if (t.length < 4 || NOT_A_CREATE_REQUEST.test(t) || asksIfLeoCan(t)) return false;
+  if (t.length < 4 || NOT_A_CREATE_REQUEST.test(t) || asksIfLeoCan(t) || asksForCode(t)) return false;
   return CREATE_REQUEST.some((r) => r.test(t)) || looksLikeImagePrompt(t);
 }
 

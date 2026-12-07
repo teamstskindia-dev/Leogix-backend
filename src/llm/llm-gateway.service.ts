@@ -5,6 +5,8 @@ import { hasFileParts, OpenRouterClient, OpenRouterError, type ChatMessageParam,
 import { ModelRegistryService } from './model-registry.service.js';
 import { CostOptimizerService } from './layers/cost-optimizer.service.js';
 import { validateResponse } from './response-validator.js';
+import { cutRepetition, RepetitionGuard } from './repetition-guard.js';
+import { estimateTokens } from './layers/prompt-classifier.service.js';
 import { samplingParams } from './sampling.js';
 import type { CandidateModel, RoutingDecision, UsageRecord, ValidationOutcome, WebSource } from './llm.types.js';
 
@@ -42,6 +44,9 @@ export class GenerationError extends Error {
 }
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+/** finishReason of a reply stopped because it started repeating itself. */
+export const REPETITION = 'repetition';
 
 const sum = (a?: number, b?: number) => (a === undefined ? b : b === undefined ? a : a + b);
 const addUsage = (a: UsageRecord, b: UsageRecord): UsageRecord => ({
@@ -84,7 +89,33 @@ export class LlmGatewayService {
   }
 
   private attemptPlan(decision: RoutingDecision): CandidateModel[] {
-    return [decision.selected, ...decision.fallbacks.slice(0, this.config.maxFallbacks)];
+    const plan = [decision.selected, ...decision.fallbacks.slice(0, this.config.maxFallbacks)];
+    const lastResort = this.lastResort(decision, plan);
+    return lastResort ? [...plan, lastResort] : plan;
+  }
+
+  /**
+   * One more model when every planned one fails before answering (stalls, empty answers, provider
+   * errors): the user gets an answer instead of "Sorry, I couldn't answer this time". Not when the
+   * request needs something it can't do (JSON, a longer context) or it is already in the plan.
+   */
+  private lastResort(decision: RoutingDecision, plan: CandidateModel[]): CandidateModel | undefined {
+    const id = this.config.lastResortModel;
+    if (!id || plan.some((c) => c.model.id === id) || this.registry.isCoolingDown(id)) return undefined;
+    const model = this.registry.getModels().find((m) => m.id === id && m.enabled);
+    if (!model) return undefined;
+    const c = decision.classification;
+    if (c.estimatedInputTokens > model.contextWindow * 0.9) return undefined;
+    if (c.responseFormat === 'json' && !model.supportsJson) return undefined;
+    if (c.multimodalRequired && !model.multimodal) return undefined;
+    return {
+      model,
+      taskQuality: model.quality[c.taskType] ?? 0,
+      estimatedInputTokens: c.estimatedInputTokens,
+      estimatedOutputTokens: c.estimatedOutputTokens,
+      estimatedCostUsd: 0,
+      pricingSource: model.pricing.source,
+    };
   }
 
   private params(
@@ -177,7 +208,11 @@ export class LlmGatewayService {
           await sleep(this.config.retryBackoffMs * attempt);
         }
         try {
-          const res = await this.client.complete(this.params(decision, candidate, messages, opts.temperature, opts.signal));
+          const raw = await this.client.complete(this.params(decision, candidate, messages, opts.temperature, opts.signal));
+          // A reply that loops is cut where the repetition starts
+          const cut = cutRepetition(raw.content);
+          const res = cut.repeated ? { ...raw, content: cut.content, finishReason: REPETITION } : raw;
+          if (cut.repeated) this.logger.warn(`[${decision.requestId}] ${candidate.model.id} started repeating itself; cut the reply`);
           const validation = validateResponse(res.content, res.finishReason, decision.classification);
           if (validation.hardFailure) {
             lastError = new OpenRouterError('unknown', `Response failed validation: ${validation.outcome}`);
@@ -234,6 +269,8 @@ export class LlmGatewayService {
         }
         let content = '';
         let announced = false;
+        // Stops a reply that starts looping (the same paragraph over and over)
+        const guard = new RepetitionGuard();
         // Stall watchdog: if the model sends nothing (no thinking, no text) for too long,
         // give up on it and move to the next candidate instead of leaving the user waiting.
         const idle = new AbortController();
@@ -243,14 +280,25 @@ export class LlmGatewayService {
         // seconds, move on to the paid backup instead of keeping the user waiting
         let started = false;
         const free = isFreeModel(candidate.model.id);
+        const params = this.params(decision, candidate, messages, opts.temperature, signal);
+        // How long the model may send nothing: its first token may take long while it thinks
+        const waitMs = () =>
+          started
+            ? this.config.streamIdleTimeoutMs
+            : free
+              ? this.config.freeFirstTokenTimeoutMs
+              : candidate.model.reasoning && params.reasoningEffort
+                ? Math.max(this.config.reasoningFirstTokenTimeoutMs, this.config.streamIdleTimeoutMs)
+                : this.config.streamIdleTimeoutMs;
+        let waited = 0;
         const armWatchdog = () => {
           clearTimeout(idleTimer);
-          const wait = free && !started ? this.config.freeFirstTokenTimeoutMs : this.config.streamIdleTimeoutMs;
-          idleTimer = setTimeout(() => idle.abort(), wait);
+          waited = waitMs();
+          idleTimer = setTimeout(() => idle.abort(), waited);
         };
         armWatchdog();
         try {
-          for await (const ev of this.client.stream(this.params(decision, candidate, messages, opts.temperature, signal))) {
+          for await (const ev of this.client.stream(params)) {
             if (ev.type === 'delta' || ev.type === 'reasoning') started = true;
             armWatchdog();
             if (ev.type === 'sources') {
@@ -269,14 +317,18 @@ export class LlmGatewayService {
               }
               content += ev.content;
               yield { type: 'delta', content: ev.content };
+              // Looping: stop the model here (leaving the loop closes the provider stream)
+              if (guard.push(ev.content)) break;
             } else {
               let { finishReason, usage } = ev;
               let aborted = false;
               // Hit max_tokens mid-answer: the same model carries on, streamed into the same reply
+              // (never a reply that is repeating itself: more of it would only be more repetition)
               clearTimeout(idleTimer);
+              if (finishReason === 'length' && guard.flush()) finishReason = REPETITION;
               for (let n = 0; finishReason === 'length' && content && !aborted && n < this.config.maxContinuations; n++) {
                 this.logger.warn(`[${decision.requestId}] ${candidate.model.id} hit max_tokens; continuing (${n + 1}/${this.config.maxContinuations})`);
-                const more = yield* this.continueAnswer(decision, candidate, messages, content, opts);
+                const more = yield* this.continueAnswer(decision, candidate, messages, content, opts, guard);
                 content += more.content;
                 usage = addUsage(usage, more.usage);
                 finishReason = more.finishReason;
@@ -285,6 +337,9 @@ export class LlmGatewayService {
               }
               if (finishReason === 'length' && !aborted) {
                 this.logger.warn(`[${decision.requestId}] ${candidate.model.id} answer still cut off at max_tokens`);
+              }
+              if (finishReason === REPETITION) {
+                this.logger.warn(`[${decision.requestId}] ${candidate.model.id} started repeating itself; stopped it`);
               }
               const validation = validateResponse(content, finishReason, decision.classification);
               if (validation.outcome === 'empty') {
@@ -310,11 +365,36 @@ export class LlmGatewayService {
               return;
             }
           }
+          if (guard.tripped) {
+            // Stopped before the provider's final event: its token count is estimated for the cost log
+            this.logger.warn(`[${decision.requestId}] ${candidate.model.id} started repeating itself; stopped it`);
+            const usage: UsageRecord = {
+              inputTokens: decision.classification.estimatedInputTokens,
+              outputTokens: estimateTokens(content),
+            };
+            yield {
+              type: 'done',
+              result: {
+                content,
+                candidate,
+                servedModel: candidate.model.id,
+                finishReason: REPETITION,
+                usage,
+                ...this.actualCost(candidate, usage),
+                latencyMs: Date.now() - startedAt,
+                validation: 'repetitive',
+                retryCount,
+                fallbackCount: i,
+                aborted: false,
+              },
+            };
+            return;
+          }
           if (!content) break; // empty answer: try the next candidate
         } catch (e) {
           const stalled = idle.signal.aborted && !opts.signal?.aborted;
           const err = stalled
-            ? new OpenRouterError('timeout', `No response for ${this.config.streamIdleTimeoutMs / 1000}s`)
+            ? new OpenRouterError('timeout', `No response for ${waited / 1000}s`)
             : OpenRouterClient.toError(e, opts.signal);
           lastError = err;
           if (err.kind === 'aborted') {
@@ -363,6 +443,7 @@ export class LlmGatewayService {
     messages: ChatMessageParam[],
     sofar: string,
     opts: { temperature?: number; signal?: AbortSignal },
+    guard?: RepetitionGuard,
   ): AsyncGenerator<GatewayEvent, Continuation> {
     const idle = new AbortController();
     const signal = opts.signal ? AbortSignal.any([opts.signal, idle.signal]) : idle.signal;
@@ -393,6 +474,7 @@ export class LlmGatewayService {
         if (ev.type === 'delta') {
           content += ev.content;
           yield { type: 'delta', content: ev.content };
+          if (guard?.push(ev.content)) return { content, finishReason: REPETITION, usage: {}, aborted: false };
         } else if (ev.type === 'done') {
           return { content, finishReason: ev.finishReason, usage: ev.usage, aborted: false };
         }

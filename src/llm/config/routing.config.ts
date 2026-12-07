@@ -1,4 +1,4 @@
-import type { AutoCostTier, Complexity, ModelTier, ProviderPreferences, ReasoningEffort, TaskType, UserTier } from '../llm.types.js';
+import { TASK_TYPES, type AutoCostTier, type Complexity, type ModelTier, type ProviderPreferences, type ReasoningEffort, type TaskType, type UserTier } from '../llm.types.js';
 
 /**
  * All routing knobs live here. Defaults are sensible for a small product; every value
@@ -39,6 +39,28 @@ export interface RoutingConfig {
     timeoutMs: number;
     maxTokens: number;
   };
+  // Prompt types (pgvector): the prompt is embedded and matched to the closest text prompt types
+  // (src/llm/prompt-types); their five models, by percentage, decide which model answers.
+  // Off, or no type close enough: the family rules and quality scores below decide as before.
+  promptTypes: {
+    enabled: boolean;
+    embeddingModel: string;
+    // Cosine similarity the closest type needs, or the prompt matches no type (0..1)
+    minSimilarity: number;
+    // How many of the closest types are combined
+    topTypes: number;
+    // Other types count only within this distance of the closest one
+    margin: number;
+    // How strongly the closest type dominates the others (smaller = more)
+    temperature: number;
+    // Embedding call limit; on timeout the request is routed without prompt types
+    timeoutMs: number;
+    // Write the catalog to the database (and embed changed types) when the app starts
+    syncOnStartup: boolean;
+    // A type's model is skipped (as answer and as backup) when its catalog quality for the
+    // request's task is below this, e.g. a weak maths model for a puzzle
+    minTaskQuality: number;
+  };
   // Layer 2: which families may handle each task (order = preference, used for tie-breaks)
   familyRules: Record<TaskType, string[]>;
   // Highest model tier a request of this complexity may use
@@ -58,6 +80,9 @@ export interface RoutingConfig {
   //   cheapest = the cheapest one; balanced = the best one costing at most 3x the cheapest;
   //   best = the best one the budget allows
   userTiers: Record<UserTier, { maxRequestCostUsd: number; maxModelTier: ModelTier; strategy: RoutingStrategy }>;
+  // Low-complexity requests of these kinds ("hi", "what is GST") always get the cheapest model that
+  // meets the quality bar, whatever the plan's strategy: a pricier model doesn't answer them better
+  cheapestForSimple: TaskType[];
   overBudgetPolicy: 'best_affordable_with_notice' | 'reject';
   // Pricing freshness
   pricingTtlMs: number;
@@ -68,8 +93,14 @@ export interface RoutingConfig {
   streamIdleTimeoutMs: number;
   // A free model that hasn't sent its first token by then is skipped for the paid backup
   freeFirstTokenTimeoutMs: number;
+  // A model that thinks first may send nothing while it thinks (OpenAI models don't stream their
+  // reasoning): it gets this long for its first token, then streamIdleTimeoutMs between tokens
+  reasoningFirstTokenTimeoutMs: number;
   maxRetriesSameModel: number; // transient errors only (429 / 5xx / timeout)
   maxFallbacks: number; // switch to the next candidate
+  // Tried once more when every planned model failed before answering, so the user gets an answer
+  // instead of "couldn't answer": a fast model that doesn't think and reads pictures. Empty = off
+  lastResortModel: string;
   maxContinuations: number; // answer hit max_tokens: ask the same model to carry on (0 = off)
   retryBackoffMs: number;
   // How long a rate-limited / unavailable model is skipped by the router (0 = never)
@@ -167,6 +198,24 @@ export function loadRoutingConfig(env: Record<string, string | undefined> = proc
       timeoutMs: num(env.ROUTER_CLASSIFIER_TIMEOUT_MS, 3000),
       maxTokens: 120,
     },
+    promptTypes: {
+      // Free mode routes between free models only, which the prompt types don't list
+      enabled: !freeMode && bool(env.ROUTER_PROMPT_TYPES, true),
+      // 1536 dimensions, matching vector(1536) in the prompt_types table
+      embeddingModel: env.ROUTER_PROMPT_TYPES_EMBEDDING_MODEL || 'openai/text-embedding-3-small',
+      // A short prompt and a type's long description score 0.2-0.4 even when they match (a PHP page
+      // request: 0.35 to Coding), so this is only a floor against unrelated text; which type is
+      // closest decides (see combinePromptTypes). 0.3 here left 49 of 50 prompts unmatched.
+      minSimilarity: num(env.ROUTER_PROMPT_TYPES_MIN_SIMILARITY, 0.2),
+      topTypes: Math.max(1, num(env.ROUTER_PROMPT_TYPES_TOP, 3)),
+      margin: num(env.ROUTER_PROMPT_TYPES_MARGIN, 0.05),
+      temperature: num(env.ROUTER_PROMPT_TYPES_TEMPERATURE, 0.02),
+      // Runs alongside the classifier (which takes longer), so a few seconds cost nothing; 1.5 s
+      // timed out on slow OpenRouter moments and then paused prompt types for a minute
+      timeoutMs: num(env.ROUTER_PROMPT_TYPES_TIMEOUT_MS, 3000),
+      syncOnStartup: bool(env.ROUTER_PROMPT_TYPES_SYNC, true),
+      minTaskQuality: num(env.ROUTER_PROMPT_TYPES_MIN_TASK_QUALITY, 6),
+    },
     // Free families (gemma, nemotron, cohere) only appear in paid mode when freeModels is on
     familyRules: {
       casual: ['gemini', 'qwen', 'claude', 'gpt-oss', 'gemma', 'nemotron'],
@@ -215,6 +264,9 @@ export function loadRoutingConfig(env: Record<string, string | undefined> = proc
       free: { maxRequestCostUsd: num(env.ROUTER_BUDGET_FREE_USD, 0.02), maxModelTier: 'standard', strategy: strategy(env.ROUTER_STRATEGY_FREE, 'balanced') },
       pro: { maxRequestCostUsd: num(env.ROUTER_BUDGET_PRO_USD, 0.25), maxModelTier: 'premium', strategy: strategy(env.ROUTER_STRATEGY_PRO, 'best') },
     },
+    cheapestForSimple: (env.ROUTER_CHEAPEST_SIMPLE_TASKS === undefined ? ['casual', 'general'] : list(env.ROUTER_CHEAPEST_SIMPLE_TASKS)).filter(
+      (t): t is TaskType => (TASK_TYPES as readonly string[]).includes(t),
+    ),
     overBudgetPolicy:
       env.ROUTER_OVER_BUDGET_POLICY === 'reject' ? 'reject' : 'best_affordable_with_notice',
     pricingTtlMs: num(env.ROUTER_PRICING_TTL_MS, 6 * 60 * 60 * 1000),
@@ -222,9 +274,12 @@ export function loadRoutingConfig(env: Record<string, string | undefined> = proc
     requestTimeoutMs: num(env.ROUTER_REQUEST_TIMEOUT_MS, 90_000),
     streamIdleTimeoutMs: num(env.ROUTER_STREAM_IDLE_TIMEOUT_MS, 25_000),
     freeFirstTokenTimeoutMs: num(env.ROUTER_FREE_FIRST_TOKEN_TIMEOUT_MS, 6_000),
+    // 25 s cut maths questions off while the model was still thinking silently (Dec 2026)
+    reasoningFirstTokenTimeoutMs: num(env.ROUTER_REASONING_FIRST_TOKEN_TIMEOUT_MS, 75_000),
     maxRetriesSameModel: num(env.ROUTER_MAX_RETRIES, 1),
     // Free models are flaky/rate-limited, so allow one more hop there (they cost nothing)
     maxFallbacks: num(env.ROUTER_MAX_FALLBACKS, freeMode ? 2 : 1),
+    lastResortModel: freeMode ? '' : (env.ROUTER_LAST_RESORT_MODEL ?? 'google/gemini-2.5-flash-lite'),
     maxContinuations: num(env.ROUTER_MAX_CONTINUATIONS, 2),
     retryBackoffMs: 600,
     unhealthyCooldownMs: num(env.ROUTER_UNHEALTHY_COOLDOWN_MS, 60_000),
