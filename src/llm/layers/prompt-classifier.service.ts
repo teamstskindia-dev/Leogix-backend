@@ -1,6 +1,7 @@
 import { Inject, Injectable, Logger } from '@nestjs/common';
 import { ROUTING_CONFIG, type RoutingConfig } from '../config/routing.config.js';
 import { OpenRouterClient } from '../openrouter.client.js';
+import { parseSudoku } from '../../ai/sudoku.js';
 import {
   TASK_TYPES,
   type ClassificationInput,
@@ -25,6 +26,9 @@ interface Rule {
   signal: string;
 }
 
+// Grid puzzles: solving one takes careful, checked reasoning, never a quick casual answer
+const GRID_PUZZLE = /\b(sudoku|kakuro|nonogram|magic square|n-?queens?)\b/i;
+
 // English + common Hinglish phrasings. Weights: 4 = near-certain, 1 = weak hint.
 const RULES: Rule[] = [
   { task: 'casual', weight: 5, signal: 'greeting', pattern: /^\s*(hi+|hello+|hey+|yo|hola|namaste|thanks?|thank you|thx|ok(ay)?|cool|nice|great|good (morning|afternoon|evening|night)|bye|kaise ho|kya haal( hai)?|how are you|sup|hii+)\b(?:[\s,]+(?:there|dude|bro|bhai|buddy|friend|sir|ji|yaar|all|everyone|guys|leogix))?(?:[\s!.?]|🙂|😊|👍)*$/i },
@@ -41,6 +45,7 @@ const RULES: Rule[] = [
   { task: 'mathematical', weight: 2, signal: 'arithmetic', pattern: /\d+(\.\d+)?\s*[-+*/^×÷%]\s*\d+/ },
 
   { task: 'logical', weight: 3, signal: 'puzzle', pattern: /\b(puzzle|riddle|logic(al)? (question|problem)|deduce|syllogism|brain ?teaser|who is lying|seating arrangement)\b/i },
+  { task: 'logical', weight: 4, signal: 'grid-puzzle', pattern: GRID_PUZZLE },
 
   { task: 'reasoning', weight: 1.5, signal: 'why/tradeoff', pattern: /\b(why|reason(ing)?|step[- ]by[- ]step|think (it )?through|trade-?offs?|pros and cons|should i|evaluate|justify|prove|implications?)\b/i },
   { task: 'reasoning', weight: 1, signal: 'hinglish-why', pattern: /\b(kyu|kyun|kyon)\b/i },
@@ -67,6 +72,12 @@ const LONG_ANSWER = /\b(detailed|in[- ]depth|complete|full|comprehensive|step[- 
 const WHOLE_THING = /\b(full|complete|entire|whole|poora|pura|saara|end-to-end)\b.{0,30}\b(app|application|api|website|site|project|system|backend|frontend|platform|dashboard|course|plan|book|report)\b/i;
 const FEATURE_PARTS = /\b(auth(?:entication)?|login|signup|sign up|tests?|testing|docs|documentation|database|db|payments?|deploy(?:ment)?|dashboard|admin panel|notifications?|search|crud|api|ui|frontend|backend|caching|logging)\b/gi;
 const FOLLOW_UP =/\b(it|this|that|above|same|again|more|also|isko|ise|isme|yeh|ye|wo|usko|aur|phir se)\b/i;
+// A reply that only agrees or says go on ("yes", "haan", "ok do it", "proceed"): it carries on the
+// previous request, so it gets that request's type (on its own, "yes" looks like small talk)
+const CONFIRMATION =
+  /^\s*(?:yes|yeah|yea|yep|yup|yess+|ya|y|sure|ok|okay|okk+|k|haa?n?|han|ha+|hn|ji|ji haan?|bilkul|theek hai|thik hai|thik h|sahi hai|correct|right|proceed|go ahead|go on|continue|carry on|do it|please do|kar do|kardo|karo|chalo|start|solve it|solve karo|haan karo|haan kar do)(?:[\s,.!]+(?:please|pls|plz|bhai|ji|sir|go ahead|proceed|kar do|karo|do it|solve it|continue|yes|haan))*[\s.!]*$/i;
+// A confirmation that asks for action even when Leo asked nothing ("ok do it", "haan karo")
+const CONFIRM_ACTION = /\b(?:proceed|go ahead|go on|continue|carry on|do it|please do|kar do|kardo|karo|chalo|start|solve)\b/i;
 
 const RANK: Record<Complexity, number> = { low: 0, medium: 1, high: 2 };
 const maxComplexity = (a: Complexity, b: Complexity): Complexity => (RANK[a] >= RANK[b] ? a : b);
@@ -96,6 +107,12 @@ export class PromptClassifierService {
         scores.set(rule.task, (scores.get(rule.task) ?? 0) + rule.weight);
         signals.push(rule.signal);
       }
+    }
+
+    // A 9x9 puzzle pasted as rows of digits and dots, without the word "sudoku"
+    if (parseSudoku(prompt)) {
+      scores.set('logical', (scores.get('logical') ?? 0) + 4);
+      signals.push('sudoku-grid');
     }
 
     const hasCodeBlock = /```[\s\S]*```/.test(prompt) || /^( {4}|\t)\S.*\n( {4}|\t)\S/m.test(prompt);
@@ -145,6 +162,8 @@ export class PromptClassifierService {
     else if (requirementLines >= 3) points += 1;
 
     if (taskType === 'technical_analysis') points += 1;
+    // Grid puzzles need careful step-by-step solving: at least medium, so a thinking model gets them
+    if (GRID_PUZZLE.test(prompt) || parseSudoku(prompt)) points += 2;
 
     // Building a whole thing with many parts ("a full REST API with auth, tests and docs") is
     // bigger than its few words suggest
@@ -212,13 +231,24 @@ export class PromptClassifierService {
   /** Layer 1 entry point. Makes at most one cheap LLM call, and only for ambiguous prompts. */
   async classify(input: ClassificationInput, requestId: string): Promise<PromptClassification> {
     const prompt = input.messages[input.messages.length - 1]?.content ?? '';
+    const previousUser = [...input.messages].slice(0, -1).reverse().find((m) => m.role === 'user');
+    const lastAssistant = [...input.messages].reverse().find((m) => m.role === 'assistant');
+
+    // "yes" / "haan" / "proceed" after Leo asked something (or "ok do it"): the previous request
+    // goes on, with its type and complexity. On its own "yes" looked like small talk, so a Sudoku
+    // the user had confirmed went to a casual model and came back wrong (Dec 2026)
+    if (previousUser && CONFIRMATION.test(prompt) && (lastAssistant?.content.slice(-400).includes('?') || CONFIRM_ACTION.test(prompt))) {
+      const prev = this.classifyByRules(previousUser.content);
+      if (prev.taskType !== 'casual' && prev.confidence >= this.config.classifier.confidenceThreshold) {
+        return this.finalize(previousUser.content, input, { ...prev, signals: [...prev.signals, 'confirms-previous-request'] }, 'rules+context');
+      }
+    }
+
     let result = this.classifyByRules(prompt);
     let method: PromptClassification['method'] = 'rules';
 
     // Short follow-ups ("isko optimize karo", "make it shorter") inherit the conversation's task
     if (result.confidence < this.config.classifier.confidenceThreshold && estimateTokens(prompt) < 40) {
-      const previousUser = [...input.messages].slice(0, -1).reverse().find((m) => m.role === 'user');
-      const lastAssistant = [...input.messages].reverse().find((m) => m.role === 'assistant');
       if (previousUser) {
         const prev = this.classifyByRules(previousUser.content);
         if (prev.taskType !== 'casual' && prev.confidence > result.confidence && FOLLOW_UP.test(prompt)) {
@@ -243,7 +273,14 @@ export class PromptClassifierService {
 
     // Rules are not sure: ask a cheap model once (bounded tokens + timeout), else fall back
     if (this.config.classifier.llmEnabled && this.client.isConfigured()) {
-      const llm = await this.classifyWithLlm(prompt, requestId);
+      // The turns before it, so "yes", "haan" or "same for the other one" are read as what they continue
+      const context = [
+        previousUser ? `User: ${previousUser.content.replace(/\s+/g, ' ').slice(0, 600)}` : '',
+        lastAssistant ? `Assistant: ${lastAssistant.content.replace(/\s+/g, ' ').slice(-600)}` : '',
+      ]
+        .filter(Boolean)
+        .join('\n');
+      const llm = await this.classifyWithLlm(prompt, requestId, context);
       if (llm) {
         return this.finalize(
           prompt,
@@ -259,7 +296,7 @@ export class PromptClassifierService {
     return this.finalize(prompt, input, result, 'fallback');
   }
 
-  private async classifyWithLlm(prompt: string, requestId: string) {
+  private async classifyWithLlm(prompt: string, requestId: string, context = '') {
     const { llmModel, timeoutMs, maxTokens } = this.config.classifier;
     try {
       const res = await this.client.complete({
@@ -279,9 +316,17 @@ export class PromptClassifierService {
               `The request may be in English, Hinglish or Hindi. complexity: low = quick question or small task, ` +
               `medium = multi-step explanation, plan or moderate code, high = deep analysis, long or tricky code, hard reasoning. ` +
               `needs_web_search = true only if a good answer needs current or fast-changing facts (news, prices, scores, ` +
-              `weather, recent events, latest versions); false for general knowledge, writing, coding, advice.`,
+              `weather, recent events, latest versions); false for general knowledge, writing, coding, advice. ` +
+              `Classify the LAST message. A short reply that agrees or asks to go on ("yes", "haan", "ok do it", "proceed") ` +
+              `or refers back ("same for this", "aur?") continues the earlier request: classify it as that request. ` +
+              `Puzzles such as Sudoku are logical with at least medium complexity.`,
           },
-          { role: 'user', content: prompt.slice(0, 2000) },
+          {
+            role: 'user',
+            content: context
+              ? `Earlier in the conversation (context only):\n${context}\n\nLAST message to classify:\n${prompt.slice(0, 2000)}`
+              : prompt.slice(0, 2000),
+          },
         ],
       });
       const parsed = JSON.parse(res.content.replace(/^```(json)?|```$/g, '').trim());

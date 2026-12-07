@@ -1,6 +1,7 @@
 import { FREE_MODEL_CATALOG } from './config/free-model-catalog.js';
 import { makeRoutingStack, SYSTEM_TOKENS, userMsg } from './routing-fixtures.spec.js';
 import { RoutingError } from './layers/cost-optimizer.service.js';
+import { fileHints } from './llm-router.service.js';
 import { TIER_RANK } from './config/routing.config.js';
 import { MODEL_CATALOG } from './config/model-catalog.js';
 import type { PromptClassification, UserTier } from './llm.types.js';
@@ -382,5 +383,17 @@ describe('model catalog', () => {
     for (const id of ['openai/gpt-5-mini', 'openai/gpt-6-sol']) {
       expect(MODEL_CATALOG.find((m) => m.id === id)?.reasoningAlwaysOn).toBe(true);
     }
+  });
+});
+
+// Real chat, Dec 2026: after one Sudoku photo, every later message ("what is the capital of
+// france") was matched as "Image + text" and sent to the image models
+describe('fileHints', () => {
+  it('forces the image or document type only for files in the latest message', () => {
+    expect(fileHints({ requiresVision: true, extraInputTokens: 800, filesInLatestMessage: true })).toEqual({ vision: true, documents: false });
+    expect(fileHints({ requiresVision: false, extraInputTokens: 3000, filesInLatestMessage: true })).toEqual({ vision: false, documents: true });
+    expect(fileHints({ requiresVision: true, extraInputTokens: 800, filesInLatestMessage: false })).toEqual({ vision: false, documents: false });
+    // Callers that don't say keep the old behaviour
+    expect(fileHints({ requiresVision: true })).toEqual({ vision: true, documents: false });
   });
 });

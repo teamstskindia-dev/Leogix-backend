@@ -40,6 +40,15 @@ describe('UserMemoryService', () => {
     'skips bare greetings and one-word replies: %s',
     (text) => {
       expect(UserMemoryService.isWorthChecking(text)).toBe(false);
+      expect(UserMemoryService.isWorthChecking(text, 'all')).toBe(false);
+    },
+  );
+
+  it.each(['explain react hooks with an example', 'write a leave application for tomorrow', 'aaj ka weather kaisa hai'])(
+    'makes no extra model call for ordinary questions unless MEMORY_LEARN_MODE=all: %s',
+    (text) => {
+      expect(UserMemoryService.isWorthChecking(text)).toBe(false);
+      expect(UserMemoryService.isWorthChecking(text, 'all')).toBe(true);
     },
   );
 

@@ -6,6 +6,6 @@ import { StorageService } from './storage.service.js';
 @Module({
   controllers: [UploadsController],
   providers: [AttachmentsService, StorageService],
-  exports: [AttachmentsService],
+  exports: [AttachmentsService, StorageService],
 })
 export class UploadsModule {}

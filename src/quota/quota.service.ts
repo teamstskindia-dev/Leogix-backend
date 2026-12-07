@@ -132,11 +132,19 @@ export class QuotaService {
   }
 
   /** Guests are keyed by a salted hash of their IP: raw IPs are never stored. */
-  private counterKey(subject: QuotaSubject, kind: CounterKind = 'message') {
+  private counterKey(subject: QuotaSubject, kind: CounterKind = 'message', date = this.now()) {
     const who = subject.userId
       ? `user:${subject.userId}`
       : `guest:${createHash('sha256').update(`${this.ipSalt}:${subject.ip ?? 'unknown'}`).digest('hex').slice(0, 32)}`;
-    return `${kind === 'message' ? '' : `${kind}:`}${who}:${this.dayStamp()}`;
+    return `${kind === 'message' ? '' : `${kind}:`}${who}:${this.dayStamp(date)}`;
+  }
+
+  /**
+   * The counter a user's image or video was taken from on a given day: lets a clip whose job was
+   * lost (e.g. the server restarted while it was being made) be given back afterwards.
+   */
+  mediaKeyFor(userId: string, kind: MediaKind, date: Date) {
+    return this.counterKey({ tier: 'free', userId }, kind, date);
   }
 
   private dailyLimit(subject: QuotaSubject) {
@@ -317,14 +325,19 @@ export class QuotaService {
     );
   }
 
-  /** Counts one message. Called after routing succeeded, right before generation. */
+  /**
+   * Counts one message. Called after routing succeeded, right before generation. The counter goes
+   * up first and back down when that went over the limit (429), so messages sent at the same
+   * moment can't all pass the earlier check() and go over the daily limit together.
+   */
   async consume(subject: QuotaSubject): Promise<void> {
     const key = this.counterKey(subject);
-    await this.prisma.usageCounter.upsert({
-      where: { key },
-      create: { key, count: 1 },
-      update: { count: { increment: 1 } },
-    });
+    const count = await this.increment(key);
+    const limit = subject.unlimited ? 0 : this.dailyLimit(subject);
+    if (limit > 0 && count > limit) {
+      await this.decrement(key);
+      throw new QuotaExceededException(subject.tier, limit, this.nextResetIso());
+    }
     // Occasionally drop counters older than a week so the table stays tiny
     if (Math.random() < 0.01) void this.prune();
   }

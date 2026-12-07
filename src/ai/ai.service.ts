@@ -1,5 +1,6 @@
 
 import {
+  type BeforeApplicationShutdown,
   Injectable,
   Logger,
   BadRequestException,
@@ -19,7 +20,7 @@ import { AUTO_MODEL, SYSTEM_PROMPT } from './models.js';
 import type { AuthUser } from '../auth/authenticated-request.js';
 
 import { LlmRouterService } from '../llm/llm-router.service.js';
-import { GenerationError, LlmGatewayService, type GenerationResult } from '../llm/llm-gateway.service.js';
+import { GenerationError, LlmGatewayService, REPETITION, type GenerationResult } from '../llm/llm-gateway.service.js';
 import { answeredBy, UsageTrackerService, type TrackContext } from '../llm/usage-tracker.service.js';
 import { ModelRegistryService } from '../llm/model-registry.service.js';
 import { RoutingError } from '../llm/layers/cost-optimizer.service.js';
@@ -28,7 +29,7 @@ import { OpenRouterClient, type ChatMessageParam } from '../llm/openrouter.clien
 import { AttachmentsService, type ModelInput, type PublicAttachment, type TurnWithFiles } from '../uploads/attachments.service.js';
 import { ProjectsService } from '../projects/projects.service.js';
 import { blockedImageReply, failedImageReply, ImageBlockedError, ImageGenerationService } from '../images/image-generation.service.js';
-import { asksYesOrNo, isHindiOrHinglish, isImageEditRequest, isImageRequest, mentionsPictures, refusesMedia } from '../images/image-intent.js';
+import { asksForCode, asksYesOrNo, isHindiOrHinglish, isImageEditRequest, isImageRequest, mentionsPictures, refusesMedia } from '../images/image-intent.js';
 import type { ImageOptions, ImagePlan } from '../images/image-generation.service.js';
 import {
   blockedVideoReply,
@@ -42,6 +43,7 @@ import {
   type GeneratedVideo,
   type VideoOptions,
   type VideoPlan,
+  type SubmittedVideoJob,
 } from '../videos/video-generation.service.js';
 import { asksVideoChange, guessVideoSeconds, isVideoRequest, mentionsVideo, wantsGif } from '../videos/video-intent.js';
 import { VideoIntelligenceService, type IntelligentVideo } from '../videos/video-intelligence.service.js';
@@ -52,6 +54,8 @@ import { closestDuration, maxVideoSeconds, videoCostUsd } from '../videos/video-
 const RECENT_IMAGE_REPLIES = 3;
 // How often a "still making your video" status is sent while a clip is being made
 const VIDEO_HEARTBEAT_MS = 5_000;
+// How often a video job tells other instances it is still being waited for (see VideoJob)
+const VIDEO_JOB_HEARTBEAT_MS = 60_000;
 
 /**
  * A message that asks for a picture or a video: files to change (or animate), or Leo's own
@@ -72,6 +76,13 @@ export function failedChatReply(userText: string): string {
   if (/[ऀ-ॿ]/.test(userText)) return 'माफ़ कीजिए, इस बार जवाब नहीं बन पाया। कृपया अपना सवाल फिर से भेजिए।';
   if (isHindiOrHinglish(userText)) return 'Maaf kijiye, is baar jawab nahi ban paaya. Apna sawaal dobara bhejiye.';
   return "Sorry, I couldn't answer this time. Please send your message again.";
+}
+
+/** Added to a reply the gateway stopped because it started repeating itself. */
+export function repetitionNote(userText: string): string {
+  if (/[ऀ-ॿ]/.test(userText)) return '⚠️ जवाब दोहराया जाने लगा था, इसलिए उसे यहीं रोक दिया। कृपया सवाल दोबारा भेजिए।';
+  if (isHindiOrHinglish(userText)) return '⚠️ Jawab repeat hone laga tha, isliye use yahin rok diya. Apna sawaal dobara bhejiye.';
+  return '⚠️ The answer started repeating itself, so it was stopped here. Please send your question again.';
 }
 
 type GeneratedReply ={ content: string; media: { kind: string; mimeType: string; prompt: string | null }[] };
@@ -163,6 +174,28 @@ import {
   WEB_UNAVAILABLE_GUIDE,
 } from './web-search.js';
 import { toProviderMessages } from './message-format.js';
+import {
+  gridFromPictureReply,
+  hasSudokuInText,
+  SUDOKU_PICTURE_PROMPT,
+  SUDOKU_UNREAD_NOTE,
+  sudokuNote,
+  sudokuReadScore,
+  sudokuRecheckPrompt,
+  wantsSudokuFromPicture,
+  type SudokuGrid,
+} from './sudoku.js';
+import { MODEL_CATALOG } from '../llm/config/model-catalog.js';
+import { progressLabel } from './progress-label.js';
+
+// How far back a follow-up about a Sudoku looks for the picture it was sent in
+const RECENT_SUDOKU_TURNS = 12;
+// Vision models that read a Sudoku picture, at the same time (env SUDOKU_VISION_MODELS, comma-separated)
+const SUDOKU_VISION_MODELS = 'anthropic/claude-haiku-5.5,google/gemini-2.5-flash-lite';
+const SUDOKU_READ_TIMEOUT_MS = 20_000;
+// Reads the picture again when every first read breaks the rules (env SUDOKU_RECHECK_MODEL)
+const SUDOKU_RECHECK_MODEL = 'anthropic/claude-sonnet-5.5';
+const SUDOKU_RECHECK_TIMEOUT_MS = 40_000;
 import { PreambleFilter, stripPreamble } from './preamble-filter.js';
 
 const DEFAULT_TITLE = 'New Chat';
@@ -265,6 +298,8 @@ export interface PreparedChat {
   titlePromise?: Promise<string | undefined>;
   // Whose daily web-search allowance a search the model chooses to run counts against
   quotaSubject: QuotaSubject;
+  // What the page shows while Leo works on it ("Solving your Sudoku", "Writing the code")
+  progressLabel?: string;
 }
 
 /** A request to create (or change) a picture instead of answering in text. */
@@ -321,7 +356,7 @@ export type StreamEvent =
   | { type: 'reasoning'; content: string }
   | { type: 'title'; title: string }
   // Live web search / image creation: shown while it runs; then the pages used, or the pictures
-  | { type: 'status'; status: 'searching' | 'generating_image' | 'generating_video' | 'thinking'; label?: string }
+  | { type: 'status'; status: 'searching' | 'generating_image' | 'generating_video' | 'thinking' | 'working'; label?: string }
   | { type: 'sources'; sources: WebSource[] }
   | { type: 'images'; images: PublicAttachment[] }
   | { type: 'videos'; videos: PublicAttachment[] }
@@ -340,8 +375,31 @@ export function userTierOf(user?: Pick<AuthUser, 'plan'> & { email?: string; pla
 }
 
 @Injectable()
-export class AiService {
+export class AiService implements BeforeApplicationShutdown {
   private readonly logger = new Logger(AiService.name);
+  // Video clips being made in this process (they outlive the request that started them)
+  private readonly videoJobs = new Set<Promise<unknown>>();
+  private shuttingDown = false;
+
+  /**
+   * On SIGTERM (a deploy / restart) new videos are refused and the clips already being made are
+   * given up to SHUTDOWN_VIDEO_WAIT_MS (default 4 minutes) to finish and be saved. The container's
+   * stop timeout must be longer than this (docker-compose.prod.yml: stop_grace_period).
+   */
+  async beforeApplicationShutdown() {
+    this.shuttingDown = true;
+    if (!this.videoJobs.size) return;
+    const waitMs = Number(process.env.SHUTDOWN_VIDEO_WAIT_MS) || 240_000;
+    this.logger.warn(`Shutting down: waiting up to ${waitMs / 1000}s for ${this.videoJobs.size} video(s) being made`);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([
+      Promise.allSettled(this.videoJobs),
+      new Promise((r) => (timer = setTimeout(r, waitMs))),
+    ]);
+    clearTimeout(timer);
+    // Any clip still unfinished is marked failed and given back by MaintenanceService after the restart
+    if (this.videoJobs.size) this.logger.warn(`${this.videoJobs.size} video(s) did not finish before shutdown`);
+  }
 
   constructor(
     private readonly prisma: PrismaService,
@@ -552,6 +610,9 @@ export class AiService {
     const requestId = randomUUID();
     const userTier = userTierOf(user);
     const track: TrackContext = { requestId, userId: user?.id, conversationId: dto.conversationId, userTier };
+    // A photo of a Sudoku: its grid is read now (alongside the checks and routing below) and solved
+    // exactly before the answer, instead of leaving the model to read and solve it itself
+    const sudokuPicture = this.readSudokuPicture(files, turns, history, requestId);
 
     // Daily message limit (guests by IP, users by account) and Pro's monthly budget
     const quotaSubject: QuotaSubject = { tier: userTier, userId: user?.id, ip: clientIp, unlimited: isUnlimitedUser(user) };
@@ -578,6 +639,7 @@ export class AiService {
         userTier: quota.routingTier,
         pinnedModelId: dto.model && dto.model !== AUTO_MODEL ? dto.model : undefined,
         requiresVision: modelInput?.requiresVision,
+        filesInLatestMessage: lastAttachmentIds.length > 0,
         extraInputTokens: (modelInput?.extraInputTokens ?? 0) + (project?.tokens ?? 0) || undefined,
         sessionId: dto.conversationId ?? requestId,
       });
@@ -617,20 +679,40 @@ export class AiService {
       prepared.messages.splice(firstTurn === -1 ? prepared.messages.length : firstTurn, 0, project.message);
     }
 
+    // A Sudoku in the recent chat: solved exactly here, so the model presents a correct grid
+    // instead of guessing one (models put a digit twice in a row, then apologise in a loop)
+    // Safety net: a Sudoku picture no model could read still gets rules against a made-up grid
+    const picture = await sudokuPicture;
+    const sudoku = sudokuNote(history, picture.grid) ?? (picture.unreadable ? SUDOKU_UNREAD_NOTE : null);
+    // How the picture read went, in the request log (admin), so a failure is never a guess again
+    if (picture.outcome) decision.reason = `${decision.reason} | sudoku picture: ${picture.outcome}`.slice(0, 2000);
+    if (sudoku) prepared.messages.push({ role: 'system', content: sudoku });
+    prepared.progressLabel = progressLabel({
+      sudoku: !!sudoku,
+      files: lastAttachmentIds.map((id) => files?.get(id)?.kind),
+      taskType: decision.classification.taskType,
+    });
+
     // News, prices, scores, weather, "latest ...": answer from a live web search (daily allowance)
     // Decided by the keyword rules or by the decider model that read the prompt
     const wantsSearch =
       needsWebSearch(promptText, decision.classification.taskType) || !!decision.classification.needsWebSearch;
-    if (!prepared.fixedReply && wantsSearch) {
+    // A verified Sudoku answer, or a message that is only a file: the answer is in the chat, not on
+    // the web (a Sudoku photo sent alone was answered with search results about image tools, Dec 2026)
+    const answerIsHere = !!sudoku || (!lastMessage.content.trim() && lastAttachmentIds.length > 0);
+    if (answerIsHere) {
+      // no web search
+    } else if (!prepared.fixedReply && wantsSearch) {
       if (await searchAllowed) {
         decision.webSearch = true;
         decision.webSearchMultiPart = isMultiPart(lastMessage.content);
         prepared.messages.push({ role: 'system', content: WEB_ANSWER_GUIDE });
         // Search answers are research: let the model in the plan that is best at research write
         // it (never a free one, they stall on long pages), cheaper ones stay as backups.
-        // The Auto Router already picks per prompt, so it stays first.
+        // The Auto Router already picks per prompt, so it stays first; so does a model chosen from
+        // the matched prompt types (their percentages already favour research models).
         const paid = [decision.selected, ...decision.fallbacks].filter((c) => !isFreeModel(c.model.id));
-        if (paid.length && !decision.selected.model.autoRouter) {
+        if (paid.length && !decision.selected.model.autoRouter && !decision.promptTypes) {
           const research = (c: (typeof paid)[number]) => c.model.quality.research;
           const best = [...paid].sort((a, b) => research(b) - research(a) || a.estimatedCostUsd - b.estimatedCostUsd)[0];
           decision.selected = best;
@@ -682,6 +764,120 @@ export class AiService {
     return prepared;
   }
   /**
+   * The Sudoku in the picture attached to the latest message, read by a vision model, when the
+   * message is about a Sudoku. Null otherwise or when it can't be read (never throws).
+   */
+  private async readSudokuPicture(
+    files: Map<string, Attachment> | undefined,
+    turns: TurnWithFiles[],
+    history: ChatMessage[],
+    requestId: string,
+  ): Promise<{ grid: SudokuGrid | null; unreadable: boolean; outcome?: string }> {
+    const none = { grid: null, unreadable: false };
+    if (!files?.size || !this.client.isConfigured()) return none;
+    const imageOf = (t?: TurnWithFiles) => (t?.attachmentIds ?? []).map((id) => files.get(id)).find((f) => f?.kind === 'image');
+    let image = imageOf(turns.at(-1));
+    if (image) {
+      if (!wantsSudokuFromPicture(history, true)) return none;
+    } else {
+      // A follow-up about a Sudoku whose grid is only in a picture sent earlier ("ok give me final
+      // solve sudoku"): read that picture again, unless the grid is already in the chat's text
+      if (!wantsSudokuFromPicture(history, false) || hasSudokuInText(history)) return none;
+      image = turns.slice(-RECENT_SUDOKU_TURNS).reverse().map(imageOf).find(Boolean);
+      if (!image) return none;
+    }
+    let url: string | undefined;
+    try {
+      [url] = await this.attachments.imageDataUrls([image]);
+    } catch (err) {
+      this.logger.warn(`[${requestId}] Loading the Sudoku picture failed: ${(err as Error).message}`);
+    }
+    if (!url) return { grid: null, unreadable: true, outcome: 'could not load the picture' };
+
+    // Two vision models read it at once and the first whole grid wins: one model alone stalled on
+    // the picture, the read timed out, and the answer was a made-up grid (Dec 2026)
+    const models = [
+      ...new Set([process.env.SUDOKU_VISION_MODEL, ...(process.env.SUDOKU_VISION_MODELS ?? SUDOKU_VISION_MODELS).split(',')].map((m) => m?.trim()).filter(Boolean)),
+    ] as string[];
+    let notSudoku = 0;
+    const read = async (model: string): Promise<{ grid: SudokuGrid; model: string }> => {
+      const started = Date.now();
+      try {
+        return { grid: await readWith(model), model };
+      } catch (err) {
+        throw new Error(`${model} after ${Math.round((Date.now() - started) / 1000)}s: ${(err as Error).message}`);
+      }
+    };
+    const readWith = async (model: string, recheck?: SudokuGrid): Promise<SudokuGrid> => {
+      const res = await this.client.complete({
+        requestId: `${requestId}:sudoku-picture`,
+        model,
+        maxTokens: recheck ? 4000 : 600,
+        temperature: 0,
+        // Copying digits needs no thinking; thinking made the read slow enough to time out. A
+        // re-check after a misread may think a little: there, being right matters more than speed
+        ...(MODEL_CATALOG.find((m) => m.id === model)?.reasoning ? { reasoningEffort: recheck ? ('low' as const) : ('none' as const) } : {}),
+        timeoutMs: recheck ? SUDOKU_RECHECK_TIMEOUT_MS : SUDOKU_READ_TIMEOUT_MS,
+        messages: [
+          { role: 'system', content: recheck ? sudokuRecheckPrompt(recheck) : SUDOKU_PICTURE_PROMPT },
+          { role: 'user', content: [{ type: 'text', text: 'Read this Sudoku.' }, { type: 'image_url', image_url: { url } }] },
+        ],
+      });
+      const grid = gridFromPictureReply(res.content);
+      if (grid) return grid;
+      if (!recheck && /"rows"\s*:\s*\[\s*\]/.test(res.content)) notSudoku++;
+      throw new Error(`no grid in the reply: ${JSON.stringify(res.content.slice(0, 200))}`);
+    };
+
+    // The models read at once. A read with exactly one solution is used as soon as it arrives;
+    // otherwise the best read once all are in. The first grid used to win even when it broke the
+    // rules: a misread ("column 6 has two 8s") beat the correct read by arriving first (Dec 2026)
+    const reads: { grid: SudokuGrid; model: string; score: 0 | 1 | 2 }[] = [];
+    const errors: string[] = [];
+    await new Promise<void>((done) => {
+      let pending = models.length;
+      for (const model of models) {
+        read(model)
+          .then(
+            (r) => {
+              const score = sudokuReadScore(r.grid);
+              reads.push({ ...r, score });
+              if (score === 2) done();
+            },
+            (err: Error) => {
+              errors.push(err.message);
+            },
+          )
+          .finally(() => {
+            if (--pending === 0) done();
+          });
+      }
+    });
+    // Highest score first; among equals, the one that arrived first
+    const best = [...reads].sort((a, b) => b.score - a.score)[0];
+    if (!best) {
+      const reasons = errors.join(' ; ');
+      this.logger.warn(`[${requestId}] Could not read a Sudoku from the picture: ${reasons}`);
+      // Every model saw no Sudoku in it: another picture, answered normally
+      const unreadable = notSudoku < models.length;
+      return { grid: null, unreadable, outcome: unreadable ? `unreadable (${reasons})` : 'not a Sudoku' };
+    }
+    if (best.score > 0) return { grid: best.grid, unreadable: false, outcome: `read by ${best.model}` };
+
+    // Every read breaks the rules, so a digit was misread: one more careful read by a stronger model
+    const recheckModel = (process.env.SUDOKU_RECHECK_MODEL || SUDOKU_RECHECK_MODEL).trim();
+    this.logger.warn(`[${requestId}] Sudoku read by ${best.model} breaks the rules; re-reading with ${recheckModel}`);
+    try {
+      const grid = await readWith(recheckModel, best.grid);
+      if (sudokuReadScore(grid) > 0) return { grid, unreadable: false, outcome: `re-read by ${recheckModel} (first read broke the rules)` };
+    } catch (err) {
+      this.logger.warn(`[${requestId}] Sudoku re-read by ${recheckModel} failed: ${(err as Error).message}`);
+    }
+    // Still wrong: the note shows the grid as read and asks the user to check the clashing digits
+    return { grid: best.grid, unreadable: false, outcome: `read by ${best.model}, breaks the rules` };
+  }
+
+  /**
    * Stores the user's message in their chat (creating the chat the first time), counts it against
    * the daily limit, and starts the chat title in the background so the answer isn't delayed.
    */
@@ -712,13 +908,11 @@ export class AiService {
       throw new NotFoundException('Conversation not found');
     }
 
-    // Counting the message and saving it don't depend on each other
-    const [, savedUserMessageId] = await Promise.all([
-      this.quota.consume(p.quotaSubject),
-      dto.regenerate
-        ? this.prepareRegeneration(conversationId, p.content)
-        : this.prisma.message.create({ data: { conversationId, role: 'user', content: p.content } }).then((m) => m.id),
-    ]);
+    // Counted first: over the daily limit (several sent at once) it throws before anything is saved
+    await this.quota.consume(p.quotaSubject);
+    const savedUserMessageId = dto.regenerate
+      ? await this.prepareRegeneration(conversationId, p.content)
+      : (await this.prisma.message.create({ data: { conversationId, role: 'user', content: p.content } })).id;
     // The files now belong to this message, so the chat shows them when reopened
     if (savedUserMessageId) await this.attachments.linkToMessage(userId, p.attachmentIds, savedUserMessageId);
 
@@ -819,6 +1013,10 @@ export class AiService {
     if (refusesMedia(text)) return null;
     // Greetings ("hi", "hello", "kaise ho", etc.): fast-path out immediately, don't query intent model
     if (GREETING.test(text.trim())) return null;
+    // "mujhe ek php ka page bana ke do with modern design and layout": code, written in the reply.
+    // The intent model once read "design and layout" as a picture (Dec 2026); a clip that is
+    // named outright ("website ka promo video") still goes to the video rules / model below
+    if (asksForCode(text) && !isVideoRequest(text) && !attached.length) return null;
     // Guests can't make pictures; the rules route them to the "log in" answer
     if (!user) return byRules();
 
@@ -869,6 +1067,8 @@ export class AiService {
     const userTier = userTierOf(user);
     const quotaSubject: QuotaSubject = { tier: userTier, userId: user?.id, ip: clientIp, unlimited: isUnlimitedUser(user) };
     if (user && !this.videos.isConfigured()) throw new ServiceUnavailableException('Video creation is not available right now.');
+    // The server is restarting (a deploy): a clip started now could be cut off
+    if (this.shuttingDown) throw new ServiceUnavailableException('Leo is updating right now. Please try the video again in a minute.');
     // Taken from today's allowance now (atomically), so several sent at once can't all pass;
     // guests are asked to log in, as videos are saved to the account
     const mediaKey = await this.quota.reserveMedia(quotaSubject, 'video');
@@ -896,7 +1096,18 @@ export class AiService {
     const promptText = text || 'Bring the attached picture to life';
 
     const prepared: PreparedVideo = {
-      video: { userId: user.id, image, options: { aspectRatio: dto.videoOptions?.aspectRatio, ...(request.gif ? { gif: true } : {}) }, context: request.context },
+      video: {
+        userId: user.id,
+        image,
+        options: {
+          aspectRatio: dto.videoOptions?.aspectRatio,
+          audio: dto.videoOptions?.audio,
+          style: dto.videoOptions?.style,
+          camera: dto.videoOptions?.camera,
+          ...(request.gif ? { gif: true } : {}),
+        },
+        context: request.context,
+      },
       track: { requestId, userId: user.id, conversationId: dto.conversationId, userTier },
       userText: promptText,
       replyId: randomUUID(),
@@ -1120,6 +1331,34 @@ export class AiService {
           .create({ data: { id: prepared.replyId, conversationId: prepared.conversationId, role: 'assistant', content: videoPendingReply(prepared.userText, gif), model: 'video' } })
           .catch((err: Error) => this.logger.warn(`Could not save the video placeholder: ${err.message}`))
       : undefined;
+    // Remembered with the provider's job id, so a restart or crash resumes the clip instead of losing it
+    const durable = pending
+      ? await this.prisma.videoJob
+          .create({
+            data: {
+              messageId: pending.id,
+              userId,
+              conversationId: prepared.conversationId!,
+              gif,
+              prompt: plan.prompt,
+              reply: [plan.reply, plan.note ?? ''].filter(Boolean).join(' '),
+            },
+          })
+          .then(() => true)
+          .catch((err: Error) => {
+            this.logger.warn(`Could not save the video job: ${err.message}`);
+            return false;
+          })
+      : false;
+    const touchJob = (data: Prisma.VideoJobUpdateInput) =>
+      durable && pending
+        ? void this.prisma.videoJob.updateMany({ where: { messageId: pending.id, status: 'running' }, data }).catch(() => undefined)
+        : undefined;
+    // "Still mine": another instance doesn't pick it up while this one is waiting for the clip
+    const heartbeat = durable ? setInterval(() => touchJob({ heartbeatAt: new Date() }), VIDEO_JOB_HEARTBEAT_MS) : undefined;
+    heartbeat?.unref();
+    const onSubmitted = (submitted: SubmittedVideoJob) =>
+      touchJob({ providerJobId: submitted.id, modelId: submitted.modelId, seconds: submitted.seconds, heartbeatAt: new Date() });
 
     const job = (async (): Promise<{ created?: PublicAttachment; reply: string }> => {
       try {
@@ -1134,8 +1373,9 @@ export class AiService {
               conversationId: prepared.conversationId,
               messageId: prepared.conversationId ? prepared.replyId : undefined,
               onRetry: () => (label = gif ? 'Improving your GIF (one more try)…' : 'Improving your video (one more try)…'),
+              onSubmitted,
             })
-          : await this.videos.generate(plan, track.userTier, image);
+          : await this.videos.generate(plan, track.userTier, image, undefined, onSubmitted);
         const quality = video.quality;
         const retryCount = video.retryCount ?? 0;
         // Billing rule: a clip counts against the daily limit when it delivers the request. When the
@@ -1183,6 +1423,7 @@ export class AiService {
           await this.prisma.message.update({ where: { id: pending.id }, data: { content: reply, model: video.model.id } });
           await this.attachments.linkToMessage(userId, [created.id], pending.id);
         }
+        touchJob({ status: 'done' });
         return { created, reply };
       } catch (err) {
         const blocked = err instanceof VideoBlockedError;
@@ -1193,9 +1434,15 @@ export class AiService {
         const reply = blocked ? blockedVideoReply(prepared.userText) : failedVideoReply(prepared.userText);
         // 'video-failed': no longer shown as "being made" when the chat is reopened
         if (pending) await this.prisma.message.update({ where: { id: pending.id }, data: { content: reply, model: 'video-failed' } }).catch(() => undefined);
+        touchJob({ status: 'failed' });
         return { reply };
+      } finally {
+        if (heartbeat) clearInterval(heartbeat);
       }
     })();
+    // A restart waits for this clip (see beforeApplicationShutdown) instead of losing it
+    this.videoJobs.add(job);
+    void job.finally(() => this.videoJobs.delete(job));
 
     // Keep the stream alive (and the user informed) until the clip is ready or the user leaves
     let result: { created?: PublicAttachment; reply: string } | undefined;
@@ -1322,7 +1569,8 @@ export class AiService {
     }
     this.tracker.record(prepared.track, decision, { status: 'success', result });
     this.countSearchIfUsed(prepared, result);
-    const reply = sanitizeAnswer(stripPreamble(result.content), prepared.userText).content;
+    const answer = sanitizeAnswer(stripPreamble(result.content), prepared.userText).content;
+    const reply = result.finishReason === REPETITION ? `${answer}\n\n${repetitionNote(prepared.userText)}` : answer;
 
     if (prepared.conversationId) {
       await this.saveAssistantMessage(prepared.conversationId, prepared.replyId, reply, result);
@@ -1390,8 +1638,9 @@ export class AiService {
     const sources: WebSource[] = [];
     if (decision.webSearch) yield { type: 'status', status: 'searching' };
     // Harder questions show "Thinking" (with a timer) even when the model shares no thinking text,
-    // like ChatGPT; simple ones only show the typing indicator
-    else if (decision.showThinking) yield { type: 'status', status: 'thinking' };
+    // like ChatGPT; every answer says what Leo is doing ("Solving your Sudoku", "Writing the code")
+    // instead of bare dots, which looked stuck while a slow model started (Dec 2026)
+    else yield { type: 'status', status: decision.showThinking ? 'thinking' : 'working', label: prepared.progressLabel };
 
     let result: GenerationResult | undefined;
     try {
@@ -1409,6 +1658,8 @@ export class AiService {
         } else if (ev.type === 'model') {
           // A new attempt (after a fallback) tells the UI to drop the failed attempt's thinking
           yield { type: 'meta', attempt: ++attempt, notice: decision.notice };
+          // ...and that the answer is still coming (the first model was slow or failed)
+          if (attempt > 1) yield { type: 'status', status: 'working', label: 'Still working on it' };
         } else if (ev.type === 'delta') {
           const text = preamble.push(ev.content);
           const safe = text ? answerGuard.push(text) : '';
@@ -1442,6 +1693,11 @@ export class AiService {
       const reply = (shown.trim() ? '\n\n' : '') + identityReply(prepared.userText);
       yield { type: 'chunk', content: reply };
       shown += reply;
+    } else if (result?.finishReason === REPETITION) {
+      // The model was looping and was stopped: say so instead of ending mid-loop
+      const note = `\n\n${repetitionNote(prepared.userText)}`;
+      yield { type: 'chunk', content: note };
+      shown += note;
     }
 
     if (result) {

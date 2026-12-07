@@ -29,8 +29,12 @@ function inlineExclusions(prompt: string, avoid: string[]): string {
  * - generate_audio is sent explicitly (false for a silent clip) to every model that lists it, so a
  *   model whose default is "with sound" does not make, and bill, sound nobody asked for.
  */
+const DEFAULT_REALISTIC_AVOID = ['cgi', '3d render', 'cartoon', 'plastic skin', 'low resolution'];
+
 export function adaptVideoRequest(model: VideoModel, prompt: string, audio: boolean, requirements?: VideoRequirements): AdaptedVideoRequest {
-  const avoid = (requirements?.avoid ?? []).filter(Boolean);
+  const userAvoid = (requirements?.avoid ?? []).filter(Boolean);
+  const isRealistic = requirements?.style === 'realistic' || requirements?.style === 'cinematic';
+  const avoid = userAvoid.length > 0 ? userAvoid : (isRealistic ? DEFAULT_REALISTIC_AVOID : []);
   const optional: Record<string, unknown> = {};
   if (model.audioParam) optional.generate_audio = audio && model.audio;
   const inline = inlineExclusions(prompt, avoid);
@@ -50,4 +54,59 @@ export function retryPrompt(prompt: string, fixes: string[]): string {
   if (!clean.length) return prompt;
   // Restated even when the prompt already says it: the model missed it, so it goes first
   return `${clean.map((f) => `${f}.`).join(' ')} ${prompt}`.slice(0, 3000);
+}
+
+/**
+ * Automatically enriches raw user requests into single-beat dynamic climax shots.
+ * Real users type short phrases ("mouse hitting six", "car racing in rain", "girl dancing").
+ * Video diffusion models need direct action and cinematography framing to show explosive motion.
+ */
+export function smartCinematicEnhancer(rawPrompt: string, requirements?: VideoRequirements): string {
+  let prompt = rawPrompt
+    .replace(/^\s*(?:please\s+)?(?:create|make|generate|produce|render|animate|show(?:\s+me)?|give(?:\s+me)?)\s+(?:an?\s+)?(?:video|clip|reel|animation|short|gif)?\s*(?:of|showing|where|about)?\s*/i, '')
+    .trim();
+  if (!prompt) prompt = rawPrompt.trim();
+
+  const isRealistic = !requirements?.style || requirements.style === 'realistic' || requirements.style === 'cinematic';
+
+  // Cricket / Batting / Six
+  if (/\b(?:cricket|six|sixer|batsman|batting)\b/i.test(prompt)) {
+    if (!/\b(?:swing|impact|hit|mid-swing|soaring|exploding)\b/i.test(prompt)) {
+      prompt = `${prompt}, dynamic slow-motion sports action shot mid-swing powerfully connecting with the cricket ball, the ball soaring high into the sky over the boundary with motion blur, grand stadium floodlights`;
+    }
+  } else if (/\b(?:football|soccer|goal|kick)\b/i.test(prompt)) {
+    if (!/\b(?:kick|mid-air|strike|impact)\b/i.test(prompt)) {
+      prompt = `${prompt}, dynamic explosive kick with motion blur, the ball curving through the air towards the goal net, stadium lights`;
+    }
+  } else if (/\b(?:race|racing|drift|drifting|car chase)\b/i.test(prompt)) {
+    if (!/\b(?:motion blur|asphalt|tire smoke)\b/i.test(prompt)) {
+      prompt = `${prompt}, high speed dynamic tracking shot with motion blur, tire smoke on asphalt, dramatic cinematic lighting`;
+    }
+  } else if (/\b(?:dance|dancing|dancer)\b/i.test(prompt)) {
+    if (!/\b(?:fluid|graceful|motion|choreograph)\b/i.test(prompt)) {
+      prompt = `${prompt}, fluid energetic dance movement, beautiful body motion with natural flow, cinematic studio lighting`;
+    }
+  }
+
+  // Camera direction if selected in requirements
+  if (requirements?.camera && requirements.camera !== 'auto') {
+    const cam = requirements.camera.toLowerCase();
+    if (!new RegExp(cam, 'i').test(prompt)) {
+      const moves: Record<string, string> = {
+        dolly: 'cinematic dolly push camera motion towards the subject',
+        drone: 'FPV drone aerial tracking camera shot',
+        orbit: '360 degree rotational orbit camera movement',
+        pan: 'smooth horizontal panning camera shot tracking the action',
+        static: 'steady locked-off tripod camera shot with natural subject motion',
+      };
+      if (moves[cam]) prompt = `${prompt}, ${moves[cam]}`;
+    }
+  }
+
+  // Visual style & realism
+  if (isRealistic && !/\b(?:35mm|arri|lens|cinematic lighting|photorealistic)\b/i.test(prompt)) {
+    prompt = `${prompt}, 35mm cinematic film aesthetic, volumetric lighting, natural depth of field, crisp realistic textures`;
+  }
+
+  return prompt;
 }

@@ -1,16 +1,33 @@
-import { Inject, Injectable } from '@nestjs/common';
+import { Inject, Injectable, Optional } from '@nestjs/common';
 import { ModelRegistryService } from './model-registry.service.js';
-import { PromptClassifierService } from './layers/prompt-classifier.service.js';
+import { PromptTypeService } from './prompt-types/prompt-type.service.js';
+import { estimateTokens, PromptClassifierService } from './layers/prompt-classifier.service.js';
 import { FamilySelectorService } from './layers/family-selector.service.js';
 import { VersionSelectorService } from './layers/version-selector.service.js';
 import { CostOptimizerService, RoutingError, type CostSelection } from './layers/cost-optimizer.service.js';
 import { COMPLEXITY_RANK, ROUTING_CONFIG, type RoutingConfig } from './config/routing.config.js';
 import { TASK_TYPES } from './llm.types.js';
-import type { CandidateModel, PromptClassification, RegisteredModel, RouteRequest, RoutingDecision, UserTier } from './llm.types.js';
+import type {
+  CandidateModel,
+  PromptClassification,
+  PromptTypeMatch,
+  RegisteredModel,
+  RouteRequest,
+  RoutingDecision,
+  UserTier,
+} from './llm.types.js';
+
+// Prompts shorter than this are matched to prompt types together with the previous user message
+const SHORT_PROMPT_TOKENS = 12;
 
 /**
  * Runs the four routing layers in order and returns the decision. The answer itself is
  * generated afterwards by LlmGatewayService, with exactly one model on the normal path.
+ *
+ * Prompt types (first choice): the prompt is matched to the closest text prompt types with
+ * pgvector, and the model with the highest percentage for them answers, as long as the user's
+ * plan, the request's complexity, its needs and the budget allow it (layers 1, 3 and 4 still
+ * apply). No type close enough, or none of its models eligible: the layers below decide.
  *
  * Hybrid (default): simple requests use the four layers' pick (cheapest good model). Medium and
  * harder ones go to OpenRouter's `openrouter/auto`, which picks the model per prompt; the four
@@ -25,6 +42,8 @@ export class LlmRouterService {
     private readonly versionSelector: VersionSelectorService,
     private readonly costOptimizer: CostOptimizerService,
     @Inject(ROUTING_CONFIG) private readonly config: RoutingConfig,
+    // Without it (tests, or no database), only the four layers route
+    @Optional() private readonly promptTypes?: PromptTypeService,
   ) {}
 
   async route(req: RouteRequest): Promise<RoutingDecision> {
@@ -34,16 +53,34 @@ export class LlmRouterService {
       throw new RoutingError('no_eligible_model', 'The selected model is not available.');
     }
 
-    // Layer 1: what kind of request is this?
-    const classification = await this.classifier.classify(
-      { messages: req.messages, systemPromptTokens: req.systemPromptTokens },
-      req.requestId,
-    );
+    // Layer 1: what kind of request is this? At the same time, the closest prompt types (pgvector)
+    const userTurns = req.messages.filter((m) => m.role === 'user');
+    const latest = userTurns.at(-1)?.content ?? '';
+    // A short reply ("yes", "haan", "make it shorter") means nothing on its own: matched together
+    // with the request it continues
+    const previous = userTurns.at(-2)?.content;
+    const prompt = previous && estimateTokens(latest) < SHORT_PROMPT_TOKENS ? `${previous.slice(-1500)}\n${latest}` : latest;
+    const [classification, typeMatch] = await Promise.all([
+      this.classifier.classify({ messages: req.messages, systemPromptTokens: req.systemPromptTokens }, req.requestId),
+      // A model the user pinned is used as is
+      pinned || !this.promptTypes
+        ? Promise.resolve(null)
+        : this.promptTypes
+            .match(prompt, fileHints(req), req.requestId)
+            .catch(() => null),
+    ]);
     if (req.requiresVision) classification.multimodalRequired = true;
     if (req.extraInputTokens) {
       classification.estimatedInputTokens += req.extraInputTokens;
       const t = classification.estimatedInputTokens;
       classification.contextRequirement = t > 64_000 ? 'large' : t > 8_000 ? 'medium' : 'small';
+    }
+
+    // Prompt types: their models, by percentage, take the place of the family rules and quality
+    // scores (and of the Auto Router). Plan, complexity, context and budget checks still apply.
+    if (typeMatch) {
+      const byType = this.routeByPromptTypes(req, classification, models, typeMatch);
+      if (byType) return byType;
     }
 
     // Layer 2: which model families may handle it?
@@ -101,6 +138,48 @@ export class LlmRouterService {
       // indicator; the "Thinking" block only appears for medium and hard ones
       showThinking: classification.complexity !== 'low',
       sessionId: req.sessionId,
+      ...(typeMatch ? { matchedPromptTypes: typeMatch } : {}),
+    };
+  }
+
+  /**
+   * The matched prompt types' models that this request may use (Layer 3: plan tier for its
+   * complexity, context window, images, JSON), the highest percentage first (Layer 4: budget).
+   * Undefined when none of them qualifies, so the family rules decide instead.
+   */
+  private routeByPromptTypes(
+    req: RouteRequest,
+    c: PromptClassification,
+    models: RegisteredModel[],
+    match: PromptTypeMatch,
+  ): RoutingDecision | undefined {
+    const percents = new Map(match.models.map((m) => [m.modelId, m.percent]));
+    const pool = models.filter((m) => percents.has(m.id));
+    if (pool.length === 0) return undefined;
+    const versions = this.versionSelector.select(c, [...new Set(pool.map((m) => m.family))], pool, req.userTier);
+    // Never a model that is weak at this task, not even as the backup (a Sudoku once fell back to
+    // the weakest maths model and came back wrong)
+    const capable = versions.candidates.filter((x) => x.taskQuality >= this.config.promptTypes.minTaskQuality);
+    const cost = this.costOptimizer.selectByWeight(c, capable, percents, req.userTier);
+    if (!cost) return undefined;
+    const types = match.types.map((t) => `#${t.id} ${t.name} (${t.similarity.toFixed(2)})`).join(', ');
+    return {
+      requestId: req.requestId,
+      classification: c,
+      families: [...new Set(cost.ranked.map((x) => x.model.family))],
+      candidates: cost.ranked,
+      selected: cost.selected,
+      fallbacks: cost.fallbacks,
+      reason: `prompt types: ${types}; ${cost.reason}`,
+      budgetUsd: cost.budgetUsd,
+      minQuality: cost.minQuality,
+      withinPolicy: cost.withinPolicy,
+      maxOutputTokens: this.costOptimizer.maxOutputTokens(cost.selected, c),
+      reasoningEffort: this.versionSelector.reasoningEffort(c),
+      showThinking: c.complexity !== 'low',
+      sessionId: req.sessionId,
+      promptTypes: match,
+      matchedPromptTypes: match,
     };
   }
 
@@ -168,4 +247,18 @@ export class LlmRouterService {
       pricingSource: 'fallback',
     };
   }
+}
+
+/**
+ * Which prompt types the attached files force: Image + text for pictures, Document for documents,
+ * only when they come with the latest message. A picture sent earlier still needs a vision model
+ * (multimodalRequired), but "what is the capital of france" after it is not an image question
+ * (every follow-up after a photo was routed as Image + text, Dec 2026).
+ */
+export function fileHints(req: Pick<RouteRequest, 'requiresVision' | 'extraInputTokens' | 'filesInLatestMessage'>): {
+  vision: boolean;
+  documents: boolean;
+} {
+  if (req.filesInLatestMessage === false) return { vision: false, documents: false };
+  return { vision: !!req.requiresVision, documents: !!req.extraInputTokens && !req.requiresVision };
 }

@@ -18,6 +18,7 @@ import { ChatService } from './chat.service.js';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard.js';
 import type { AuthenticatedRequest } from '../auth/authenticated-request.js';
 import {
+  ConversationPageDto,
   CreateConversationDto,
   MessageFeedbackDto,
   SearchConversationsDto,
@@ -56,9 +57,10 @@ export class ChatController {
   @Get('conversations/:id')
   async getConversation(
     @Param('id', ParseUUIDPipe) id: string,
+    @Query() page: ConversationPageDto,
     @Req() req: AuthenticatedRequest,
   ) {
-    return await this.chatService.getConversation(id, req.user!.id);
+    return await this.chatService.getConversation(id, req.user!.id, page);
   }
 
   @ApiOperation({ summary: 'Update conversation title or metadata' })

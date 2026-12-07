@@ -20,7 +20,7 @@ import { inUserLanguage } from '../images/image-intent.js';
 import { mediaPlannerModel } from '../images/image-generation.service.js';
 import { guessVideoAspect, guessVideoSeconds, lacksVideoSubject, secondsFromContext, spokenLanguage, wantsNoSound } from './video-intent.js';
 import { parseRequirements, requirementsFromText, routeVideo, type RouteDecision, type VideoRequirements } from './video-router.js';
-import { adaptVideoRequest } from './video-prompt-adapter.js';
+import { adaptVideoRequest, smartCinematicEnhancer } from './video-prompt-adapter.js';
 import { loadVideoIntelligenceConfig, VIDEO_INTELLIGENCE_CONFIG, type VideoIntelligenceConfig } from './video-intelligence.config.js';
 import { VideoAnalyticsService } from './video-analytics.service.js';
 
@@ -60,11 +60,18 @@ export interface VideoPlan {
   plannerError?: string;
 }
 
+export type VideoStyleChoice = 'realistic' | 'cinematic' | 'vintage' | 'animation';
+export type VideoCameraChoice = 'auto' | 'static' | 'dolly' | 'drone' | 'orbit' | 'pan';
+
 /** Choices the user made in the "Create video" panel; they win over the planner's guesses. */
 export interface VideoOptions {
   aspectRatio?: VideoAspectRatio;
   // The clip becomes a looping GIF: short, silent, one smooth motion
   gif?: boolean;
+  // Explicit audio toggle from UI (false = silent/fast/cheap, true = with audio)
+  audio?: boolean;
+  style?: VideoStyleChoice;
+  camera?: VideoCameraChoice;
 }
 
 export interface GeneratedVideo {
@@ -78,6 +85,19 @@ export interface GeneratedVideo {
   // Why the models tried first failed, for the admin log
   failures?: string[];
 }
+
+/** A job the provider accepted: what a restarted server needs to pick it up again. */
+export interface SubmittedVideoJob {
+  id: string;
+  modelId: string;
+  seconds: number;
+}
+
+/** One look at a provider job. */
+export type VideoJobState =
+  | { state: 'running'; status?: string }
+  | { state: 'failed'; reason: string }
+  | { state: 'done'; data: Buffer; mediaType: string; costUsd?: number };
 
 /** The video model refused the request for content reasons: another model won't help. */
 export class VideoBlockedError extends HttpException {
@@ -226,6 +246,7 @@ const PLANNER_GUIDE = `You plan a short video clip for an AI video generator. Re
 - audio: true by default: every clip has sound. false only when the user asks for a clip without sound or voice ("without voice", "no sound", "silent", "mute", "bina awaaz", "awaaz nahi chahiye"). When audio is true, end "prompt" with one short sentence describing the sound: the natural ambient sounds of the scene and fitting background music (none if the user says no music), plus the spoken lines when someone should speak (see Speech below). Never invent speech the user did not ask for.
 - prompt: a detailed English prompt for the generator, 40 to 100 words (a simple everyday request toward 40, a detailed one toward 100; up to 150 when characters act and speak), whatever language or spelling the user wrote in (Hindi, Hinglish, broken English, typos, very short or very long messages): work out what they mean and write it clearly. Never add other locations, unrelated characters or objects the user did not ask for; DO add the natural behaviour and the small turn of events that the situation itself implies in real life (see Acting below). Improve how it is filmed and how it looks. Cover the subject, what moves and how (the action developing from start to end, not one motion repeated), the camera, the setting, lighting, mood and style (realistic, cinematic, anime, 3D cartoon). Keep every detail the user gave. Words someone must say go in double quotes, copied exactly (keep their language). Negative constraints: when the user says NOT to show something ("nature mat dikhao", "no text", "avoid cartoons", "don't include people", "yee sab nhi dikhana"), you MUST strictly omit and exclude those elements from the prompt. Never put in things the user explicitly asked to leave out. Speech: when the user wants a narration, voiceover, news anchor, dialogue or someone speaking, write the actual lines to be spoken in double quotes, in the spoken language given below (Hindi is written in Devanagari, e.g. "नमस्कार, भारत टाइम्स में आपका स्वागत है"), taken from the narration or script they gave (here or earlier in the conversation), shortened to fit the clip (about 2 to 3 words per second), and say who speaks, in which language and in what tone ("a warm, emotional female voice narrates in Hindi: ..."). Never leave speech as just "someone speaking in Hindi".
   Keep it focused: video models get confused by crowded prompts. One main subject or group, one situation that develops from start to end in 2 or 3 clear beats, and one camera move (or two blended smoothly). Fit it to the length: about one beat per 3 seconds. A 4 to 5 second clip shows ONE moment done well and big in frame (e.g. the batsman's powerful swing and the ball flying off the bat), not the whole story (no bowling run-up, then the shot, then the crowd, then a celebration). When the user lists many separate effects or elements, keep the one or two that matter most to them and describe those well, instead of listing everything.
+  Action / Sports / Sequences: Real users write multi-step ideas (e.g. "mouse playing cricket and hitting a six", "racing and winning"). AI video generators CANNOT show multi-step sequences in a 4-second clip. You MUST translate their intent into the SINGLE MOST EXCITING CLIMAX MOMENT of that action: for hitting a six, show an intense dynamic shot of the batsman mid-swing, powerful impact connecting with the ball, the ball soaring into the sky with motion blur; for action/sports, show dynamic tracking, high energy motion, dramatic lighting. NEVER describe a static character waiting around.
   The generator makes ONE continuous shot, no scene cuts. Make it lively: the camera moves (slow push-in, pull-out, orbit around the subject, tracking, crane or drone rise), and when the user asks for different angles, zoom in / zoom out, cinematic or dynamic shots, combine those camera moves within the one shot so the view keeps changing. Say "static camera" only when the user asks for a still camera. A dance shows varied moves, not the same step repeated.
 - Acting: whenever people, animals or characters are in the clip, direct them like actors in a real moment, not figures standing and talking. Think how people really behave in that situation and write it: body language and posture, facial expressions, where they look, gestures, and how the others react while one acts or speaks (nod, smirk, gasp, roll their eyes). Tell it as 2 or 3 beats with rough times across the clip: the setup, the moment it builds, and the natural turn or payoff such a situation has in real life. Example, gossiping about someone: the group huddles close and whispers, glancing left, right and over their shoulders to check nobody is listening; one leans in with a sly grin while the others smirk and nod; then one notices the person they are talking about walking up behind them, eyes go wide, a sharp whisper "Shh! He's right behind you!", everyone freezes, falls silent and straightens up with an innocent look. Keep the user's characters and setting; the turn comes from the situation, it is not a new scene.
 - requirements: what the finished clip must get right, used to choose the model and to check the clip afterwards. subject: the main subject in a few words; action: what it does; camera: the camera move; setting: where; style: "realistic", "cinematic" (ads, product, travel, drone, film look), "animation" (anime, cartoon, 3D animation) or "stylised" (painting, sketch, pixel art); must_show: up to 5 short, visible things the user explicitly asked for that someone could check in the frames ("a red umbrella", "the girl waves"), never moods or sounds; avoid: the things the user said NOT to show, in a few words each; complexity: "simple" for an everyday clip, "detailed" for an ad, invitation, product or travel shot or a request with many details; priorities: up to 3 of realism, motion, cinematic, animation, detail, adherence, audio, most important first.
@@ -364,14 +385,16 @@ export class VideoGenerationService {
     // Said in this message, else earlier in the chat ("10 second ka video" … "isme fireworks bhi daalo")
     const said = guessVideoSeconds(text) ?? secondsFromContext(context);
     const seconds = Math.min(said ?? (gif ? GIF_SECONDS : 5), gif ? MAX_GIF_SECONDS : Infinity, maxVideoSeconds(tier));
-    // Videos have sound by default (ambience, music, speech when someone talks); silent only when
-    // the user says so ("without voice", "bina awaaz"). A GIF never has sound.
-    const audio = !gif && !wantsNoSound(text);
+    // Videos have sound by default if asked or unspecified; options.audio allows silent mode
+    const audio = !gif && (options.audio !== undefined ? options.audio : !wantsNoSound(text));
+    const fallbackRequirements = requirementsFromText(text, audio);
+    if (options.style) fallbackRequirements.style = options.style === 'vintage' ? 'cinematic' : options.style;
+    if (options.camera && options.camera !== 'auto') fallbackRequirements.camera = options.camera;
     const fallback: VideoPlan = {
       aspectRatio: options.aspectRatio ?? guessVideoAspect(text),
       seconds,
       audio,
-      prompt: text.trim(),
+      prompt: smartCinematicEnhancer(text.trim(), fallbackRequirements),
       reply: defaultReply(text, gif),
       blocked: false,
       method: 'rules',
@@ -379,8 +402,8 @@ export class VideoGenerationService {
     // A GIF is short on purpose: no note about its length
     const written = gif ? undefined : guessVideoSeconds(text);
     if (written) fallback.askedSeconds = written;
+    fallback.requirements = fallbackRequirements;
     fallback.modelId = this.modelsToTry(fallback, tier, fromImage)[0]?.id;
-    fallback.requirements = requirementsFromText(text, audio);
     // "video banao" with nothing in the chat to go on: ask what to show instead of inventing a scene
     if (!fromImage && !context?.trim() && lacksVideoSubject(text)) return { ...fallback, prompt: '', ask: true, reply: askSubjectReply(text, gif) };
     if (!this.client.isConfigured()) return this.applyRouting(fallback, tier, fromImage);
@@ -388,7 +411,7 @@ export class VideoGenerationService {
     const primary = mediaPlannerModel(this.routingConfig, process.env.VIDEO_PLANNER_MODEL || process.env.IMAGE_PLANNER_MODEL);
     // A second, different cheap model when the first gives no usable plan (a refusal in prose, an
     // outage): without a plan the raw request goes to the video model unimproved
-    const backup = process.env.VIDEO_PLANNER_FALLBACK_MODEL || this.routingConfig.classifier.llmModel;
+    const backup = process.env.VIDEO_PLANNER_FALLBACK_MODEL || (primary === this.routingConfig.classifier.llmModel ? 'anthropic/claude-haiku-5.5' : this.routingConfig.classifier.llmModel);
     try {
       const askPlanner = async (withPicture: boolean, model: string) => {
         const res = await this.client.complete({
@@ -412,6 +435,9 @@ export class VideoGenerationService {
               (fromImage ? (withPicture && image ? IMAGE_NOTE : IMAGE_UNSEEN_NOTE) : '') +
               (gif ? GIF_NOTE : '') +
               (options.aspectRatio ? `\n\nThe user chose the shape ${options.aspectRatio}: use exactly that.` : '') +
+              (options.style ? `\n\nThe user chose the visual style "${options.style}": make sure the prompt uses this aesthetic.` : '') +
+              (options.camera && options.camera !== 'auto' ? `\n\nThe user chose camera movement "${options.camera}": direct the virtual camera using ${options.camera}.` : '') +
+              (options.audio !== undefined ? `\n\nThe user chose audio: ${options.audio ? 'with sound' : 'silent / no audio'}.` : '') +
               (audio ? SPEECH_NOTE(spokenLanguage(text)) : '') +
               (context ? CONTEXT_NOTE(context) : ''),
           },
@@ -514,7 +540,13 @@ export class VideoGenerationService {
   }
 
   /** Makes the clip with the chosen model, trying one backup when a model fails. */
-  async generate(plan: VideoPlan, tier: UserTier, image?: string, onStatus?: (status: string) => void): Promise<GeneratedVideo> {
+  async generate(
+    plan: VideoPlan,
+    tier: UserTier,
+    image?: string,
+    onStatus?: (status: string) => void,
+    onSubmitted?: (job: SubmittedVideoJob) => void,
+  ): Promise<GeneratedVideo> {
     if (!this.isConfigured()) throw new ServiceUnavailableException('Video creation is not available right now.');
     const models = this.modelsToTry(plan, tier, !!image);
     const startedAt = Date.now();
@@ -525,7 +557,7 @@ export class VideoGenerationService {
       const model = models[i];
       const seconds = closestDuration(model, plan.seconds, maxVideoSeconds(tier));
       try {
-        const video = await this.callModel(model, plan, seconds, image, onStatus);
+        const video = await this.callModel(model, plan, seconds, image, onStatus, onSubmitted);
         return { ...video, model, seconds, latencyMs: Date.now() - startedAt, fallbackCount: i, ...(failures.length ? { failures } : {}) };
       } catch (err) {
         if (err instanceof VideoBlockedError) throw err;
@@ -572,7 +604,51 @@ export class VideoGenerationService {
     return { submit, job, message: String(job?.error?.message ?? job?.error ?? `HTTP ${submit.status}`) };
   }
 
-  private async callModel(model: VideoModel, plan: VideoPlan, seconds: number, image?: string, onStatus?: (status: string) => void) {
+  /**
+   * Polls a job once: still running, failed (with the provider's reason) or done (the clip is
+   * downloaded). Used while waiting, and by VideoRecoveryService for a job a restart left behind.
+   * A poll that doesn't get through counts as running (tried again later).
+   */
+  async checkJob(jobId: string, missingIsFailed = false): Promise<VideoJobState> {
+    const poll = await this.fetchImpl(`${this.settings.baseUrl}/videos/${encodeURIComponent(jobId)}`, {
+      headers: this.headers(),
+      signal: AbortSignal.timeout(30_000),
+    }).catch(() => undefined);
+    if (!poll?.ok) {
+      // The provider no longer knows the job (when resuming one): it will never finish
+      if (missingIsFailed && poll?.status === 404) return { state: 'failed', reason: 'job not found' };
+      return { state: 'running' };
+    }
+    const state: any = await poll.json().catch(() => ({}));
+    if (state.status === 'completed') {
+      const content = await this.fetchImpl(`${this.settings.baseUrl}/videos/${encodeURIComponent(jobId)}/content?index=0`, {
+        headers: this.headers(),
+        signal: AbortSignal.timeout(120_000),
+      });
+      if (!content.ok) throw new Error(`Video download failed (HTTP ${content.status})`);
+      const type = content.headers.get('content-type') ?? '';
+      const cost = Number(state.usage?.cost);
+      return {
+        state: 'done',
+        data: Buffer.from(await content.arrayBuffer()),
+        mediaType: /^video\/(mp4|webm|quicktime)$/.test(type) ? type : 'video/mp4',
+        costUsd: Number.isFinite(cost) ? cost : undefined,
+      };
+    }
+    if (['failed', 'cancelled', 'expired'].includes(state.status)) {
+      return { state: 'failed', reason: String(state.error?.message ?? state.error ?? state.status) };
+    }
+    return { state: 'running', status: typeof state.status === 'string' ? state.status : undefined };
+  }
+
+  private async callModel(
+    model: VideoModel,
+    plan: VideoPlan,
+    seconds: number,
+    image?: string,
+    onStatus?: (status: string) => void,
+    onSubmitted?: (job: SubmittedVideoJob) => void,
+  ) {
     // The prompt and optional fields as this model takes them (negative prompt, generate_audio)
     const adapted = adaptVideoRequest(model, plan.prompt, plan.audio, plan.requirements);
     const base = {
@@ -589,35 +665,23 @@ export class VideoGenerationService {
       ({ submit, job, message } = await this.submitJob({ ...base, prompt: adapted.promptWithoutOptional }));
     }
     if (!submit.ok || !job?.id) throw this.failure(model, submit.status, message);
+    try {
+      onSubmitted?.({ id: String(job.id), modelId: model.id, seconds });
+    } catch {
+      // Remembering the job is best effort; the clip is still made
+    }
 
     const deadline = Date.now() + JOB_TIMEOUT_MS;
     while (Date.now() < deadline) {
       await new Promise((r) => setTimeout(r, this.pollIntervalMs));
-      const poll = await this.fetchImpl(`${this.settings.baseUrl}/videos/${encodeURIComponent(job.id)}`, {
-        headers: this.headers(),
-        signal: AbortSignal.timeout(30_000),
-      }).catch(() => undefined);
-      // A failed poll is retried on the next round
-      if (!poll?.ok) continue;
-      const state: any = await poll.json().catch(() => ({}));
-      if (typeof state.status === 'string') onStatus?.(state.status);
-      if (state.status === 'completed') {
-        const content = await this.fetchImpl(`${this.settings.baseUrl}/videos/${encodeURIComponent(job.id)}/content?index=0`, {
-          headers: this.headers(),
-          signal: AbortSignal.timeout(120_000),
-        });
-        if (!content.ok) throw new Error(`Video download failed (HTTP ${content.status})`);
-        const type = content.headers.get('content-type') ?? '';
-        const cost = Number(state.usage?.cost);
-        return {
-          data: Buffer.from(await content.arrayBuffer()),
-          mediaType: /^video\/(mp4|webm|quicktime)$/.test(type) ? type : 'video/mp4',
-          costUsd: Number.isFinite(cost) ? cost : undefined,
-        };
+      const result = await this.checkJob(String(job.id));
+      if (result.state === 'running') {
+        if (result.status) onStatus?.(result.status);
+        continue;
       }
-      if (['failed', 'cancelled', 'expired'].includes(state.status)) {
-        throw this.failure(model, 200, String(state.error?.message ?? state.error ?? state.status));
-      }
+      onStatus?.(result.state === 'done' ? 'completed' : 'failed');
+      if (result.state === 'failed') throw this.failure(model, 200, result.reason);
+      return { data: result.data, mediaType: result.mediaType, costUsd: result.costUsd };
     }
     throw new Error(`Video job ${job.id} took longer than ${JOB_TIMEOUT_MS / 60_000} minutes`);
   }

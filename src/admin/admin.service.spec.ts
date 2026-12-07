@@ -9,12 +9,18 @@ describe('admin role', () => {
     else process.env.ADMIN_EMAILS = original;
   });
 
-  it('makes the team email an admin once it is verified', () => {
-    delete process.env.ADMIN_EMAILS;
-    expect(isAdminEmail(' Teams.TSKIndia@gmail.com ')).toBe(true);
-    expect(effectiveRole({ email: 'teams.tskindia@gmail.com', role: 'user', emailVerified: true })).toBe('admin');
-    expect(effectiveRole({ email: 'teams.tskindia@gmail.com', role: 'user', emailVerified: false })).toBe('user');
+  it('makes an ADMIN_EMAILS address an admin once it is verified', () => {
+    process.env.ADMIN_EMAILS = 'team@example.com';
+    expect(isAdminEmail(' Team@Example.com ')).toBe(true);
+    expect(effectiveRole({ email: 'team@example.com', role: 'user', emailVerified: true })).toBe('admin');
+    expect(effectiveRole({ email: 'team@example.com', role: 'user', emailVerified: false })).toBe('user');
     expect(effectiveRole({ email: 'someone@example.com', role: 'user', emailVerified: true })).toBe('user');
+  });
+
+  it('has no built-in admin when ADMIN_EMAILS is not set', () => {
+    delete process.env.ADMIN_EMAILS;
+    expect(isAdminEmail('teams.tskindia@gmail.com')).toBe(false);
+    expect(effectiveRole({ email: 'teams.tskindia@gmail.com', role: 'user', emailVerified: true })).toBe('user');
   });
 
   it('uses ADMIN_EMAILS when set, and keeps admins set in the database', () => {

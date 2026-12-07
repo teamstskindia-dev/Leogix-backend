@@ -1,6 +1,6 @@
 import { Inject, Injectable, Logger, Optional } from '@nestjs/common';
 import type { UserTier } from '../llm/llm.types.js';
-import { VideoBlockedError, VideoGenerationService, type GeneratedVideo, type VideoPlan } from './video-generation.service.js';
+import { VideoBlockedError, VideoGenerationService, type GeneratedVideo, type SubmittedVideoJob, type VideoPlan } from './video-generation.service.js';
 import { VideoQualityService, type QualityCheck, type VideoQualityReport } from './video-quality.service.js';
 import { VideoAnalyticsService, type VideoAttemptLog } from './video-analytics.service.js';
 import { loadVideoIntelligenceConfig, VIDEO_INTELLIGENCE_CONFIG, type VideoIntelligenceConfig } from './video-intelligence.config.js';
@@ -20,6 +20,8 @@ export interface IntelligentVideoInput {
   messageId?: string;
   // Called when a retry starts, so the page can say the clip is being improved
   onRetry?: () => void;
+  // Called with the provider's job once it is accepted (kept so a restart can resume it)
+  onSubmitted?: (job: SubmittedVideoJob) => void;
 }
 
 export interface IntelligentVideo extends GeneratedVideo {
@@ -68,7 +70,7 @@ export class VideoIntelligenceService {
 
     let first: GeneratedVideo;
     try {
-      first = await this.videos.generate(plan, tier, image);
+      first = await this.videos.generate(plan, tier, image, undefined, input.onSubmitted);
     } catch (err) {
       this.analytics.record(this.attemptLog(input, requirements, 0, plan, { failed: err as Error }));
       throw err;
@@ -105,7 +107,7 @@ export class VideoIntelligenceService {
     let second: GeneratedVideo | undefined;
     let secondError: Error | undefined;
     try {
-      second = await this.videos.generate(retry.plan, tier, image);
+      second = await this.videos.generate(retry.plan, tier, image, undefined, input.onSubmitted);
     } catch (err) {
       secondError = err as Error;
       this.logger.warn(`[${input.requestId}] Retry failed (${secondError.message}); delivering the first clip`);

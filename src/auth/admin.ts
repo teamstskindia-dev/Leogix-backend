@@ -1,11 +1,10 @@
 import { CanActivate, ExecutionContext, ForbiddenException, Injectable } from '@nestjs/common';
 import type { AuthenticatedRequest } from './authenticated-request.js';
 
-// Accounts that are always admins. ADMIN_EMAILS (comma-separated) replaces this list when set.
-const DEFAULT_ADMIN_EMAILS = 'teams.tskindia@gmail.com';
-
+// Admin accounts come only from ADMIN_EMAILS (comma-separated) or role "admin" in the database:
+// no address is built into the code
 export function isAdminEmail(email: string): boolean {
-  const list = (process.env.ADMIN_EMAILS ?? DEFAULT_ADMIN_EMAILS)
+  const list = (process.env.ADMIN_EMAILS ?? '')
     .split(',')
     .map((e) => e.trim().toLowerCase())
     .filter(Boolean);

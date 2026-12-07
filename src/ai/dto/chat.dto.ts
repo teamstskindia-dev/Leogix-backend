@@ -58,11 +58,23 @@ export class ImageOptionsDto {
   aspectRatio?: '1:1' | '16:9' | '9:16' | '4:3' | '3:4';
 }
 
-// Shape the user picked in the "Create video" panel
+// Options the user picked in the "Create video" panel (Higgsfield style controls)
 export class VideoOptionsDto {
   @IsOptional()
   @IsIn(['16:9', '9:16', '1:1'])
   aspectRatio?: '16:9' | '9:16' | '1:1';
+
+  @IsOptional()
+  @IsBoolean()
+  audio?: boolean;
+
+  @IsOptional()
+  @IsIn(['realistic', 'cinematic', 'vintage', 'animation'])
+  style?: 'realistic' | 'cinematic' | 'vintage' | 'animation';
+
+  @IsOptional()
+  @IsIn(['auto', 'static', 'dolly', 'drone', 'orbit', 'pan'])
+  camera?: 'auto' | 'static' | 'dolly' | 'drone' | 'orbit' | 'pan';
 }
 
 export class ChatRequestDto {

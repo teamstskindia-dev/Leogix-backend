@@ -31,6 +31,8 @@ export function validateResponse(
   }
 
   if (finishReason === 'length') return { outcome: 'truncated', hardFailure: false };
+  // Stopped by the gateway because it was looping; what came before the loop is kept
+  if (finishReason === 'repetition') return { outcome: 'repetitive', hardFailure: false };
 
   if (c.codingRequired && c.taskType === 'coding' && c.complexity !== 'low' && !/```|`[^`]+`/.test(content)) {
     return { outcome: 'missing_code', hardFailure: false };

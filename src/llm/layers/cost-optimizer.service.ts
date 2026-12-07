@@ -10,6 +10,8 @@ const LATENCY_RANK: Record<LatencyClass, number> = { fast: 0, medium: 1, slow: 2
 // Candidates within this much of the cheapest price are treated as "same cost", so the
 // better model wins instead of one that is a fraction of a cent cheaper.
 const NEAR_CHEAPEST = 1.1;
+// Lowest task quality (1-10) a backup below the quality bar may have
+const MIN_BACKUP_QUALITY = 6;
 
 export class RoutingError extends Error {
   constructor(
@@ -78,6 +80,39 @@ export class CostOptimizerService {
     return withPaidBackup([...near, ...rest]);
   }
 
+  /**
+   * Prompt-type routing: among the eligible models (plan, complexity, context already checked),
+   * the one with the highest percentage for the matched types, within the plan's per-request
+   * budget; equal percentages go to the cheaper one. Null when none is affordable.
+   */
+  selectByWeight(
+    c: PromptClassification,
+    candidates: CandidateModel[],
+    percents: Map<string, number>,
+    userTier: UserTier,
+  ): CostSelection | null {
+    const budgetUsd = this.config.userTiers[userTier].maxRequestCostUsd;
+    const pct = (x: CandidateModel) => percents.get(x.model.id) ?? 0;
+    const ranked = withPaidBackup(
+      candidates
+        .filter((x) => x.estimatedCostUsd <= budgetUsd)
+        .sort((a, b) => pct(b) - pct(a) || a.estimatedCostUsd - b.estimatedCostUsd),
+    );
+    if (ranked.length === 0) return null;
+    const [selected, ...fallbacks] = ranked;
+    return {
+      selected,
+      fallbacks,
+      ranked,
+      budgetUsd,
+      minQuality: 0,
+      withinPolicy: true,
+      reason:
+        `${c.taskType}/${c.complexity}: ${pct(selected)}% for the matched prompt types, highest of ${ranked.length} eligible model(s)` +
+        ` within $${budgetUsd} budget (est $${selected.estimatedCostUsd.toFixed(6)})`,
+    };
+  }
+
   maxOutputTokens(candidate: CandidateModel, c: PromptClassification): number {
     // Generous headroom over the answer estimate so replies are not cut off, but bounded for cost.
     // Thinking models also get a reasoning allowance, since their thinking counts against max_tokens.
@@ -99,9 +134,12 @@ export class CostOptimizerService {
     }
 
     const qualified = candidates.filter((x) => x.taskQuality >= minQuality);
+    // Small talk and simple questions: the cheapest good model, on every plan (before, a quality
+    // tie was settled by reliability, which always picked the pricier Claude Haiku for "hi")
+    const simple = c.complexity === 'low' && this.config.cheapestForSimple.includes(c.taskType);
     const affordableQualified = this.rank(
       qualified.filter((x) => x.estimatedCostUsd <= budgetUsd),
-      pinned ? 'cheapest' : this.config.userTiers[userTier].strategy,
+      pinned || simple ? 'cheapest' : this.config.userTiers[userTier].strategy,
     );
 
     if (affordableQualified.length > 0) {
@@ -111,7 +149,8 @@ export class CostOptimizerService {
       const fallbacks = qualifiedBackups.length
         ? qualifiedBackups
         : candidates
-            .filter((x) => x !== selected && x.estimatedCostUsd <= budgetUsd)
+            // Never one that is weak at this task (a puzzle answered by the weakest maths model)
+            .filter((x) => x !== selected && x.estimatedCostUsd <= budgetUsd && x.taskQuality >= MIN_BACKUP_QUALITY)
             .sort((a, b) => b.taskQuality - a.taskQuality || a.estimatedCostUsd - b.estimatedCostUsd)
             .slice(0, 1);
       return {

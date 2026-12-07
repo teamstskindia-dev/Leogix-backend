@@ -29,6 +29,8 @@ function makeService(
     },
     authToken: { deleteMany: vi.fn().mockResolvedValue({ count: 1 }) },
     llmRequestLog: { updateMany: vi.fn().mockResolvedValue({ count: 0 }) },
+    videoGenerationLog: { updateMany: vi.fn().mockResolvedValue({ count: 0 }) },
+    attachment: { findMany: vi.fn().mockResolvedValue([]) },
     $transaction: vi.fn(async (ops: Promise<unknown>[]) => Promise.all(ops)),
   };
   const jwt = { sign: vi.fn().mockReturnValue('signed.jwt') };
@@ -49,14 +51,15 @@ function makeService(
     appUrl: 'https://app.test',
     isConfigured: vi.fn().mockReturnValue(opts.mailConfigured ?? false),
   };
-  const service = new AuthService(prisma as any, jwt as any, config as any, tokens as any, mail as any);
+  const storage = { removeMany: vi.fn().mockResolvedValue(undefined), forget: vi.fn() };
+  const service = new AuthService(prisma as any, jwt as any, config as any, tokens as any, mail as any, storage as any);
 
   const verify = vi.fn().mockImplementation(async () => {
     if (opts.payload instanceof Error) throw opts.payload;
     return { getPayload: () => opts.payload };
   });
   (service as any).googleClient = { verifyIdToken: verify };
-  return { service, prisma, verify, jwt, tokens, mail };
+  return { service, prisma, verify, jwt, tokens, mail, storage };
 }
 
 const googlePayload = {
@@ -208,6 +211,17 @@ describe('AuthService sessions and account recovery', () => {
     await service.deleteAccount('u1', 'DELETE');
     expect(prisma.llmRequestLog.updateMany).toHaveBeenCalledWith({ where: { userId: 'u1' }, data: { userId: null, conversationId: null } });
     expect(prisma.user.delete).toHaveBeenCalledWith({ where: { id: 'u1' } });
+  });
+
+  it('deleting the account removes its files from storage and its prompts from the video logs', async () => {
+    const { service, prisma, storage } = makeService();
+    prisma.attachment.findMany.mockResolvedValue([{ storagePath: 'u1/a.png' }, { storagePath: 'u1/generated/b.mp4' }]);
+    await service.deleteAccount('u1', 'DELETE');
+    expect(prisma.videoGenerationLog.updateMany).toHaveBeenCalledWith({
+      where: { userId: 'u1' },
+      data: { userId: null, conversationId: null, messageId: null, prompt: null },
+    });
+    expect(storage.removeMany).toHaveBeenCalledWith(['u1/a.png', 'u1/generated/b.mp4']);
   });
 });
 

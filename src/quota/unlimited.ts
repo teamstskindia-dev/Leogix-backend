@@ -18,12 +18,23 @@ function readDiskEmails(): string[] {
   }
 }
 
+// The .env file is read again at most once a minute (an edit still applies without a restart),
+// never on every request: this is asked several times per message
+const DISK_CACHE_MS = 60_000;
+let diskCache: { at: number; emails: string[] } | undefined;
+
+function cachedDiskEmails(): string[] {
+  const now = Date.now();
+  if (!diskCache || now - diskCache.at > DISK_CACHE_MS) diskCache = { at: now, emails: readDiskEmails() };
+  return diskCache.emails;
+}
+
 export function unlimitedEmails(env: Record<string, string | undefined> = process.env): Set<string> {
   const fromEnv = (env.QUOTA_UNLIMITED_EMAILS ?? '')
     .split(',')
     .map((e) => e.trim().toLowerCase())
     .filter(Boolean);
-  const fromDisk = env === process.env ? readDiskEmails() : [];
+  const fromDisk = env === process.env ? cachedDiskEmails() : [];
   return new Set([...fromEnv, ...fromDisk]);
 }
 
