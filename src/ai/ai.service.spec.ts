@@ -1,5 +1,5 @@
 import { BadRequestException, ForbiddenException, HttpException, NotFoundException } from '@nestjs/common';
-import { AiService, userTierOf, withPictureNote } from './ai.service.js';
+import { AiService, conversationContext, followUpSubject, recentContext, userTierOf, withEarlierContext, withPictureNote } from './ai.service.js';
 
 // GIFs are made from the clip with ffmpeg; the tests decide what the conversion returns
 const gifMock = vi.hoisted(() => ({ videoToGif: vi.fn(async () => Buffer.from('GIF89a')) }));
@@ -568,7 +568,8 @@ describe('AiService image creation', () => {
     const prepared = await service.prepare({ conversationId: CONV_ID, messages: [{ role: 'user', content: 'remove the background', attachmentIds: [FILE] }] }, OWNER as any);
     await collect(service.streamImage(prepared as any));
     // The planner also sees the photo itself, so its prompt matches what is in it
-    expect(images.plan).toHaveBeenCalledWith('remove the background', 1, expect.any(String), 'free', undefined, '', ['data:image/jpeg;base64,AAA']);
+    // (no earlier message: nothing for a short follow-up to continue)
+    expect(images.plan).toHaveBeenCalledWith('remove the background', 1, expect.any(String), 'free', undefined, '', ['data:image/jpeg;base64,AAA'], undefined);
     expect(images.generate.mock.calls[0][2]).toEqual(['data:image/jpeg;base64,AAA']);
   });
 
@@ -1153,17 +1154,17 @@ describe('AiService: a Sudoku photo', () => {
   });
 
   // Real chat, Dec 2026: the one vision model stalled on the photo, the read timed out and the
-  // answer was the well-known example grid. Two models read at once; the first whole grid wins.
+  // answer was the well-known example grid. Two strong models read at once; the first whole grid wins.
   it('reads the photo with the second model when the first one stalls', async () => {
     const { service, client } = setup();
     client.complete.mockImplementation(async (p: any) => {
-      if (p.model === 'anthropic/claude-haiku-5.5') throw new Error('Request timed out');
+      if (p.model === 'anthropic/claude-sonnet-5.5') throw new Error('Request timed out');
       return { content: JSON.stringify({ rows: ROWS }) };
     });
     const prepared = await service.prepareChat(withPhoto('solve this'), OWNER as any);
     const models = client.complete.mock.calls.map((c: any[]) => c[0]).filter((p: any) => p.requestId.endsWith(':sudoku-picture'));
-    expect(models.map((p: any) => p.model)).toEqual(['anthropic/claude-haiku-5.5', 'google/gemini-2.5-flash-lite']);
-    // Haiku copies digits without thinking (thinking made it slow enough to time out)
+    expect(models.map((p: any) => p.model)).toEqual(['anthropic/claude-sonnet-5.5', 'moonshotai/kimi-k2.6']);
+    // Sonnet copies digits without thinking (thinking made the first pass slow enough to time out)
     expect(models[0].reasoningEffort).toBe('none');
     expect(models[1].reasoningEffort).toBeUndefined();
     expect(prepared.messages[0].content).toContain('5 3 4 | 6 7 8 | 9 1 2');
@@ -1178,7 +1179,7 @@ describe('AiService: a Sudoku photo', () => {
   it('uses the read that can be solved, not the misread that came back first', async () => {
     const { service, client } = setup();
     client.complete.mockImplementation((p: any) =>
-      p.requestId.endsWith(':sudoku-picture') ? (p.model === 'google/gemini-2.5-flash-lite' ? later(1, MISREAD) : later(20, PHOTO)) : later(0, []),
+      p.requestId.endsWith(':sudoku-picture') ? (p.model === 'moonshotai/kimi-k2.6' ? later(1, MISREAD) : later(20, PHOTO)) : later(0, []),
     );
     const prepared = await service.prepareChat(withPhoto('solve this sudoku and tell me step by step how u solved'), OWNER as any);
     const system = systemText(prepared);
@@ -1190,22 +1191,25 @@ describe('AiService: a Sudoku photo', () => {
   it('re-reads with a stronger model when every read breaks the rules', async () => {
     const { service, client } = setup();
     client.complete.mockImplementation((p: any) =>
-      !p.requestId.endsWith(':sudoku-picture') ? later(0, []) : p.model === 'anthropic/claude-sonnet-5.5' ? later(1, PHOTO) : later(1, MISREAD),
+      !p.requestId.endsWith(':sudoku-picture') ? later(0, []) : p.requestId.includes(':sudoku-picture') && p.reasoningEffort === 'medium' ? later(1, PHOTO) : later(1, MISREAD),
     );
     const prepared = await service.prepareChat(withPhoto('solve this sudoku'), OWNER as any);
-    const recheck = readCalls(client).map((c: any[]) => c[0]).find((p: any) => p.model === 'anthropic/claude-sonnet-5.5');
+    const recheck = readCalls(client).map((c: any[]) => c[0]).find((p: any) => p.reasoningEffort === 'medium');
     expect(recheck.messages[0].content).toContain('column 6 has two 8s');
-    expect(systemText(prepared)).not.toContain("can't be solved");
+    expect(systemText(prepared)).not.toContain('Draft OCR reading');
     expect(systemText(prepared)).toContain('. . . | . 7 . | . . .');
   });
 
-  it('shows the misread grid in a code block and asks to check it when the re-read is wrong too', async () => {
+  it('shows the draft OCR grid and upgrades reasoning to high so the model fixes & solves when re-read fails too', async () => {
     const { service, client } = setup();
     client.complete.mockImplementation((p: any) => (p.requestId.endsWith(':sudoku-picture') ? later(1, MISREAD) : later(0, [])));
     const prepared = await service.prepareChat(withPhoto('solve this sudoku'), OWNER as any);
     const system = systemText(prepared);
-    expect(system).toContain("can't be solved as written: column 6 has two 8s");
+    expect(system).toContain('column 6 has two 8s');
     expect(system).toContain('```\n. . . | . . 7 | . . .');
+    expect(system).toContain('ALWAYS output both the corrected puzzle grid and the complete solved grid');
+    expect(prepared.decision.classification.complexity).toBe('high');
+    expect(prepared.decision.reasoningEffort).toBe('high');
     // The two quick reads and one re-check, no more
     expect(readCalls(client)).toHaveLength(3);
   });
@@ -1213,7 +1217,7 @@ describe('AiService: a Sudoku photo', () => {
   it('does not wait for the slower model once a read has exactly one solution', async () => {
     const { service, client } = setup();
     client.complete.mockImplementation((p: any) =>
-      !p.requestId.endsWith(':sudoku-picture') ? later(0, []) : p.model === 'google/gemini-2.5-flash-lite' ? later(1, ROWS) : new Promise(() => {}),
+      !p.requestId.endsWith(':sudoku-picture') ? later(0, []) : p.model === 'moonshotai/kimi-k2.6' ? later(1, ROWS) : new Promise(() => {}),
     );
     const prepared = await service.prepareChat(withPhoto('solve this'), OWNER as any);
     expect(systemText(prepared)).toContain('5 3 4 | 6 7 8 | 9 1 2');
@@ -1227,6 +1231,98 @@ describe('AiService: a Sudoku photo', () => {
     expect(system).toContain('could not read it automatically');
     expect(system).toContain('Never give a well-known example Sudoku');
     expect(prepared.decision.webSearchOnDemand).toBeFalsy();
+  });
+
+  it('falls back to the stronger re-check model when first reads return malformed rows', async () => {
+    const { service, client } = setup();
+    client.complete.mockImplementation(async (p: any) => {
+      if (!p.requestId.endsWith(':sudoku-picture')) return { content: '' };
+      if (p.model === 'anthropic/claude-sonnet-5.5') return { content: JSON.stringify({ rows: PHOTO }) };
+      return { content: JSON.stringify({ rows: ['.................', ...PHOTO.slice(1)] }) };
+    });
+    const prepared = await service.prepareChat(withPhoto('solve this'), OWNER as any);
+    expect(readCalls(client).map((c: any[]) => c[0].model)).toContain('anthropic/claude-sonnet-5.5');
+    expect(readCalls(client)[0][0].jsonMode).toBe(true);
+    expect(systemText(prepared)).toContain('. . . | . 7 . | . . .');
+  });
+
+  it('promotes a strong multimodal model when the Sudoku picture could not be read automatically', async () => {
+    const { service, client } = setup();
+    const sonnet = {
+      id: 'anthropic/claude-sonnet-5.5',
+      displayName: 'Claude Sonnet 5.5',
+      family: 'claude',
+      tier: 'premium',
+      available: true,
+      multimodal: true,
+      contextWindow: 1_000_000,
+      quality: { logical: 9 },
+      pricing: { source: 'live' },
+    };
+    const lite = {
+      id: 'google/gemini-2.5-flash-lite',
+      displayName: 'Gemini 2.5 Flash Lite',
+      family: 'gemini',
+      tier: 'economy',
+      available: true,
+      multimodal: true,
+      contextWindow: 1_000_000,
+      quality: { logical: 5 },
+      pricing: { source: 'live' },
+    };
+    (service as any).registry = { getModels: () => [lite, sonnet] };
+    (service as any).router.route.mockResolvedValueOnce({
+      requestId: 'req-sudoku',
+      classification: { taskType: 'mathematical', complexity: 'low', estimatedInputTokens: 1000, estimatedOutputTokens: 300 },
+      selected: { model: lite, taskQuality: 5, estimatedInputTokens: 1000, estimatedOutputTokens: 300, estimatedCostUsd: 0.001, pricingSource: 'live' },
+      fallbacks: [],
+      candidates: [],
+      reason: 'test',
+    });
+    client.complete.mockRejectedValue(new Error('Request timed out'));
+    const prepared = await service.prepareChat(withPhoto('solve this'), OWNER as any);
+    expect(prepared.decision.selected.model.id).toBe('anthropic/claude-sonnet-5.5');
+    expect(prepared.decision.classification.complexity).toBe('high');
+    expect(prepared.decision.reasoningEffort).toBe('high');
+    expect(prepared.decision.showThinking).toBe(true);
+  });
+
+  it('promotes the high multimodal model and raises low complexity even when the Sudoku picture was read cleanly', async () => {
+    const { service } = setup();
+    const sonnet = {
+      id: 'anthropic/claude-sonnet-5.5',
+      displayName: 'Claude Sonnet 5.5',
+      family: 'claude',
+      tier: 'premium',
+      available: true,
+      multimodal: true,
+      contextWindow: 1_000_000,
+      quality: { logical: 9 },
+      pricing: { source: 'live' },
+    };
+    const haiku = {
+      id: 'anthropic/claude-haiku-5.5',
+      displayName: 'Claude Haiku 5.5',
+      family: 'claude',
+      tier: 'economy',
+      available: true,
+      multimodal: true,
+      contextWindow: 200_000,
+      quality: { logical: 8 },
+      pricing: { source: 'live' },
+    };
+    (service as any).registry = { getModels: () => [haiku, sonnet] };
+    (service as any).router.route.mockResolvedValueOnce({
+      requestId: 'req-sudoku-ok',
+      classification: { taskType: 'mathematical', complexity: 'low', estimatedInputTokens: 1000, estimatedOutputTokens: 300 },
+      selected: { model: haiku, taskQuality: 8, estimatedInputTokens: 1000, estimatedOutputTokens: 300, estimatedCostUsd: 0.001, pricingSource: 'live' },
+      fallbacks: [],
+      candidates: [],
+      reason: 'test',
+    });
+    const prepared = await service.prepareChat(withPhoto('solve'), OWNER as any);
+    expect(prepared.decision.selected.model.id).toBe('anthropic/claude-sonnet-5.5');
+    expect(prepared.decision.classification.complexity).toBe('medium');
   });
 
   it('adds nothing when the photo is not a Sudoku', async () => {
@@ -1296,5 +1392,78 @@ describe('AiService: a Sudoku photo', () => {
     );
     expect(readCalls(client)).toHaveLength(0);
     expect(systemText(prepared)).not.toContain('Sudoku check');
+  });
+});
+
+describe('context for picture requests (follow-ups and earlier messages)', () => {
+  const chat = (n: number) =>
+    Array.from({ length: n }, (_, i) => ({ role: i % 2 ? 'assistant' : 'user', content: i === 1 ? 'My brand is Chai Point, colours orange and green' : `message ${i}` }));
+
+  it('the planner reads up to 12 earlier messages (the intent check only 4), newest kept first within a budget', () => {
+    const messages = [...chat(12), { role: 'user', content: 'ab mera logo bana do' }];
+    expect(recentContext(messages)).not.toContain('Chai Point');
+    expect(conversationContext(messages)).toContain('Chai Point');
+    expect(conversationContext(messages)).not.toContain('ab mera logo bana do');
+    // A long chat: the oldest lines are dropped first, the newest always kept
+    const long = Array.from({ length: 20 }, (_, i) => ({ role: 'user', content: `${i} ${'x'.repeat(390)}` }));
+    const ctx = conversationContext(long);
+    expect(ctx.length).toBeLessThanOrEqual(3600);
+    expect(ctx).toContain('User: 18 ');
+    expect(ctx).not.toContain('User: 7 ');
+  });
+
+  it('adds the chat summary and what the user told Leo before', () => {
+    expect(withEarlierContext('User: hi', 'They run a bakery called Crumbs.', ['Prefers pastel colours'])).toBe(
+      '(Earlier in this chat, summarised: They run a bakery called Crumbs.)\n(What the user told Leo before: Prefers pastel colours)\nUser: hi',
+    );
+    expect(withEarlierContext('User: hi', null, [])).toBe('User: hi');
+    expect(withEarlierContext('', '  ', [])).toBe('');
+  });
+
+  it('a follow-up continues Leo’s latest picture, else the request before', () => {
+    const messages = [{ role: 'user', content: 'logo for Brew Haven cafe' }, { role: 'assistant', content: 'Here it is' }, { role: 'user', content: 'ek aur' }];
+    expect(followUpSubject(messages, [{ extractedText: 'A minimal coffee-cup logo, "Brew Haven"' }])).toBe('A minimal coffee-cup logo, "Brew Haven"');
+    expect(followUpSubject(messages, [])).toBe('logo for Brew Haven cafe');
+    expect(followUpSubject([{ role: 'user', content: 'ek aur' }], [])).toBeUndefined();
+  });
+
+  const collect = async (gen: AsyncGenerator<any>) => {
+    const out: any[] = [];
+    for await (const e of gen) out.push(e);
+    return out;
+  };
+
+  it('an image in a long chat: the planner gets the summary, saved preferences, earlier messages and the follow-up subject', async () => {
+    const { service, images, userMemory, attachments } = makeService(makePrisma(OWNER.id, 'Chat', 'The user runs Chai Point, a tea shop in Pune.'));
+    userMemory.list.mockResolvedValue([{ id: 'm1', content: 'Likes minimal designs', createdAt: new Date() }]);
+    attachments.latestGeneratedImages.mockResolvedValue([{ id: 'img-0', kind: 'image', userId: OWNER.id, extractedText: 'A minimal tea cup logo, orange and green' }]);
+    const messages = [...chat(10), { role: 'user', content: 'ek aur logo bana do' }];
+    const prepared = await service.prepare({ conversationId: CONV_ID, messages, mode: 'image' } as any, OWNER as any);
+    await collect(service.streamImage(prepared as any));
+    const [, , , , , context, , subject] = images.plan.mock.calls[0];
+    expect(context).toContain('Earlier in this chat, summarised: The user runs Chai Point');
+    expect(context).toContain('Likes minimal designs');
+    expect(context).toContain('My brand is Chai Point, colours orange and green');
+    expect(subject).toBe('A minimal tea cup logo, orange and green');
+  });
+
+  it('after an image reply is saved, the long-chat summary is refreshed (as after a text reply)', async () => {
+    const { service } = makeService();
+    const refresh = vi.spyOn((service as any).memory, 'refreshInBackground').mockImplementation(() => undefined);
+    const prepared = await service.prepare({ conversationId: CONV_ID, messages: [{ role: 'user', content: 'a cat' }], mode: 'image' } as any, OWNER as any);
+    await collect(service.streamImage(prepared as any));
+    expect(refresh).toHaveBeenCalledWith(CONV_ID);
+  });
+
+  it('logs the kind of picture that chose the model in the request log', async () => {
+    const { service, images, tracker } = makeService();
+    images.plan.mockResolvedValue({
+      style: 'logo', aspectRatio: '1:1', prompt: 'p', reply: 'r', blocked: false, method: 'llm',
+      promptType: { id: 16, family: 'Marketing & Graphic Design', name: 'Logo', similarity: 0.52, score: 9.5 },
+    });
+    const prepared = await service.prepare({ conversationId: CONV_ID, messages: [{ role: 'user', content: 'logo' }], mode: 'image' } as any, OWNER as any);
+    await collect(service.streamImage(prepared as any));
+    expect(tracker.recordImage.mock.calls[0][1]).toMatchObject({ promptType: 'Logo', promptTypeSimilarity: 0.52, promptTypeRouted: true });
+    expect(tracker.recordImage.mock.calls[0][1].reason).toContain('type #16 Logo');
   });
 });

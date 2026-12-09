@@ -68,8 +68,10 @@ export class VersionSelectorService {
     models: RegisteredModel[],
     userTier: UserTier,
     pinnedModelId?: string,
+    // Replaces the plan / complexity ceiling (the prompt types' best model on every plan)
+    ceilingOverride?: ModelTier,
   ): VersionSelection {
-    const ceiling = this.tierCeiling(c, userTier, !!pinnedModelId);
+    const ceiling = ceilingOverride ?? this.tierCeiling(c, userTier, !!pinnedModelId);
     const candidates: CandidateModel[] = [];
     const rejected: { id: string; reason: string }[] = [];
 

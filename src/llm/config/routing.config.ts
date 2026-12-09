@@ -60,6 +60,17 @@ export interface RoutingConfig {
     // A type's model is skipped (as answer and as backup) when its catalog quality for the
     // request's task is below this, e.g. a weak maths model for a puzzle
     minTaskQuality: number;
+    // Image prompt types (src/images/prompt-types): the picture's kind picks the image model.
+    // Independent of `enabled`: free mode still pays for pictures, so they are still routed.
+    imagesEnabled: boolean;
+    // Always the matched types' #1 model (text and image), on every plan and for every complexity:
+    // the plan's model tier and budget no longer apply, only the safety caps below (and what the
+    // request needs: images, context size, JSON). Off: the best model within the plan's limits.
+    bestModel: boolean;
+    // Safety cap for one text request answered this way (USD, estimated)
+    maxCostUsd: number;
+    // Safety cap for one picture made this way (USD)
+    imageMaxCostUsd: number;
   };
   // Layer 2: which families may handle each task (order = preference, used for tie-breaks)
   familyRules: Record<TaskType, string[]>;
@@ -215,6 +226,10 @@ export function loadRoutingConfig(env: Record<string, string | undefined> = proc
       timeoutMs: num(env.ROUTER_PROMPT_TYPES_TIMEOUT_MS, 3000),
       syncOnStartup: bool(env.ROUTER_PROMPT_TYPES_SYNC, true),
       minTaskQuality: num(env.ROUTER_PROMPT_TYPES_MIN_TASK_QUALITY, 6),
+      imagesEnabled: bool(env.ROUTER_IMAGE_PROMPT_TYPES, true),
+      bestModel: bool(env.ROUTER_PROMPT_TYPES_BEST_MODEL, true),
+      maxCostUsd: num(env.ROUTER_PROMPT_TYPES_MAX_COST_USD, 0.25),
+      imageMaxCostUsd: num(env.ROUTER_IMAGE_PROMPT_TYPES_MAX_COST_USD, 0.1),
     },
     // Free families (gemma, nemotron, cohere) only appear in paid mode when freeModels is on
     familyRules: {

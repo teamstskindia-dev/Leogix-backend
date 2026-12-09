@@ -271,11 +271,20 @@ describe('reading a Sudoku photo: which read to trust', () => {
 
   it('tells the re-check what was wrong with the first read', () => {
     expect(sudokuRecheckPrompt(MISREAD)).toContain('column 6 has two 8s');
+    expect(sudokuRecheckPrompt(MISREAD)).toContain('. . . | . . 7 | . . .');
+    expect(sudokuRecheckPrompt()).toContain('could not extract a valid 9x9 grid');
   });
 
-  it('puts the puzzle in a code block so its rows do not run together', () => {
+  it('extracts a fenced json grid even when prose follows it', () => {
+    const rows = CLASSIC.match(/.{9}/g)!;
+    const reply = '```json\n' + JSON.stringify({ rows }) + '\n```\nNote: {checked}';
+    expect(gridFromPictureReply(reply)).toEqual(toGrid(CLASSIC));
+  });
+
+  it('asks the vision model to fix shifted OCR digits from the picture and solve instead of refusing', () => {
     const note = sudokuNote([{ role: 'user', content: 'solve this sudoku' }], MISREAD)!;
     expect(note).toContain('```\n. . . | . . 7 | . . .\n');
-    expect(note).toContain("can't be solved as written");
+    expect(note).toContain('column 6 has two 8s');
+    expect(note).toContain('ALWAYS output both the corrected puzzle grid and the complete solved grid');
   });
 });

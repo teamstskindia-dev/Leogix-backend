@@ -25,10 +25,12 @@ describe('prompt type catalog', () => {
     expect(t.description.length).toBeGreaterThan(20);
   });
 
-  it('lists only models that can read images for "Image + text"', () => {
+  it('lists only models that can read images for "Image + text" and puts the premium model first', () => {
     const type = PROMPT_TYPES.find((t) => t.id === IMAGE_TEXT_TYPE_ID)!;
     expect(type.name).toMatch(/Image \+ text/);
     expect(type.models.every((m) => byId.get(m.id)!.multimodal)).toBe(true);
+    expect(type.models[0].id).toBe('anthropic/claude-sonnet-5.5');
+    expect(byId.get(type.models[0].id)!.tier).toBe('premium');
   });
 
   it('keeps the ids the router adds for attached files', () => {

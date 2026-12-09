@@ -1,8 +1,9 @@
-import { HttpException, HttpStatus, Inject, Injectable, Logger, ServiceUnavailableException } from '@nestjs/common';
+import { HttpException, HttpStatus, Inject, Injectable, Logger, Optional, ServiceUnavailableException } from '@nestjs/common';
 import { OpenRouterClient } from '../llm/openrouter.client.js';
 import { OPENROUTER_SETTINGS, type OpenRouterSettings } from '../llm/openrouter.settings.js';
 import { ROUTING_CONFIG, type RoutingConfig } from '../llm/config/routing.config.js';
 import { BILLING_HINT, isBillingError } from '../llm/billing.js';
+import { estimateTokens } from '../llm/layers/prompt-classifier.service.js';
 import type { UserTier } from '../llm/llm.types.js';
 import {
   affordableImageModels,
@@ -10,13 +11,29 @@ import {
   closestAspect,
   findImageModel,
   imageBudgetUsd,
+  IMAGE_MODEL_BY_ID,
   IMAGE_STYLES,
   pickImageModels,
   type AspectRatio,
   type ImageModel,
   type ImageStyle,
 } from './image-models.js';
-import { guessAspectRatio, guessImageStyle, inUserLanguage } from './image-intent.js';
+import { guessAspectRatio, guessImageStyle, inUserLanguage, wantsIllustration } from './image-intent.js';
+import { ImagePromptTypeService, type ImagePromptTypeMatch } from './prompt-types/image-prompt-type.service.js';
+
+// A request shorter than this ("ek aur", "make it darker", "same but at night") means little on
+// its own: it is matched to a kind of picture together with what it follows (as for text)
+const SHORT_PROMPT_TOKENS = 12;
+
+/** The kind of picture the request matched (pgvector), for the plan and the request log. */
+export interface PlannedPromptType {
+  id: number;
+  family: string;
+  name: string;
+  similarity: number;
+  // The chosen model's combined benchmark score for it (0-10)
+  score?: number;
+}
 
 /** What to create, decided from the user's request before any image model is called. */
 export interface ImagePlan {
@@ -33,6 +50,10 @@ export interface ImagePlan {
   modelId?: string;
   // Logos / stickers on a see-through background
   transparent?: boolean;
+  // The closest kind of picture (image prompt types) when it chose the model
+  promptType?: PlannedPromptType;
+  // The models to try, best benchmark score first, all affordable for this plan
+  rankedModelIds?: string[];
 }
 
 /** Choices the user made in the "Create image" panel; they win over the planner's guesses. */
@@ -89,9 +110,9 @@ export function failedImageReply(userText: string): string {
 const PLANNER_GUIDE = `You plan a picture for an AI image generator. Read the user's request (English, Hindi or Hinglish) and reply with JSON only:
 {"style": "photo|text|illustration|logo", "aspect_ratio": "1:1|16:9|9:16|4:3|3:4", "model": "<id from the list>", "transparent": false, "prompt": "...", "reply": "...", "blocked": false}
 
-- style: "photo" = realistic photos of people, products, food, places, animals; "text" = the picture must show readable words (poster, YouTube thumbnail, quote, banner, card, invitation, infographic, menu); "illustration" = art, anime, cartoon, painting, watercolour, 3D, fantasy, comic; "logo" = logo, icon, sticker, brand mark.
+- style: DEFAULT to "photo" (photorealistic real-world photography) for all scenes, people, animals, places, and objects — even playful, surreal or unusual actions (e.g. an animal playing cricket or driving a car), unless the user explicitly asks for another style. "text" = the picture must show readable words (poster, YouTube thumbnail, quote, banner, card, invitation, infographic, menu); "illustration" = ONLY when the user asks for art, anime, cartoon, claymation, painting, watercolour, 3D, fantasy art, comic, sketch or drawing; "logo" = logo, icon, sticker, brand mark.
 - aspect_ratio: the shape the user asked for; otherwise 16:9 for YouTube thumbnails, banners, desktop wallpapers and landscapes; 9:16 for stories, reels and phone wallpapers; 3:4 for posters and flyers; else 1:1.
-- prompt: a detailed English prompt for the generator, 40 to 120 words: subject, setting, composition, lighting, colours, mood, and the medium or camera. Keep every detail the user gave. Words that must appear in the picture go in double quotes, copied exactly (keep their language). Don't add any text to the picture that the user didn't ask for.
+- prompt: a detailed English prompt for the generator, 40 to 120 words: subject, setting, composition, lighting, colours, mood, and the medium or camera. When style is "photo", make it look like a genuine real-life photograph (real textures, natural fur/skin/materials, real daylight/studio lighting, DSLR camera optics and depth of field — never cartoon, clay, 3D render or animation). Keep every detail the user gave. Words that must appear in the picture go in double quotes, copied exactly (keep their language). Don't add any text to the picture that the user didn't ask for.
 - reply: one short friendly sentence to the user, in the same language and script they wrote in (Hinglish stays Hinglish in Latin letters), naming what THIS picture shows (for a request for a red panda painting: "Here's your watercolour red panda!"; in Hinglish: "Ye rahi aapki red panda painting!"). Never name anything that isn't in this picture. No questions, no description of how it was made.
 - If you keep a request tasteful instead of how it was asked (e.g. "hot clothes" or "sexy" become stylish, non-revealing clothes), say so honestly in the reply in a few words, in the user's language: "Ye rahi aapki photo, kapde stylish rakhe hain, revealing nahi." / "Here's your portrait, styled in elegant (not revealing) clothes." Never pretend it is exactly what was asked.
 - blocked: true only for sexual content or nudity, anything sexual involving someone who may be a minor, realistic pictures meant to deceive about a real person, graphic gore, or hate symbols. Then "prompt" is "" and "reply" politely says you can't create that, in the user's language.
@@ -124,6 +145,12 @@ export function mediaPlannerModel(routingConfig: RoutingConfig, override = proce
   return override || (routingConfig.freeMode ? routingConfig.classifier.llmModel : 'anthropic/claude-haiku-5.5');
 }
 
+// The kind of picture the request matched and the model with the best benchmark score for it:
+// the planner writes the prompt for that model instead of choosing one
+const TYPED_NOTE = (types: string, model: ImageModel, style?: ImageStyle) =>
+  `\n\nThis request is a picture of this kind: ${types}. It will be made by ${model.name}, the model that scores best for this kind of picture: set "model" to "${model.id}" and write "prompt" the way its tip says: ${promptTip(model)}.` +
+  (style ? ` Use "style": "${style}".` : '');
+
 const OPTIONS_NOTE = (o: ImageOptions) =>
   `\n\nThe user chose${o.style ? ` the style "${o.style}"` : ''}${o.style && o.aspectRatio ? ' and' : ''}${o.aspectRatio ? ` the shape ${o.aspectRatio}` : ''}: use exactly that.`;
 
@@ -135,7 +162,7 @@ const EDIT_NOTE = (n: number) =>
 // "iska gif bana do" keep the same subject instead of inventing a new one
 const CONTEXT_NOTE = (context: string) =>
   `\n\nThe conversation so far, for context only. The picture is for the user's LAST message: take names, places, products and details it refers to from here. ` +
-  `When they ask for the same picture again, another one, a variation or "isi jaisa", keep the subject, people, clothes, setting and style of Leo's latest picture and change only what they ask.\n<conversation>\n${context}\n</conversation>`;
+  `When they ask for the same picture again, another one, a variation or "isi jaisa", keep the subject, people, clothes, setting and style of Leo's latest picture and change only what they ask. Otherwise, for a new scene or subject, do NOT copy an earlier cartoon or illustration style unless the user explicitly asks for that style — default to realistic "photo".\n<conversation>\n${context}\n</conversation>`;
 
 const INTENT_GUIDE = `You decide what the user's LAST message asks Ask Leo to make now. The app creates pictures, videos and GIFs itself; you only decide, by the meaning of the message in any language or spelling (English, Hindi, Hinglish, typos). Reply with JSON only: {"action": "create" | "edit" | "video" | "animate" | "gif" | "animate_gif" | "none"}
 - "create": a new picture now ("image generate krke do bhai", "ek banner bana do", "realistic sa bana ke do", "show me how it would look", "ek aur bana do"), including a picture described earlier in the chat.
@@ -186,7 +213,44 @@ export class ImageGenerationService {
     private readonly client: OpenRouterClient,
     @Inject(OPENROUTER_SETTINGS) private readonly settings: OpenRouterSettings,
     @Inject(ROUTING_CONFIG) private readonly routingConfig: RoutingConfig,
+    // Without it (tests, or no database), the planner picks the model as before
+    @Optional() private readonly promptTypes?: ImagePromptTypeService,
   ) {}
+
+  /**
+   * What a picture whose model the kind of picture chose may cost: in best model mode the safety
+   * cap on every plan (the #1 model always makes it), otherwise the plan's budget.
+   */
+  typedBudgetUsd(tier: UserTier, style: ImageStyle): number {
+    const own = imageBudgetUsd(tier, process.env, style);
+    const { bestModel, imageMaxCostUsd } = this.routingConfig.promptTypes;
+    return bestModel ? Math.max(own, imageMaxCostUsd) : own;
+  }
+
+  /**
+   * The kind of picture the request is (pgvector, like the text prompt types). A short follow-up
+   * ("ek aur", "make it darker", "same but at night") is matched together with what it follows:
+   * the previous picture's description or the request before it. A style the user picked counts.
+   */
+  async matchPromptType(text: string, editing: boolean, requestId: string, options: ImageOptions = {}, followUpOf?: string): Promise<ImagePromptTypeMatch | null> {
+    if (!this.promptTypes) return null;
+    const own = `${options.style ? `${options.style}: ` : ''}${text.trim()}`;
+    const input = followUpOf?.trim() && estimateTokens(text) < SHORT_PROMPT_TOKENS ? `${followUpOf.trim().slice(-600)}\n${own}` : own;
+    return this.promptTypes.match(input, { editing }, requestId).catch(() => null);
+  }
+
+  /**
+   * The matched kind's models this plan may use for this picture, best combined benchmark score
+   * first (equal scores: cheaper, then faster). Empty when none is affordable or available.
+   */
+  rankByPromptType(match: ImagePromptTypeMatch, tier: UserTier, style: ImageStyle): { model: ImageModel; score: number }[] {
+    const editing = style === 'edit';
+    const allowed = new Set(affordableImageModels(tier, editing, this.typedBudgetUsd(tier, style)).map((m) => m.id));
+    return match.models
+      .map((m) => ({ model: IMAGE_MODEL_BY_ID.get(m.modelId), score: m.score }))
+      .filter((m): m is { model: ImageModel; score: number } => !!m.model && allowed.has(m.model.id))
+      .sort((a, b) => b.score - a.score || a.model.estCostUsd - b.model.estCostUsd || a.model.seconds - b.model.seconds);
+  }
 
   isConfigured() {
     return !!this.settings.apiKey;
@@ -208,8 +272,32 @@ export class ImageGenerationService {
     context?: string,
     // The pictures to change (data URLs), so the planner sees them instead of guessing
     referenceUrls: string[] = [],
+    // What a short follow-up continues (Leo's latest picture or the request before), for matching
+    followUpOf?: string,
   ): Promise<ImagePlan> {
-    const guessedStyle: ImageStyle = references ? 'edit' : (options.style ?? guessImageStyle(text));
+    const editing = references > 0;
+    const allowIllustration = !!options.style || wantsIllustration(text);
+    // Which kind of picture this is, and so which model scores best for it (pgvector)
+    const rawMatch = this.client.isConfigured() ? await this.matchPromptType(text, editing, requestId, options, followUpOf) : null;
+    const rawTopType = rawMatch?.types[0];
+    // Unless the user asked for cartoon/anime/3D/art (or chose a style), don't let pgvector force an
+    // ordinary or playful scene (e.g. a mouse playing cricket) into an illustration/clay type
+    const ignoreTypedIllustration = !editing && !options.style && rawTopType?.style === 'illustration' && !allowIllustration;
+    const typeMatch = ignoreTypedIllustration ? null : rawMatch;
+    const topType = typeMatch?.types[0];
+    // An editing kind ("sketch to realistic") without a picture to change is a new photo
+    const typedStyle: ImageStyle | undefined = topType ? (topType.style === 'edit' ? 'photo' : topType.style) : undefined;
+    const guessedStyle: ImageStyle = editing ? 'edit' : (options.style ?? typedStyle ?? guessImageStyle(text));
+    const typed = typeMatch ? this.rankByPromptType(typeMatch, tier, guessedStyle) : [];
+    const best = typed[0];
+    const typedFields: Partial<ImagePlan> =
+      best && topType
+        ? {
+            modelId: best.model.id,
+            rankedModelIds: typed.map((m) => m.model.id),
+            promptType: { id: topType.id, family: topType.family, name: topType.name, similarity: topType.similarity, score: best.score },
+          }
+        : {};
     const fallback: ImagePlan = {
       style: guessedStyle,
       aspectRatio: options.aspectRatio ?? guessAspectRatio(text),
@@ -218,11 +306,11 @@ export class ImageGenerationService {
       blocked: false,
       method: 'rules',
       modelId: pickImageModels(guessedStyle, tier)[0]?.id,
+      ...typedFields,
     };
     if (!this.client.isConfigured()) return fallback;
     // The kind isn't known yet: offer what a photo may use (free users get more for photos),
     // marking the models other kinds can't use; a kind the user picked is used as is
-    const editing = references > 0;
     const generalBudget = imageBudgetUsd(tier);
     const offerBudget = imageBudgetUsd(tier, process.env, editing ? 'edit' : (options.style ?? 'photo'));
     const choices = affordableImageModels(tier, editing, offerBudget);
@@ -241,7 +329,14 @@ export class ImageGenerationService {
             role: 'system',
             content:
               PLANNER_GUIDE +
-              modelList(choices, editing ? Infinity : generalBudget) +
+              // The kind of picture chose the model: the planner writes for it; otherwise it picks one
+              (best && typeMatch
+                ? TYPED_NOTE(
+                    typeMatch.types.map((t) => `${t.name} (${t.family})`).join(', '),
+                    best.model,
+                    editing || options.style ? undefined : guessedStyle,
+                  )
+                : modelList(choices, editing ? Infinity : generalBudget)) +
               (references ? EDIT_NOTE(references) : '') +
               (options.style || options.aspectRatio ? OPTIONS_NOTE(options) : '') +
               (context ? CONTEXT_NOTE(context) : ''),
@@ -263,7 +358,10 @@ export class ImageGenerationService {
           })
         : await askPlanner(false);
       const json = JSON.parse(res.content.slice(res.content.indexOf('{'), res.content.lastIndexOf('}') + 1));
-      const style = references ? 'edit' : (options.style ?? IMAGE_STYLES.find((s) => s === json.style && s !== 'edit') ?? fallback.style);
+      // A matched kind of picture fixes the style (its models were ranked within that budget)
+      const plannerStyle = IMAGE_STYLES.find((s) => s === json.style && s !== 'edit');
+      const normalizedPlannerStyle = plannerStyle === 'illustration' && !allowIllustration ? 'photo' : plannerStyle;
+      const style = references ? 'edit' : (options.style ?? (best ? guessedStyle : undefined) ?? normalizedPlannerStyle ?? fallback.style);
       // Only a model this user may use for this kind of picture; otherwise the best ranked one
       const chosen = affordableImageModels(tier, editing, imageBudgetUsd(tier, process.env, style)).find((m) => m.id === json.model);
       return {
@@ -275,6 +373,8 @@ export class ImageGenerationService {
         method: 'llm',
         modelId: chosen?.id ?? pickImageModels(style, tier)[0]?.id,
         transparent: json.transparent === true,
+        // The best benchmark score for the kind of picture wins over the planner's pick
+        ...typedFields,
       };
     } catch (err) {
       this.logger.warn(`[${requestId}] Image planner failed (${(err as Error).message}); using word rules`);
@@ -324,9 +424,17 @@ export class ImageGenerationService {
     }
   }
 
-  /** The planner's model first, then the best backups for the kind of picture (all within budget). */
+  /**
+   * The models to try: by benchmark score for the matched kind of picture when there is one,
+   * otherwise the planner's model first, then the best backups for the kind (all within budget).
+   */
   modelsToTry(plan: ImagePlan, tier: UserTier): ImageModel[] {
     const ranked = pickImageModels(plan.style, tier);
+    if (plan.rankedModelIds?.length) {
+      const allowed = new Set(affordableImageModels(tier, plan.style === 'edit', this.typedBudgetUsd(tier, plan.style)).map((m) => m.id));
+      const byScore = plan.rankedModelIds.map((id) => findImageModel(id)).filter((m): m is ImageModel => !!m && allowed.has(m.id));
+      if (byScore.length) return [...byScore, ...ranked.filter((m) => !byScore.includes(m))].slice(0, MAX_ATTEMPTS);
+    }
     const chosen = plan.modelId ? findImageModel(plan.modelId) : undefined;
     const allowed = chosen && affordableImageModels(tier, plan.style === 'edit', imageBudgetUsd(tier, process.env, plan.style)).some((m) => m.id === chosen.id);
     return [...(allowed ? [chosen] : []), ...ranked.filter((m) => m.id !== chosen?.id)].slice(0, MAX_ATTEMPTS);
