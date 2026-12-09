@@ -65,10 +65,15 @@ interface ImageRequest {
   kind: 'image' | 'video';
   attached: string[];
   previous: { id: string; kind: string; userId: string | null }[];
-  // The last few turns, so the planner knows what "bana do" refers to
+  // The conversation (wider than the intent check's), so the planner knows what "bana do",
+  // "same colours" or "my brand" refer to
   context: string;
   // The video is delivered as a looping GIF
   gif?: boolean;
+  // What a short follow-up continues: Leo's latest picture, else the user's request before
+  subject?: string;
+  // What the user told Leo before (long-term memory), e.g. their brand name or colours
+  memories?: string[];
 }
 
 /** Saved as Leo's reply when an answer could not be generated, in the user's language. */
@@ -85,7 +90,7 @@ export function repetitionNote(userText: string): string {
   return '⚠️ The answer started repeating itself, so it was stopped here. Please send your question again.';
 }
 
-type GeneratedReply ={ content: string; media: { kind: string; mimeType: string; prompt: string | null }[] };
+type GeneratedReply = { content: string; media: { kind: string; mimeType: string; prompt: string | null }[] };
 
 /** "[Leo created a video in this reply. It shows: …]": what one of Leo's replies really contained. */
 export function mediaNote(media: GeneratedReply['media']): string {
@@ -139,6 +144,45 @@ export function recentContext(messages: { role: string; content: string }[], tur
     .join('\n');
 }
 
+/**
+ * The conversation for the picture / video planners: the messages before the latest one (up to
+ * the window the client sends), newest kept first within a character budget. Wider than
+ * recentContext (4 turns, for the quick intent check): a brand name or colours said ten messages
+ * earlier still reach the planner. Older messages reach it through the chat's summary.
+ */
+export function conversationContext(messages: { role: string; content: string }[], maxMessages = 12, perMessage = 400, totalChars = 3600): string {
+  const lines: string[] = [];
+  let used = 0;
+  for (const m of messages.slice(0, -1).slice(-maxMessages).reverse()) {
+    const text = m.content?.trim().replace(/\s+/g, ' ');
+    if (!text) continue;
+    const line = `${m.role === 'user' ? 'User' : 'Leo'}: ${text.slice(0, perMessage)}`;
+    if (used + line.length > totalChars) break;
+    lines.unshift(line);
+    used += line.length + 1;
+  }
+  return lines.join('\n');
+}
+
+/**
+ * The planner's context with what came before the visible messages: the chat's running summary
+ * (messages older than the window the client sends) and what the user told Leo in any chat.
+ */
+export function withEarlierContext(context: string, summary?: string | null, memories: string[] = []): string {
+  const parts = [
+    ...(summary?.trim() ? [`(Earlier in this chat, summarised: ${summary.trim().replace(/\s+/g, ' ').slice(0, 1200)})`] : []),
+    ...(memories.length ? [`(What the user told Leo before: ${memories.slice(0, 10).map((m) => m.replace(/\s+/g, ' ').slice(0, 200)).join('; ')})`] : []),
+  ];
+  return [...parts, context].filter(Boolean).join('\n');
+}
+
+/** What a short follow-up ("ek aur", "make it darker") continues: Leo's latest picture, else the request before. */
+export function followUpSubject(messages: { role: string; content: string }[], pictures: { extractedText?: string | null }[]): string | undefined {
+  const picture = pictures.find((p) => p.extractedText?.trim())?.extractedText?.trim();
+  if (picture) return picture.slice(0, 800);
+  return messages.slice(0, -1).filter((m) => m.role === 'user' && m.content?.trim()).at(-1)?.content.trim().slice(-800);
+}
+
 /** "Creating a 5-second wide video…": what the user sees while the clip is made. */
 export function videoProgressLabel(plan: Pick<VideoPlan, 'aspectRatio' | 'seconds'>, fromImage = false, gif = false): string {
   if (gif) return fromImage ? 'Turning your picture into a GIF…' : 'Creating your GIF…';
@@ -158,7 +202,7 @@ export function imageProgressLabel(plan: Pick<ImagePlan, 'style' | 'aspectRatio'
   return `Creating a ${shape} ${kind}…`;
 }
 import { isFreeModel, ROUTING_CONFIG, type RoutingConfig } from '../llm/config/routing.config.js';
-import type { RoutingDecision, UserTier, WebSource } from '../llm/llm.types.js';
+import type { CandidateModel, RoutingDecision, UserTier, WebSource } from '../llm/llm.types.js';
 import type { Attachment, Prisma } from '@prisma/client';
 import { QuotaService, type QuotaSubject } from '../quota/quota.service.js';
 import { isUnlimitedUser } from '../quota/unlimited.js';
@@ -191,11 +235,11 @@ import { progressLabel } from './progress-label.js';
 // How far back a follow-up about a Sudoku looks for the picture it was sent in
 const RECENT_SUDOKU_TURNS = 12;
 // Vision models that read a Sudoku picture, at the same time (env SUDOKU_VISION_MODELS, comma-separated)
-const SUDOKU_VISION_MODELS = 'anthropic/claude-haiku-5.5,google/gemini-2.5-flash-lite';
+const SUDOKU_VISION_MODELS = 'anthropic/claude-sonnet-5.5,moonshotai/kimi-k2.6';
 const SUDOKU_READ_TIMEOUT_MS = 20_000;
 // Reads the picture again when every first read breaks the rules (env SUDOKU_RECHECK_MODEL)
 const SUDOKU_RECHECK_MODEL = 'anthropic/claude-sonnet-5.5';
-const SUDOKU_RECHECK_TIMEOUT_MS = 40_000;
+const SUDOKU_RECHECK_TIMEOUT_MS = 45_000;
 import { PreambleFilter, stripPreamble } from './preamble-filter.js';
 
 const DEFAULT_TITLE = 'New Chat';
@@ -204,72 +248,7 @@ const GREETING_TITLE = 'General Discussion';
 const ABOUT_TITLE = 'About Leo';
 
 // "Enhance prompt": turns a rough draft into a clear, complete request, the way a prompt expert would
-const ENHANCE_GUIDE = `You turn a user's rough message into a clear, well-structured prompt for an AI assistant, so it produces exactly what the user wants on the first try. Write it as the user ("I", "me", "my").
-
-Facts stay exactly as given:
-- Keep every fact the user gave (names, dates, times, company, reasons, numbers) and their goal. Never invent new facts or details.
-- Understand Hindi and Hinglish words by their real meaning and keep it: "registaan / ragistaan / रेगिस्तान" = desert (not Rajasthan), "pahad" = mountains, "samundar" = sea, "gaon" = village, "chai ki tapri" = roadside tea stall. Never turn an ordinary word into a place, person or brand name.
-- Use the recent conversation only to make references like "this", "iska", "ye wala" explicit.
-
-Don't guess a task the user didn't ask for:
-- If the draft says what to do (write, explain, compare, plan, code, make an image…), keep exactly that task.
-- If it only describes a scene, character or object and doesn't say what to do with it, it is a picture to create: write it as "Create an image of …" with the scene described clearly (who, where, what is happening, mood). Never turn it into a story, essay, poem or post, and don't add a word count.
-
-Make it a strong prompt:
-- State the task clearly at the start (e.g. "Write a formal half-day leave application to my manager").
-- List the user's details neatly so none get missed (for example "Details: Name: ..., Company: ..., Time: ...").
-- Add what a great result for this kind of task needs, as instructions rather than facts: the right format and parts (an application or email gets a subject line, greeting, short body and sign-off; code gets an explanation and an example; a comparison gets a table), the tone (formal, friendly, simple) and a sensible length.
-- Fix spelling and grammar. Remove repetition and filler from voice typing.
-- If the draft is unclear, repeated or garbled (often from voice typing), work out the most likely intent and write a clear request for it. Never return the draft unchanged.
-- Keep the user's language and script: Hinglish stays Hinglish in English letters, English stays English. A draft with Hindi words in English letters ("yeh", "kya", "mujhe", "batao", "hai") is Hinglish, even if most words are English.
-
-Greetings and small talk ("hey whatsup", "hi", "hello bro", "kaise ho", "good morning"): just rewrite it as one simple, polite, well-written line in the same language, e.g. "Hey whatsup" → "Hello! How are you doing today?", "kaise ho bhai" → "Namaste! Aap kaise hain?". Don't turn it into a task, guide or list.
-
-Short or vague drafts (a topic or a few words: "WhatsApp", "diwali", "python sikhna", "Hey, yeh WhatsApp"):
-- Never say the request is unclear and never ask the assistant to ask the user questions. Decide the most useful request a person typing that would want (usually a clear, practical guide or explanation of that topic) and write it out in full.
-- Make it rich, like a prompt expert would: the task in the first line, then "Include:" with 3 to 6 specific points worth covering for that topic, then the format and tone (headings or bullet points, simple language, an example or tips where useful).
-- A long, detailed draft keeps its own task and just gets clearer; don't pad it.
-
-Length: a short structured block of about 50 to 120 words (a long draft may need more to keep every detail). No answer to the prompt itself.
-
-Examples
-Draft: Mujhe ek application likh kar do jo ki mujhe likhni hai, kyunki main aaj office se half day le raha hoon. Half day lene ka reason hai ki mere ko kahin jaana hai. 3:00 baje ke aaspass mujhe jaana hai. Mera naam Vizit hai. Company name hai TSK India Technology.
-Improved: Mere manager ke liye ek formal half-day leave application likh do. Details: Naam: Vizit, Company: TSK India Technology, Leave: aaj half day, 3:00 baje ke aaspaas nikalna hai, Reason: ek zaroori kaam se kahin jaana hai. Application mein subject line, polite greeting, chhota sa body aur sign-off ho, aur tone professional ho.
-
-Draft: react me useeffect kya hota h
-Improved: React mein useEffect hook kya hota hai aur kab use karte hain? Simple shabdon mein samjhao, ek chhota code example do, aur common galtiyan bhi batao.
-
-Draft: Yeh current affairs pe aaj ki date to current affairs pe.
-Improved: Aaj ki date ke important current affairs batao: India aur duniya ki top khabrein, har ek 1-2 line mein, short points mein.
-
-Draft: hey whatsup
-Improved: Hello! How are you doing today?
-
-Draft: Hey, yeh WhatsApp.
-Improved: WhatsApp ke baare mein mujhe ek simple aur practical guide do.
-Include:
-- WhatsApp ke main features (chat, status, calls, groups, communities, channels)
-- Privacy aur security settings kaise set karein (last seen, profile photo, two-step verification)
-- Chat backup aur naye phone mein restore kaise karein
-- Kuch kaam ke tips aur tricks jo zyada log nahi jaante
-Har point ko short bullets mein, aasaan Hinglish mein samjhao.
-
-Draft: diwali
-Improved: Give me an interesting overview of Diwali.
-Include:
-- Why Diwali is celebrated (Lord Ram's return to Ayodhya and the other legends)
-- The five days of the festival, from Dhanteras to Bhai Dooj, and what each day means
-- How the puja is done and the main traditions (diyas, rangoli, sweets)
-- Tips for a safe, eco-friendly Diwali
-Use headings and short bullet points in simple English.
-
-Draft: compare iphone 16 and pixel 9
-Improved: Compare the iPhone 16 and Pixel 9 across camera, battery, performance, software updates and price, in a table, then tell me which is better for which kind of user.
-
-Draft: In ragistaan have tea stall old man given tea to 4 person
-Improved: Create an image of an old man at a small tea stall in the desert, serving tea to four people. Show sand dunes around the stall, warm golden evening light, and a friendly, peaceful mood.
-
-Output only the improved prompt. No preface, labels or quotes.`;
+const ENHANCE_GUIDE = `Convert the user input into a professionally written prompt by a World Class Prompt Engineer. without changing the meaning of the user input. in order for the get the best output of what user is asking.`;
 
 // "Create image" mode in the composer: the draft is always a picture to create
 const ENHANCE_IMAGE_NOTE = `
@@ -310,8 +289,11 @@ export interface PreparedImage {
     references: string[];
     // Style / shape the user picked in the "Create image" panel
     options?: ImageOptions;
-    // Recent turns, so the planner knows what "bana do" refers to
+    // The conversation (with the chat's summary and the user's preferences), so the planner
+    // knows what "bana do" refers to
     context?: string;
+    // What a short follow-up continues, for matching the kind of picture
+    subject?: string;
   };
   track: TrackContext;
   // What the user asked for (planned into the image prompt)
@@ -418,7 +400,7 @@ export class AiService implements BeforeApplicationShutdown {
     private readonly projects: ProjectsService,
     // Quality check + cost-limited retry around the video models; without it, clips are made directly
     @Optional() private readonly videoIntelligence?: VideoIntelligenceService,
-  ) {}
+  ) { }
 
   getAvailableModels() {
     return [
@@ -584,10 +566,10 @@ export class AiService implements BeforeApplicationShutdown {
     const turns: TurnWithFiles[] =
       dto.messages && dto.messages.length > 0
         ? dto.messages.map((m) => ({
-            role: m.role,
-            content: m.content ?? '',
-            attachmentIds: m.role === 'user' && m.attachmentIds?.length ? m.attachmentIds : undefined,
-          }))
+          role: m.role,
+          content: m.content ?? '',
+          attachmentIds: m.role === 'user' && m.attachmentIds?.length ? m.attachmentIds : undefined,
+        }))
         : dto.prompt?.trim()
           ? [{ role: 'user', content: dto.prompt }]
           : [];
@@ -681,9 +663,11 @@ export class AiService implements BeforeApplicationShutdown {
 
     // A Sudoku in the recent chat: solved exactly here, so the model presents a correct grid
     // instead of guessing one (models put a digit twice in a row, then apologise in a loop)
-    // Safety net: a Sudoku picture no model could read still gets rules against a made-up grid
+    // Safety net: a Sudoku picture that could not be read or solved automatically gets high reasoning to fix & solve directly
     const picture = await sudokuPicture;
+    const pictureUnsolved = !!picture.grid && sudokuReadScore(picture.grid) === 0;
     const sudoku = sudokuNote(history, picture.grid) ?? (picture.unreadable ? SUDOKU_UNREAD_NOTE : null);
+    if (sudoku) this.upgradeSudokuDecision(decision, picture.unreadable || pictureUnsolved);
     // How the picture read went, in the request log (admin), so a failure is never a guess again
     if (picture.outcome) decision.reason = `${decision.reason} | sudoku picture: ${picture.outcome}`.slice(0, 2000);
     if (sudoku) prepared.messages.push({ role: 'system', content: sudoku });
@@ -808,18 +792,23 @@ export class AiService implements BeforeApplicationShutdown {
         throw new Error(`${model} after ${Math.round((Date.now() - started) / 1000)}s: ${(err as Error).message}`);
       }
     };
-    const readWith = async (model: string, recheck?: SudokuGrid): Promise<SudokuGrid> => {
+    const recheckModel = (process.env.SUDOKU_RECHECK_MODEL || SUDOKU_RECHECK_MODEL).trim();
+    const readWith = async (model: string, recheck?: SudokuGrid | true): Promise<SudokuGrid> => {
+      const catalog = MODEL_CATALOG.find((m) => m.id === model);
       const res = await this.client.complete({
         requestId: `${requestId}:sudoku-picture`,
         model,
-        maxTokens: recheck ? 4000 : 600,
+        maxTokens: recheck ? 6000 : 1200,
         temperature: 0,
-        // Copying digits needs no thinking; thinking made the read slow enough to time out. A
-        // re-check after a misread may think a little: there, being right matters more than speed
-        ...(MODEL_CATALOG.find((m) => m.id === model)?.reasoning ? { reasoningEffort: recheck ? ('low' as const) : ('none' as const) } : {}),
+        jsonMode: true,
+        // Copying digits needs no thinking; thinking made the first pass slow enough to time out. A
+        // re-check after a misread or failed first read gets medium thinking to catch shifted columns
+        ...(catalog?.reasoning
+          ? { reasoningEffort: recheck ? ('medium' as const) : catalog.reasoningAlwaysOn ? ('low' as const) : ('none' as const) }
+          : {}),
         timeoutMs: recheck ? SUDOKU_RECHECK_TIMEOUT_MS : SUDOKU_READ_TIMEOUT_MS,
         messages: [
-          { role: 'system', content: recheck ? sudokuRecheckPrompt(recheck) : SUDOKU_PICTURE_PROMPT },
+          { role: 'system', content: recheck ? sudokuRecheckPrompt(recheck === true ? undefined : recheck) : SUDOKU_PICTURE_PROMPT },
           { role: 'user', content: [{ type: 'text', text: 'Read this Sudoku.' }, { type: 'image_url', image_url: { url } }] },
         ],
       });
@@ -855,26 +844,76 @@ export class AiService implements BeforeApplicationShutdown {
     });
     // Highest score first; among equals, the one that arrived first
     const best = [...reads].sort((a, b) => b.score - a.score)[0];
-    if (!best) {
-      const reasons = errors.join(' ; ');
-      this.logger.warn(`[${requestId}] Could not read a Sudoku from the picture: ${reasons}`);
-      // Every model saw no Sudoku in it: another picture, answered normally
-      const unreadable = notSudoku < models.length;
-      return { grid: null, unreadable, outcome: unreadable ? `unreadable (${reasons})` : 'not a Sudoku' };
-    }
-    if (best.score > 0) return { grid: best.grid, unreadable: false, outcome: `read by ${best.model}` };
+    if (best && best.score > 0) return { grid: best.grid, unreadable: false, outcome: `read by ${best.model}` };
 
-    // Every read breaks the rules, so a digit was misread: one more careful read by a stronger model
-    const recheckModel = (process.env.SUDOKU_RECHECK_MODEL || SUDOKU_RECHECK_MODEL).trim();
-    this.logger.warn(`[${requestId}] Sudoku read by ${best.model} breaks the rules; re-reading with ${recheckModel}`);
+    // Every model saw no Sudoku in it: another picture, answered normally
+    if (!best && notSudoku >= models.length) {
+      this.logger.warn(`[${requestId}] Could not read a Sudoku from the picture: ${errors.join(' ; ')}`);
+      return { grid: null, unreadable: false, outcome: 'not a Sudoku' };
+    }
+
+    // Either every first read failed to produce a valid 9x9 grid, or every read broke the rules:
+    // give the stronger re-check model one careful read before giving up
+    if (!best) {
+      this.logger.warn(`[${requestId}] First Sudoku reads returned no valid grid (${errors.join(' ; ')}); trying ${recheckModel}`);
+    } else {
+      this.logger.warn(`[${requestId}] Sudoku read by ${best.model} breaks the rules; re-reading with ${recheckModel}`);
+    }
     try {
-      const grid = await readWith(recheckModel, best.grid);
-      if (sudokuReadScore(grid) > 0) return { grid, unreadable: false, outcome: `re-read by ${recheckModel} (first read broke the rules)` };
+      const grid = await readWith(recheckModel, best ? best.grid : true);
+      if (sudokuReadScore(grid) > 0) {
+        return {
+          grid,
+          unreadable: false,
+          outcome: `re-read by ${recheckModel} (${best ? 'first read broke the rules' : 'first reads returned no valid grid'})`,
+        };
+      }
+      if (!best) return { grid, unreadable: false, outcome: `read by ${recheckModel}, breaks the rules` };
     } catch (err) {
-      this.logger.warn(`[${requestId}] Sudoku re-read by ${recheckModel} failed: ${(err as Error).message}`);
+      const msg = (err as Error).message;
+      this.logger.warn(`[${requestId}] Sudoku re-read by ${recheckModel} failed: ${msg}`);
+      if (!best) {
+        const reasons = [...errors, `${recheckModel}: ${msg}`].join(' ; ');
+        return { grid: null, unreadable: true, outcome: `unreadable (${reasons})` };
+      }
     }
     // Still wrong: the note shows the grid as read and asks the user to check the clashing digits
-    return { grid: best.grid, unreadable: false, outcome: `read by ${best.model}, breaks the rules` };
+    return { grid: best!.grid, unreadable: false, outcome: `read by ${best!.model}, breaks the rules` };
+  }
+
+  /**
+   * Ensures any Sudoku answer is handled by a strong multimodal logic model instead of an
+   * economy model, and never stays classified as low complexity.
+   */
+  private upgradeSudokuDecision(decision: RoutingDecision, unreadable: boolean) {
+    const c = decision.classification;
+    if (unreadable) c.complexity = 'high';
+    else if (c.complexity === 'low') c.complexity = 'medium';
+
+    const preferred = ['anthropic/claude-sonnet-5.5', 'openai/gpt-5-mini', 'moonshotai/kimi-k2.6'];
+    const pool = this.registry.getModels().filter((m) => m.available && m.multimodal && c.estimatedInputTokens <= m.contextWindow * 0.9);
+    const chosen = preferred.map((id) => pool.find((m) => m.id === id)).find(Boolean);
+    if (chosen && chosen.id !== decision.selected.model.id) {
+      const prev = decision.selected;
+      const promoted: CandidateModel = decision.fallbacks.find((f) => f.model.id === chosen.id) ?? {
+        model: chosen,
+        taskQuality: chosen.quality.logical ?? 9,
+        estimatedInputTokens: prev.estimatedInputTokens,
+        estimatedOutputTokens: prev.estimatedOutputTokens,
+        estimatedCostUsd: prev.estimatedCostUsd,
+        pricingSource: chosen.pricing.source,
+      };
+      decision.fallbacks = [prev, ...decision.fallbacks].filter(
+        (f, i, arr) => f.model.id !== promoted.model.id && arr.findIndex((x) => x.model.id === f.model.id) === i,
+      );
+      decision.selected = promoted;
+    }
+    if (unreadable) {
+      decision.reasoningEffort = 'high';
+      decision.showThinking = true;
+      const stronger = decision.fallbacks.filter((f) => f.model.id !== 'google/gemini-2.5-flash-lite');
+      if (stronger.length) decision.fallbacks = stronger;
+    }
   }
 
   /**
@@ -953,6 +992,11 @@ export class AiService implements BeforeApplicationShutdown {
     ]);
     dto = withMedia;
     const media = await this.mediaRequest(dto, user, { recent, recentVideo, memories });
+    if (media) {
+      // Short follow-ups are matched with what they continue; the user's saved preferences reach the planner
+      media.subject = followUpSubject(dto.messages ?? [], recent);
+      media.memories = (memories ?? []).map((m) => m.content);
+    }
     if (media?.kind === 'video') return await this.prepareVideo(dto, user, clientIp, media);
     if (media) return await this.prepareImage(dto, user, clientIp, media);
     return await this.prepareChat(dto, user, clientIp, memories);
@@ -985,11 +1029,12 @@ export class AiService implements BeforeApplicationShutdown {
     if (!last || last.role !== 'user') return null;
     const text = last.content ?? '';
     const attached = last.attachmentIds ?? [];
-    const baseContext = recentContext(dto.messages ?? []);
     // Leo's pictures in its last few replies (to change, animate or turn into a GIF), and Leo's
     // video when it is the newest thing Leo made (a follow-up to it is about a video)
     const { recent, recentVideo } = loaded;
-    const context = withVideoNote(withPictureNote(baseContext, recent), recentVideo);
+    // The quick intent check reads the last few turns; the planners read more of the chat
+    const intentContext = withVideoNote(withPictureNote(recentContext(dto.messages ?? []), recent), recentVideo);
+    const context = withVideoNote(withPictureNote(conversationContext(dto.messages ?? []), recent), recentVideo);
     // The picture a change / animation starts from: one attached now, else Leo's latest
     const fromPicture = (pick: boolean) => (pick && !attached.length ? recent : []);
 
@@ -1029,7 +1074,7 @@ export class AiService implements BeforeApplicationShutdown {
     if (!rules && !recent.length && !recentVideo && !mentionsPictures(text) && !mentionsVideo(text) && !clipLength) return null;
     // What the user told Leo before ("discuss image ideas before creating") steers the decision
     const memories = (loaded.memories ?? []).map((m) => m.content);
-    let intent = await this.images.intent(text, context, recent.length > 0 || attached.length > 0, randomUUID(), !!recentVideo, memories);
+    let intent = await this.images.intent(text, intentContext, recent.length > 0 || attached.length > 0, randomUUID(), !!recentVideo, memories);
     if (intent === null) return rules;
     // Right after Leo's video, "Hindi audio chahiye" / "real drone shot hona chahiye" is a change to it
     if (intent === 'none' && recentVideo && !attached.length && asksVideoChange(text)) intent = recentVideo.mimeType === 'image/gif' ? 'gif' : 'video';
@@ -1106,7 +1151,7 @@ export class AiService implements BeforeApplicationShutdown {
           camera: dto.videoOptions?.camera,
           ...(request.gif ? { gif: true } : {}),
         },
-        context: request.context,
+        context: withEarlierContext(request.context, undefined, request.memories),
       },
       track: { requestId, userId: user.id, conversationId: dto.conversationId, userTier },
       userText: promptText,
@@ -1129,6 +1174,7 @@ export class AiService implements BeforeApplicationShutdown {
       requestId,
       modelId: 'video',
     });
+    prepared.video.context = withEarlierContext(request.context, saved.summary, request.memories);
     prepared.conversationId = dto.conversationId;
     prepared.titlePromise = saved.titlePromise;
     return prepared;
@@ -1170,7 +1216,13 @@ export class AiService implements BeforeApplicationShutdown {
     const promptText = text || 'Create an image from the attached picture';
 
     const prepared: PreparedImage = {
-      image: { userId: user.id, references, options: dto.imageOptions, context: request.context },
+      image: {
+        userId: user.id,
+        references,
+        options: dto.imageOptions,
+        context: withEarlierContext(request.context, undefined, request.memories),
+        subject: request.subject,
+      },
       track: { requestId, userId: user.id, conversationId: dto.conversationId, userTier },
       userText: promptText,
       replyId: randomUUID(),
@@ -1192,6 +1244,8 @@ export class AiService implements BeforeApplicationShutdown {
       requestId,
       modelId: 'image',
     });
+    // Older parts of a long chat reach the planner through the chat's running summary
+    prepared.image.context = withEarlierContext(request.context, saved.summary, request.memories);
     prepared.conversationId = dto.conversationId;
     prepared.titlePromise = saved.titlePromise;
     return prepared;
@@ -1217,9 +1271,26 @@ export class AiService implements BeforeApplicationShutdown {
     const startedAt = Date.now();
     yield { type: 'status', status: 'generating_image' };
 
-    const plan = await this.images.plan(prepared.userText, references.length, track.requestId, track.userTier, prepared.image.options, prepared.image.context, references);
+    const plan = await this.images.plan(
+      prepared.userText,
+      references.length,
+      track.requestId,
+      track.userTier,
+      prepared.image.options,
+      prepared.image.context,
+      references,
+      prepared.image.subject,
+    );
     const toTry = this.images.modelsToTry(plan, track.userTier);
-    const usage = { style: plan.style, method: plan.method, candidates: toTry.map((m) => m.id), estCostUsd: toTry[0]?.estCostUsd ?? 0 };
+    const usage = {
+      style: plan.style,
+      method: plan.method,
+      candidates: toTry.map((m) => m.id),
+      estCostUsd: toTry[0]?.estCostUsd ?? 0,
+      // The kind of picture that chose the model (admin request log)
+      ...(plan.promptType ? { promptType: plan.promptType.name, promptTypeSimilarity: plan.promptType.similarity, promptTypeRouted: true } : {}),
+    };
+    const typeNote = plan.promptType ? `type #${plan.promptType.id} ${plan.promptType.name} (${plan.promptType.similarity.toFixed(2)}, score ${plan.promptType.score ?? '?'}); ` : '';
     // Tell the user what is being made ("Creating a wide illustration…"), never which model
     if (!plan.blocked) yield { type: 'status', status: 'generating_image', label: imageProgressLabel(plan) };
 
@@ -1237,7 +1308,7 @@ export class AiService implements BeforeApplicationShutdown {
         this.tracker.recordImage(track, {
           ...usage,
           finalModel: image.model.id,
-          reason: `${plan.style} ${plan.aspectRatio} (${plan.method}): ${image.model.name}${image.failures?.length ? ` | failed first: ${image.failures.join('; ')}` : ''}`,
+          reason: `${typeNote}${plan.style} ${plan.aspectRatio} (${plan.method}): ${image.model.name}${image.failures?.length ? ` | failed first: ${image.failures.join('; ')}` : ''}`,
           costUsd: image.costUsd,
           latencyMs: image.latencyMs,
           status: 'success',
@@ -1266,6 +1337,8 @@ export class AiService implements BeforeApplicationShutdown {
           data: { id: prepared.replyId, conversationId: prepared.conversationId, role: 'assistant', content: reply, model },
         });
         if (created) await this.attachments.linkToMessage(userId, [created.id], message.id);
+        // Like a text reply: a long chat's older messages are folded into its summary
+        this.memory.refreshInBackground(prepared.conversationId);
       } catch (dbErr: any) {
         this.logger.warn(`Could not save the image reply: ${dbErr.message}`);
       }
@@ -1328,27 +1401,27 @@ export class AiService implements BeforeApplicationShutdown {
     // Saved first, so a chat reopened before the clip is ready says it is being made
     const pending = prepared.conversationId
       ? await this.prisma.message
-          .create({ data: { id: prepared.replyId, conversationId: prepared.conversationId, role: 'assistant', content: videoPendingReply(prepared.userText, gif), model: 'video' } })
-          .catch((err: Error) => this.logger.warn(`Could not save the video placeholder: ${err.message}`))
+        .create({ data: { id: prepared.replyId, conversationId: prepared.conversationId, role: 'assistant', content: videoPendingReply(prepared.userText, gif), model: 'video' } })
+        .catch((err: Error) => this.logger.warn(`Could not save the video placeholder: ${err.message}`))
       : undefined;
     // Remembered with the provider's job id, so a restart or crash resumes the clip instead of losing it
     const durable = pending
       ? await this.prisma.videoJob
-          .create({
-            data: {
-              messageId: pending.id,
-              userId,
-              conversationId: prepared.conversationId!,
-              gif,
-              prompt: plan.prompt,
-              reply: [plan.reply, plan.note ?? ''].filter(Boolean).join(' '),
-            },
-          })
-          .then(() => true)
-          .catch((err: Error) => {
-            this.logger.warn(`Could not save the video job: ${err.message}`);
-            return false;
-          })
+        .create({
+          data: {
+            messageId: pending.id,
+            userId,
+            conversationId: prepared.conversationId!,
+            gif,
+            prompt: plan.prompt,
+            reply: [plan.reply, plan.note ?? ''].filter(Boolean).join(' '),
+          },
+        })
+        .then(() => true)
+        .catch((err: Error) => {
+          this.logger.warn(`Could not save the video job: ${err.message}`);
+          return false;
+        })
       : false;
     const touchJob = (data: Prisma.VideoJobUpdateInput) =>
       durable && pending
@@ -1364,17 +1437,17 @@ export class AiService implements BeforeApplicationShutdown {
       try {
         const video: Partial<IntelligentVideo> & GeneratedVideo = this.videoIntelligence
           ? await this.videoIntelligence.generate({
-              plan,
-              tier: track.userTier,
-              image,
-              userText: prepared.userText,
-              requestId: track.requestId,
-              userId,
-              conversationId: prepared.conversationId,
-              messageId: prepared.conversationId ? prepared.replyId : undefined,
-              onRetry: () => (label = gif ? 'Improving your GIF (one more try)…' : 'Improving your video (one more try)…'),
-              onSubmitted,
-            })
+            plan,
+            tier: track.userTier,
+            image,
+            userText: prepared.userText,
+            requestId: track.requestId,
+            userId,
+            conversationId: prepared.conversationId,
+            messageId: prepared.conversationId ? prepared.replyId : undefined,
+            onRetry: () => (label = gif ? 'Improving your GIF (one more try)…' : 'Improving your video (one more try)…'),
+            onSubmitted,
+          })
           : await this.videos.generate(plan, track.userTier, image, undefined, onSubmitted);
         const quality = video.quality;
         const retryCount = video.retryCount ?? 0;

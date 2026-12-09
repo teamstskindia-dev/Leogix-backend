@@ -52,8 +52,27 @@ describe('routing by prompt types', () => {
     expect(decision.reason).toMatch(/^prompt types: #37 Coding \(0\.62\)/);
   });
 
-  it('keeps a simple request from a free user on an economy model', async () => {
+  it('best model mode (default): the #1 model answers on every plan, even a simple request from a free user or guest', async () => {
     const { route } = stackWith(coding(CODING_MODELS));
+    for (const userTier of ['guest', 'free', 'pro'] as const) {
+      const decision = await route('write a function to reverse a string', { userTier });
+      expect(decision.classification.complexity).toBe('low');
+      expect(decision.selected.model.id).toBe(SONNET);
+      expect(decision.fallbacks.map((f) => f.model.id)).toEqual([KIMI, QWEN_CODER, DEEPSEEK_V3]);
+    }
+  });
+
+  it('best model mode: the next model when the #1 is over the safety cap or cannot handle the request', async () => {
+    // A $0 cap: nothing fits, the four layers decide
+    const capped = stackWith(coding(CODING_MODELS), { ROUTER_PROMPT_TYPES_MAX_COST_USD: '0' });
+    expect((await capped.route(HARD_PROMPT)).promptTypes).toBeUndefined();
+    // An attached picture: only models that read images, even in best model mode
+    const vision = stackWith(coding([[DEEPSEEK_V3, 60], [HAIKU, 40]]));
+    expect((await vision.route('what is wrong in this screenshot', { requiresVision: true })).selected.model.id).toBe(HAIKU);
+  });
+
+  it('ROUTER_PROMPT_TYPES_BEST_MODEL=false: a simple request from a free user stays on an economy model', async () => {
+    const { route } = stackWith(coding(CODING_MODELS), { ROUTER_PROMPT_TYPES_BEST_MODEL: 'false' });
     const decision = await route('write a function to reverse a string', { userTier: 'free' });
     expect(decision.classification.complexity).toBe('low');
     expect(decision.selected.model.id).toBe(QWEN_CODER);
@@ -84,9 +103,16 @@ describe('routing by prompt types', () => {
     expect(a.promptTypes).toBeUndefined();
   });
 
-  it('falls back to the four layers when none of the type models may be used', async () => {
+  it('picks the high multimodal model on fallback when an image is attached and prompt types do not match', async () => {
+    const { route } = stackWith(null);
+    const decision = await route('solve this', { requiresVision: true, userTier: 'free' });
+    expect(decision.selected.model.id).toBe(SONNET);
+    expect(decision.selected.model.tier).toBe('premium');
+  });
+
+  it('ROUTER_PROMPT_TYPES_BEST_MODEL=false: falls back to the four layers when none of the type models may be used', async () => {
     // A guest's simple request may only use economy models; these are all above that
-    const { route } = stackWith(coding([[SONNET, 60], [KIMI, 40]]));
+    const { route } = stackWith(coding([[SONNET, 60], [KIMI, 40]]), { ROUTER_PROMPT_TYPES_BEST_MODEL: 'false' });
     const decision = await route('hello, write a haiku about rain', { userTier: 'guest' });
     expect(decision.promptTypes).toBeUndefined();
     expect(decision.selected.model.tier).toBe('economy');

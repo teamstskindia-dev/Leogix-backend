@@ -5,7 +5,7 @@ import { estimateTokens, PromptClassifierService } from './layers/prompt-classif
 import { FamilySelectorService } from './layers/family-selector.service.js';
 import { VersionSelectorService } from './layers/version-selector.service.js';
 import { CostOptimizerService, RoutingError, type CostSelection } from './layers/cost-optimizer.service.js';
-import { COMPLEXITY_RANK, ROUTING_CONFIG, type RoutingConfig } from './config/routing.config.js';
+import { COMPLEXITY_RANK, ROUTING_CONFIG, TIER_RANK, type RoutingConfig } from './config/routing.config.js';
 import { TASK_TYPES } from './llm.types.js';
 import type {
   CandidateModel,
@@ -87,12 +87,14 @@ export class LlmRouterService {
     const familySelection = this.familySelector.select(classification, models, pinned?.id);
 
     // Layer 3: which concrete versions qualify, and what would each cost?
+    const visionBest = req.requiresVision && !pinned && !this.config.freeMode && this.config.promptTypes.bestModel;
     const versions = this.versionSelector.select(
       classification,
       familySelection.families,
       models,
       req.userTier,
       pinned?.id,
+      visionBest ? 'premium' : undefined,
     );
     if (pinned && versions.candidates.length === 0) {
       const why = versions.rejected.find((r) => r.id === pinned.id)?.reason ?? 'not eligible';
@@ -114,24 +116,40 @@ export class LlmRouterService {
       if (!useAuto || !(err instanceof RoutingError)) throw err;
     }
 
-    const own = cost ? [cost.selected, ...cost.fallbacks] : [];
-    const selected = useAuto ? this.autoCandidate(classification, req.userTier, cost?.selected) : cost!.selected;
+    const visionRanked =
+      visionBest && versions.candidates.length > 0
+        ? versions.candidates
+            .filter((x) => x.estimatedCostUsd <= this.config.promptTypes.maxCostUsd)
+            .sort(
+              (a, b) =>
+                b.taskQuality - a.taskQuality ||
+                TIER_RANK[b.model.tier] - TIER_RANK[a.model.tier] ||
+                b.model.reliability - a.model.reliability ||
+                a.estimatedCostUsd - b.estimatedCostUsd,
+            )
+        : [];
+    const own = visionRanked.length > 0 ? visionRanked : cost ? [cost.selected, ...cost.fallbacks] : [];
+    const selected = useAuto ? this.autoCandidate(classification, req.userTier, own[0]) : own[0]!;
+    const fallbacks = useAuto ? own : visionRanked.length > 0 ? visionRanked.slice(1) : cost!.fallbacks;
+    const candidates = useAuto ? [selected, ...own] : visionRanked.length > 0 ? visionRanked : cost!.ranked;
     const tier = this.autoCostTier(classification, req.userTier);
 
     return {
       requestId: req.requestId,
       classification,
       families: familySelection.families,
-      candidates: useAuto ? [selected, ...own] : cost!.ranked,
+      candidates,
       selected,
-      fallbacks: useAuto ? own : cost!.fallbacks,
+      fallbacks,
       reason: useAuto
         ? `openrouter/auto (cost tier ${tier}); fallback: ${cost ? `${familySelection.reason}; ${cost.reason}` : 'none'}`
-        : `${familySelection.reason}; ${cost!.reason}`,
-      budgetUsd: cost?.budgetUsd ?? this.config.userTiers[req.userTier].maxRequestCostUsd,
+        : visionRanked.length > 0
+          ? `${familySelection.reason}; image + text high model: ${selected.model.id}`
+          : `${familySelection.reason}; ${cost!.reason}`,
+      budgetUsd: visionRanked.length > 0 ? this.config.promptTypes.maxCostUsd : (cost?.budgetUsd ?? this.config.userTiers[req.userTier].maxRequestCostUsd),
       minQuality: cost?.minQuality ?? 0,
-      withinPolicy: cost?.withinPolicy ?? true,
-      notice: cost?.notice,
+      withinPolicy: visionRanked.length > 0 ? true : (cost?.withinPolicy ?? true),
+      notice: visionRanked.length > 0 ? undefined : cost?.notice,
       maxOutputTokens: this.costOptimizer.maxOutputTokens(selected, classification),
       reasoningEffort: this.versionSelector.reasoningEffort(classification),
       // Like Claude / ChatGPT: simple questions (even small logic or maths ones) show a typing
@@ -156,11 +174,14 @@ export class LlmRouterService {
     const percents = new Map(match.models.map((m) => [m.modelId, m.percent]));
     const pool = models.filter((m) => percents.has(m.id));
     if (pool.length === 0) return undefined;
-    const versions = this.versionSelector.select(c, [...new Set(pool.map((m) => m.family))], pool, req.userTier);
+    // Best model mode: the types' #1 model on every plan and for every complexity, within a safety
+    // cap; only what the request needs (images, context, JSON) can still rule a model out
+    const best = this.config.promptTypes.bestModel;
+    const versions = this.versionSelector.select(c, [...new Set(pool.map((m) => m.family))], pool, req.userTier, undefined, best ? 'premium' : undefined);
     // Never a model that is weak at this task, not even as the backup (a Sudoku once fell back to
     // the weakest maths model and came back wrong)
     const capable = versions.candidates.filter((x) => x.taskQuality >= this.config.promptTypes.minTaskQuality);
-    const cost = this.costOptimizer.selectByWeight(c, capable, percents, req.userTier);
+    const cost = this.costOptimizer.selectByWeight(c, capable, percents, req.userTier, best ? this.config.promptTypes.maxCostUsd : undefined);
     if (!cost) return undefined;
     const types = match.types.map((t) => `#${t.id} ${t.name} (${t.similarity.toFixed(2)})`).join(', ');
     return {

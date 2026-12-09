@@ -1,6 +1,6 @@
 import { blockedImageReply, ImageBlockedError, ImageGenerationService, mediaPlannerModel } from './image-generation.service.js';
-import { asksForCode, guessAspectRatio, guessImageStyle, isImageEditRequest, isImageRequest } from './image-intent.js';
-import { affordableImageModels, closestAspect, findImageModel, imageBudgetUsd, IMAGE_MODELS, IMAGE_MODELS_BY_STYLE, IMAGE_STYLES, pickImageModels } from './image-models.js';
+import { asksForCode, guessAspectRatio, guessImageStyle, isImageEditRequest, isImageRequest, wantsIllustration } from './image-intent.js';
+import { affordableImageModels, ALL_IMAGE_MODELS, closestAspect, findImageModel, imageBudgetUsd, IMAGE_MODELS, IMAGE_MODELS_BY_STYLE, IMAGE_STYLES, pickImageModels } from './image-models.js';
 import { imageProgressLabel } from '../ai/ai.service.js';
 import { loadRoutingConfig } from '../llm/config/routing.config.js';
 import { loadOpenRouterSettings } from '../llm/openrouter.settings.js';
@@ -71,14 +71,15 @@ describe('word rules for the kind and shape of picture', () => {
 describe('pickImageModels', () => {
   it('gives Pro the best model for each kind, and free users the best one within their budget', () => {
     expect(pickImageModels('photo', 'pro')[0].id).toBe('google/gemini-nano-banana-2.1');
-    expect(pickImageModels('text', 'pro')[0].id).toBe('openai/gpt-image-2.5-sunburst');
+    // GPT Image 2.6 Sunburst: the benchmark's best at text, same price as 2.5
+    expect(pickImageModels('text', 'pro')[0].id).toBe('openai/gpt-image-2.6-sunburst');
     expect(pickImageModels('illustration', 'pro')[0].id).toBe('black-forest-labs/flux-3-image');
     expect(pickImageModels('logo', 'pro')[0].id).toBe('recraft/recraft-v4.1');
     // Free: up to $0.04 for photos and edits (Nano Banana 2.1), $0.02 for everything else
     expect(pickImageModels('photo', 'free')[0].id).toBe('google/gemini-nano-banana-2.1');
     expect(pickImageModels('edit', 'free')[0].id).toBe('google/gemini-nano-banana-2.1');
-    expect(pickImageModels('text', 'free')[0].id).toBe('openai/gpt-image-2.5-sunburst');
-    expect(pickImageModels('illustration', 'free')[0].id).toBe('openai/gpt-image-2.5-sunburst');
+    expect(pickImageModels('text', 'free')[0].id).toBe('openai/gpt-image-2.6-sunburst');
+    expect(pickImageModels('illustration', 'free')[0].id).toBe('openai/gpt-image-2.6-sunburst');
     const freeLimit = (style: string) => (style === 'photo' || style === 'edit' ? 0.04 : 0.02);
     for (const tier of ['free', 'pro'] as const)
       for (const style of IMAGE_STYLES) for (const m of pickImageModels(style, tier)) expect(m.estCostUsd).toBeLessThanOrEqual(tier === 'free' ? freeLimit(style) : 0.1);
@@ -99,7 +100,7 @@ describe('pickImageModels', () => {
   it('every kind of picture has models for both plans, and every catalog model is ranked somewhere', () => {
     for (const style of IMAGE_STYLES) for (const tier of ['free', 'pro'] as const) expect(pickImageModels(style, tier).length).toBeGreaterThan(0);
     const ranked = new Set(Object.values(IMAGE_MODELS_BY_STYLE).flat().map((m) => m.id));
-    for (const m of IMAGE_MODELS) expect(ranked.has(m.id) || m.id.includes('flash-lite') || m.id.includes('krea-2-large') || m.id.includes('mai-image-2.6') || m.id.includes('gpt-image-1-mini')).toBe(true);
+    for (const m of IMAGE_MODELS) expect(ranked.has(m.id) || m.id.includes('flash-lite') || m.id.includes('krea-2-large') || m.id.includes('mai-image-2.6') || m.id.includes('mai-image-2.7')).toBe(true);
     expect(IMAGE_MODELS.length).toBeGreaterThanOrEqual(20);
   });
 
@@ -113,10 +114,18 @@ describe('pickImageModels', () => {
   });
 
   it('maps a shape a model lacks to its closest one', () => {
-    const mini = findImageModel('openai/gpt-image-1-mini')!;
-    expect(closestAspect(mini, '16:9')).toBe('3:2');
-    expect(closestAspect(mini, '9:16')).toBe('2:3');
-    expect(closestAspect(mini, '1:1')).toBe('1:1');
+    const krea = findImageModel('krea/krea-2-medium')!;
+    expect(closestAspect(krea, '3:4')).toBe('2:3');
+    expect(closestAspect(krea, '21:9')).toBe('16:9');
+    expect(closestAspect(krea, '1:1')).toBe('1:1');
+  });
+
+  it('never calls a model OpenRouter no longer lists (retired), but keeps it for old logs', () => {
+    for (const id of ['openai/gpt-image-1-mini', 'x-ai/grok-imagine-image-quality']) {
+      expect(ALL_IMAGE_MODELS.some((m) => m.id === id && m.retired)).toBe(true);
+      expect(findImageModel(id)).toBeUndefined();
+      for (const style of IMAGE_STYLES) for (const tier of ['free', 'pro'] as const) expect(pickImageModels(style, tier).some((m) => m.id === id)).toBe(false);
+    }
   });
   it('only uses models that accept pictures for edits', () => {
     for (const tier of ['free', 'pro'] as const) for (const m of pickImageModels('edit', tier)) expect(m.acceptsImages).toBe(true);
@@ -150,7 +159,7 @@ describe('ImageGenerationService', () => {
     const { service, client } = make(JSON.stringify({ style: 'illustration', aspect_ratio: '16:9', model: 'krea/krea-2-medium-turbo', prompt: 'p', reply: 'r', blocked: false }));
     const plan = await service.plan('anime style city at night', 0, 'r', 'free');
     expect(plan.modelId).toBe('krea/krea-2-medium-turbo');
-    expect(service.modelsToTry(plan, 'free').map((m) => m.id)).toEqual(['krea/krea-2-medium-turbo', 'openai/gpt-image-2.5-sunburst']);
+    expect(service.modelsToTry(plan, 'free').map((m) => m.id)).toEqual(['krea/krea-2-medium-turbo', 'openai/gpt-image-2.6-sunburst']);
     // The planner saw the models this plan can afford, with what each is best at
     const system = (client.complete.mock.calls[0] as any)[0].messages[0].content as string;
     expect(system).toContain('krea/krea-2-medium-turbo:');
@@ -170,9 +179,9 @@ describe('ImageGenerationService', () => {
     const plan = await service.plan('anime girl in the rain', 0, 'r', 'free');
     const system = (client.complete.mock.calls[0] as any)[0].messages[0].content as string;
     expect(system).toMatch(/google\/gemini-nano-banana-2\.1:.*photos only/);
-    expect(system).not.toMatch(/openai\/gpt-image-2\.5-sunburst:.*photos only/);
+    expect(system).not.toMatch(/openai\/gpt-image-2\.6-sunburst:.*photos only/);
     // Illustration on the free plan: Nano Banana is above its $0.02, so the ranked best is used
-    expect(plan.modelId).toBe('openai/gpt-image-2.5-sunburst');
+    expect(plan.modelId).toBe('openai/gpt-image-2.6-sunburst');
     expect(service.modelsToTry({ ...plan, modelId: 'google/gemini-nano-banana-2.1' }, 'free')[0].id).not.toBe('google/gemini-nano-banana-2.1');
   });
 
@@ -311,5 +320,157 @@ describe('asksForCode', () => {
     'app icon design karo',
   ])('a picture named outright is still a picture: %s', (text) => {
     expect(asksForCode(text)).toBe(false);
+  });
+});
+
+describe('ImageGenerationService with image prompt types (pgvector)', () => {
+  // The benchmark ranking for a logo (#16): Recraft 9.5, GPT Image 2.6 Flare 9.1, GPT Image 2.6 Sunburst 9.0, ...
+  const LOGO_MATCH = {
+    types: [{ id: 16, family: 'Marketing & Graphic Design', name: 'Logo', style: 'logo' as const, similarity: 0.52 }],
+    models: [
+      { modelId: 'recraft/recraft-v4.1', score: 9.5 },
+      { modelId: 'openai/gpt-image-2.6-flare', score: 9.1 },
+      { modelId: 'openai/gpt-image-2.6-sunburst', score: 9.0 },
+      { modelId: 'bytedance-seed/seedream-5-5', score: 8.3 },
+    ],
+  };
+  const make = (planner: string | Error, match: unknown = LOGO_MATCH, env: Record<string, string> = {}) => {
+    const client = {
+      isConfigured: () => true,
+      complete: vi.fn(async () => {
+        if (planner instanceof Error) throw planner;
+        return { content: planner, finishReason: 'stop', servedModel: 'x', usage: {} };
+      }),
+    };
+    const promptTypes = { match: vi.fn(async (_input: string, _hints?: { editing?: boolean }) => match) };
+    const service = new ImageGenerationService(client as any, loadOpenRouterSettings({ OPENROUTER_API_KEY: 'k' }), loadRoutingConfig(env), promptTypes as any);
+    return { service, client, promptTypes };
+  };
+  const PLANNER = JSON.stringify({ style: 'photo', aspect_ratio: '1:1', model: 'google/gemini-nano-banana-2.1', prompt: 'A minimal cafe logo', reply: 'Ye raha logo!', blocked: false });
+
+  it('Pro: the best-scoring model for the kind of picture makes it, whatever the planner picked', async () => {
+    const { service, client } = make(PLANNER);
+    const plan = await service.plan('mere cafe ka logo bana do', 0, 'r', 'pro');
+    expect(plan).toMatchObject({ style: 'logo', modelId: 'recraft/recraft-v4.1', method: 'llm', promptType: { id: 16, name: 'Logo', score: 9.5 } });
+    expect(service.modelsToTry(plan, 'pro').map((m) => m.id)).toEqual(['recraft/recraft-v4.1', 'openai/gpt-image-2.6-flare']);
+    // The planner is told the kind and the model, and writes the prompt for it
+    const system = (client.complete.mock.calls[0] as any)[0].messages[0].content as string;
+    expect(system).toContain('Logo (Marketing & Graphic Design)');
+    expect(system).toContain('set "model" to "recraft/recraft-v4.1"');
+    expect(system).toContain('short and specific');
+  });
+
+  it('best model mode (default): free users get the #1 model too (Recraft for a logo), within the $0.10 safety cap', async () => {
+    const { service } = make(PLANNER);
+    const plan = await service.plan('logo for my bakery', 0, 'r', 'free');
+    expect(plan.modelId).toBe('recraft/recraft-v4.1');
+    expect(service.modelsToTry(plan, 'free').map((m) => m.id)).toEqual(['recraft/recraft-v4.1', 'openai/gpt-image-2.6-flare']);
+    // Krea 2 Large ($0.06), #1 for anime and painting, is also within the cap
+    expect(service.typedBudgetUsd('free', 'illustration')).toBe(0.1);
+    // A model over the cap is skipped: the next best score makes it
+    const capped = make(PLANNER, LOGO_MATCH, { ROUTER_IMAGE_PROMPT_TYPES_MAX_COST_USD: '0.03' });
+    expect((await capped.service.plan('logo for my bakery', 0, 'r', 'free')).modelId).toBe('openai/gpt-image-2.6-flare');
+  });
+
+  it('ROUTER_PROMPT_TYPES_BEST_MODEL=false: the best score within the plan’s budget ($0.02 for logos): GPT Image 2.6 Flare', async () => {
+    const { service } = make(PLANNER, LOGO_MATCH, { ROUTER_PROMPT_TYPES_BEST_MODEL: 'false' });
+    const plan = await service.plan('logo for my bakery', 0, 'r', 'free');
+    expect(plan.modelId).toBe('openai/gpt-image-2.6-flare');
+    expect(service.modelsToTry(plan, 'free').map((m) => m.id)).toEqual(['openai/gpt-image-2.6-flare', 'openai/gpt-image-2.6-sunburst']);
+    for (const m of service.modelsToTry(plan, 'free')) expect(m.estCostUsd).toBeLessThanOrEqual(0.02);
+  });
+
+  it('a short follow-up is matched together with what it continues; a full request on its own', async () => {
+    const { service, promptTypes } = make(PLANNER);
+    await service.plan('ek aur bana do', 0, 'r', 'pro', {}, '', [], 'A minimal logo for a cafe called Brew Haven');
+    expect(promptTypes.match.mock.calls[0][0]).toBe('A minimal logo for a cafe called Brew Haven\nek aur bana do');
+    await service.plan('now make a youtube thumbnail for my cooking channel with big bold text', 0, 'r', 'pro', {}, '', [], 'A minimal logo for a cafe');
+    expect(promptTypes.match.mock.calls[1][0]).toBe('now make a youtube thumbnail for my cooking channel with big bold text');
+  });
+
+  it('a style the user picked is part of what is matched, and wins', async () => {
+    const { service, promptTypes } = make(PLANNER);
+    const plan = await service.plan('coffee shop', 0, 'r', 'pro', { style: 'logo' });
+    expect(promptTypes.match.mock.calls[0][0]).toBe('logo: coffee shop');
+    expect(plan.style).toBe('logo');
+  });
+
+  it('editing: matched as an edit, and only models that read pictures are used', async () => {
+    const match = {
+      types: [{ id: 123, family: 'Image Editing Outputs', name: 'Background removed', style: 'edit' as const, similarity: 0.6 }],
+      models: [
+        { modelId: 'recraft/recraft-v4.1-flash', score: 9.9 }, // can't read pictures
+        { modelId: 'bytedance-seed/seedream-5-5', score: 9.2 },
+        { modelId: 'openai/gpt-image-2.6-sunburst', score: 8.8 },
+      ],
+    };
+    const { service, promptTypes } = make(PLANNER, match);
+    const plan = await service.plan('remove the background', 1, 'r', 'free', {}, '', ['data:image/png;base64,AAA']);
+    expect(promptTypes.match.mock.calls[0][1]).toEqual({ editing: true });
+    expect(plan).toMatchObject({ style: 'edit', modelId: 'bytedance-seed/seedream-5-5' });
+  });
+
+  it('an editing kind without a picture to change ("sketch to realistic") is a new photo', async () => {
+    const match = { types: [{ id: 131, family: 'Image Editing Outputs', name: 'Sketch to realistic', style: 'edit' as const, similarity: 0.5 }], models: [{ modelId: 'openai/gpt-image-2.6-sunburst', score: 9.4 }] };
+    const plan = await make(PLANNER, match).service.plan('realistic house from a sketch idea', 0, 'r', 'pro');
+    expect(plan.style).toBe('photo');
+  });
+
+  it('no kind matched (or none of its models affordable): the planner picks as before', async () => {
+    const { service } = make(JSON.stringify({ style: 'illustration', aspect_ratio: '16:9', model: 'krea/krea-2-medium-turbo', prompt: 'p', reply: 'r', blocked: false }), null);
+    const plan = await service.plan('anime style city at night', 0, 'r', 'free');
+    expect(plan.modelId).toBe('krea/krea-2-medium-turbo');
+    expect(plan.promptType).toBeUndefined();
+    const unaffordable = { ...LOGO_MATCH, models: [{ modelId: 'krea/krea-2-large', score: 9.9 }] };
+    // Krea 2 Large ($0.06) above a $0.05 safety cap
+    const fallback = await make(JSON.stringify({ style: 'logo', model: 'recraft/recraft-v4.1-flash', prompt: 'p', reply: 'r' }), unaffordable, { ROUTER_IMAGE_PROMPT_TYPES_MAX_COST_USD: '0.05' }).service.plan('logo', 0, 'r', 'free');
+    expect(fallback.promptType).toBeUndefined();
+  });
+
+  it('the planner failing still uses the best-scoring model (word rules for the rest)', async () => {
+    const plan = await make(new Error('timeout')).service.plan('logo for my bakery', 0, 'r', 'pro');
+    expect(plan).toMatchObject({ method: 'rules', style: 'logo', modelId: 'recraft/recraft-v4.1' });
+  });
+
+  it('a retired or unknown model in the match is never tried', async () => {
+    const match = { ...LOGO_MATCH, models: [{ modelId: 'openai/gpt-image-1-mini', score: 9.9 }, { modelId: 'made-up/model', score: 9.8 }, ...LOGO_MATCH.models] };
+    const { service } = make(PLANNER, match);
+    const plan = await service.plan('logo for a gym', 0, 'r', 'pro');
+    expect(service.modelsToTry(plan, 'pro')[0].id).toBe('recraft/recraft-v4.1');
+  });
+
+  it('defaults ordinary or playful prompts to realistic "photo" unless cartoon/art style is asked', async () => {
+    expect(wantsIllustration('ok now create a image mouse hitting a six in playground')).toBe(false);
+    expect(wantsIllustration('cartoon mouse hitting a six in playground')).toBe(true);
+    expect(wantsIllustration('claymation mouse playing cricket')).toBe(true);
+
+    const cartoonMatch = {
+      types: [{ id: 50, family: '2D Art & Illustration', name: 'Cartoon', style: 'illustration' as const, similarity: 0.58 }],
+      models: [
+        { modelId: 'openai/gpt-image-2.6-sunburst', score: 9.4 },
+        { modelId: 'krea/krea-2-large', score: 9.2 },
+      ],
+    };
+    const cartoonPlanner = JSON.stringify({
+      style: 'illustration',
+      aspect_ratio: '1:1',
+      model: 'krea/krea-2-large',
+      prompt: 'A mouse hitting a cricket six',
+      reply: 'Ye rahi image!',
+      blocked: false,
+    });
+
+    // Without explicit illustration words, ignore the cartoon pgvector/planner guess and force photo
+    const { service, client } = make(cartoonPlanner, cartoonMatch);
+    const plan = await service.plan('ok now create a image mouse hitting a six in playground', 0, 'r', 'pro');
+    expect(plan.style).toBe('photo');
+    expect(plan.promptType).toBeUndefined();
+    const system = (client.complete.mock.calls[0] as any)[0].messages[0].content as string;
+    expect(system).toContain('DEFAULT to "photo"');
+
+    // Explicit cartoon request still uses the matched illustration prompt type
+    const explicit = await make(cartoonPlanner, cartoonMatch).service.plan('cartoon mouse hitting a six in playground', 0, 'r', 'pro');
+    expect(explicit.style).toBe('illustration');
+    expect(explicit.promptType?.name).toBe('Cartoon');
   });
 });

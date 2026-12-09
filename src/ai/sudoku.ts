@@ -297,12 +297,11 @@ export function hasSudokuInText(messages: { role: string; content: string }[]): 
 /** Instructions for the vision model that reads a Sudoku from a picture. */
 export const SUDOKU_PICTURE_PROMPT =
   'Read the Sudoku puzzle in this picture exactly as printed. Reply with JSON only: ' +
-  '{"rows": ["9 characters", ... nine rows, top to bottom]}, each row left to right, a digit 1-9 for every printed number ' +
-  'and "." for every empty cell. Look at every cell carefully: rows and columns must line up with the 9x9 grid. ' +
-  'Format only (not this picture): a row with 2 in the 3rd cell and 6 in the 8th is "..2....6.". ' +
-  'Count the cells in each row: exactly 9, each digit in the column it is printed under; a row with one digit in the middle cell is "....5....". ' +
-  'A digit alone in its row is the easiest to put in the wrong column: find its column from the grid lines and from the digits ' +
-  'printed above or below it in the same column, and count the empty cells to its left. ' +
+  '{"rows": [[9 integers], ... nine rows, top to bottom]}, where each row has exactly 9 integers left to right: ' +
+  '1-9 for every printed digit and 0 for every empty cell. Look at every cell carefully so rows and columns line up with the 9x9 grid. ' +
+  'Inside each 3x3 box (especially shaded/tinted boxes), check whether a digit is in the left, middle, or right column of that box! ' +
+  'Format only (not this picture): a row with 2 in the 3rd cell and 6 in the 8th is [0,0,2,0,0,0,0,6,0]. ' +
+  'Count the 9 integers in each row carefully using the 3x3 box borders and the digits printed above or below it in the same column. ' +
   'If the picture does not show a whole 9x9 Sudoku, reply {"rows": []}.';
 
 /**
@@ -316,13 +315,21 @@ export function sudokuReadScore(grid: SudokuGrid): 0 | 1 | 2 {
   return found === 1 ? 2 : found === 2 ? 1 : 0;
 }
 
-/** For a second read when every first read broke the rules: says what was wrong and where to look. */
-export function sudokuRecheckPrompt(misread: SudokuGrid): string {
+/** For a second read when every first read failed or broke the rules: says what was wrong and where to look. */
+export function sudokuRecheckPrompt(misread?: SudokuGrid): string {
+  if (!misread) {
+    return (
+      SUDOKU_PICTURE_PROMPT +
+      ' A quick first reading could not extract a valid 9x9 grid. ' +
+      'Read it carefully from scratch, row by row and column by column, making sure every row has exactly 9 numbers.'
+    );
+  }
   const problem = findConflict(misread) ?? 'it has no solution';
   return (
     SUDOKU_PICTURE_PROMPT +
-    ` A first reading of this picture was wrong (${problem}), so at least one digit was put in the wrong cell. ` +
-    'Read it again from scratch, column by column as well as row by row, and check that no row, column or 3x3 box has the same digit twice.'
+    ` A first reading of this picture was wrong (${problem}), so at least one digit was misread or shifted into an adjacent column:\n` +
+    `${formatSudoku(misread)}\n` +
+    'Re-read the picture from scratch, row by row and column by column — especially lone digits inside shaded or mostly-empty 3x3 boxes — and check that no row, column or 3x3 box has the same digit twice.'
   );
 }
 
@@ -348,20 +355,28 @@ export function gridFromPictureReply(reply: string): SudokuGrid | null {
     }
     return null;
   };
+  const parseJsonGrid = (raw: string): SudokuGrid | null => {
+    try {
+      const rows = rowsOf(JSON.parse(raw));
+      if (!rows || rows.length !== 9) return null;
+      const lines = rows.map(rowText);
+      if (lines.some((l) => l === null)) return null;
+      return parseSudoku(lines.join('\n'));
+    } catch {
+      return null;
+    }
+  };
+  const fenced = reply.match(/```(?:json)?\s*([\s\S]*?)```/i)?.[1];
+  if (fenced) {
+    const grid = parseJsonGrid(fenced.trim());
+    if (grid) return grid;
+  }
   for (const [open, close] of [['{', '}'], ['[', ']']] as const) {
     const start = reply.indexOf(open);
     const end = reply.lastIndexOf(close);
     if (start === -1 || end <= start) continue;
-    try {
-      const rows = rowsOf(JSON.parse(reply.slice(start, end + 1)));
-      if (!rows || rows.length !== 9) continue;
-      const lines = rows.map(rowText);
-      if (lines.some((l) => l === null)) continue;
-      const grid = parseSudoku(lines.join('\n'));
-      if (grid) return grid;
-    } catch {
-      // not JSON in this shape: try the next
-    }
+    const grid = parseJsonGrid(reply.slice(start, end + 1));
+    if (grid) return grid;
   }
   return null;
 }
@@ -399,6 +414,14 @@ export function sudokuNote(messages: { role: string; content: string }[], fromPi
   const puzzleBlock = `Puzzle (show it to the user in a code block, exactly as here):\n\`\`\`\n${formatSudoku(puzzle)}\n\`\`\`\n`;
   const conflict = findConflict(puzzle);
   if (conflict) {
+    if (fromPicture) {
+      return (
+        head +
+        `Draft OCR reading from the picture (${conflict} — at least one digit was misread or shifted by a column):\n\`\`\`\n${formatSudoku(puzzle)}\n\`\`\`\n` +
+        'Do NOT tell the user to upload again or check numbers without solving. Look carefully at the attached picture yourself cell by cell (especially box/column alignment of single digits), fix the misread digit(s), verify each row, column and 3x3 box has 1 to 9 once, and ALWAYS output both the corrected puzzle grid and the complete solved grid in code blocks in this reply. ' +
+        'Never give a well-known example Sudoku (such as "5 3 4 | 6 7 8 | 9 1 2").'
+      );
+    }
     return (
       head +
       puzzleBlock +
@@ -408,6 +431,14 @@ export function sudokuNote(messages: { role: string; content: string }[], fromPi
   }
   const solutions = solveSudoku(puzzle, 2);
   if (solutions.length === 0) {
+    if (fromPicture) {
+      return (
+        head +
+        `Draft OCR reading from the picture (no valid solution with these digits — at least one digit was misread or shifted left/right by a column):\n\`\`\`\n${formatSudoku(puzzle)}\n\`\`\`\n` +
+        'Do NOT tell the user to check numbers without solving. Look closely at the attached picture yourself cell by cell (check shaded/white 3x3 box column alignment, especially lone digits in middle columns), identify the shifted/misread digit(s), solve the true puzzle from the picture, verify every row, column and 3x3 box has 1 to 9 once, and ALWAYS output both the corrected puzzle grid and the complete solved grid in code blocks in this reply. ' +
+        'Never give a well-known example Sudoku (such as "5 3 4 | 6 7 8 | 9 1 2").'
+      );
+    }
     return (
       head +
       puzzleBlock +
@@ -461,4 +492,4 @@ export const SUDOKU_UNREAD_NOTE =
   '1. Read the given digits from the picture yourself, cell by cell, and show them first as a 9x9 grid in a code block ("." for empty cells).\n' +
   '2. Solve exactly that puzzle: every given digit stays in its place, and each row, column and 3x3 box has 1 to 9 exactly once. Check this before answering.\n' +
   '3. Never give a well-known example Sudoku or its solution (such as the grid starting "5 3 4 | 6 7 8 | 9 1 2"): it is not the user\'s puzzle.\n' +
-  '4. If some cells are unclear, solve with your best reading and name the cells you were unsure of. Never ask the user to upload the picture again.';
+  '4. If some cells are unclear, solve with your best reading, name the cells you were unsure of, and ALWAYS output the complete solved grid in the same reply. Never ask the user to confirm or upload the picture again.';

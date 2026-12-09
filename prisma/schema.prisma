@@ -370,6 +370,76 @@ model PromptTypeModel {
   @@map("prompt_type_models")
 }
 
+// Every image model Leo knows, once: metadata, capabilities and whether OpenRouter lists it.
+// Written from src/images/image-models.ts and the benchmark columns by ImagePromptTypeService.
+model ImageModelInfo {
+  id               String                 @id
+  name             String
+  provider         String
+  bestFor          String                 @db.Text
+  // The benchmark sheet's model this one is scored as (itself, or the one it stands in for)
+  benchmarkName    String?
+  // Set when the benchmark model is not on OpenRouter: which one, and why this model replaces it
+  substituteFor    String?
+  substituteReason String?                @db.Text
+  estCostUsd       Float
+  // Price estimated from OpenRouter's per-token price, not measured
+  costEstimated    Boolean                @default(false)
+  seconds          Int
+  acceptsImages    Boolean
+  transparent      Boolean                @default(false)
+  aspectRatios     String[]
+  params           Json                   @default("{}")
+  // Listed by OpenRouter at the last check; unavailable models are skipped when routing
+  available        Boolean                @default(true)
+  checkedAt        DateTime?
+  dataHash         String
+  promptTypes      ImagePromptTypeModel[]
+  createdAt        DateTime               @default(now())
+  updatedAt        DateTime               @updatedAt
+
+  @@map("image_models")
+}
+
+model ImagePromptType {
+  // The type's number in the benchmark sheet (1-158)
+  id             Int                          @id
+  family         String
+  name           String
+  // photo | text | illustration | logo | edit
+  style          String
+  description    String                       @db.Text
+  examples       String[]
+  embedding      Unsupported("vector(1536)")?
+  embeddingModel String?
+  textHash       String
+  dataHash       String
+  models         ImagePromptTypeModel[]
+  createdAt      DateTime                     @default(now())
+  updatedAt      DateTime                     @updatedAt
+
+  @@map("image_prompt_types")
+}
+
+model ImagePromptTypeModel {
+  promptTypeId Int
+  promptType   ImagePromptType @relation(fields: [promptTypeId], references: [id], onDelete: Cascade)
+  modelId      String
+  model        ImageModelInfo  @relation(fields: [modelId], references: [id], onDelete: Cascade)
+  rank         Int
+  // Benchmark score for this kind of picture (0-10)
+  score        Float
+  // Percent among the type's five recommended models (they add up to 100); 0 for the others
+  weight       Int
+  recommended  Boolean
+  createdAt    DateTime        @default(now())
+  updatedAt    DateTime        @updatedAt
+
+  @@id([promptTypeId, modelId])
+  @@index([modelId])
+  @@map("image_prompt_type_models")
+}
+
 // A video being made by the provider (one per reply). The provider's job id is kept, so a clip
 // still being made when the server restarts or crashes is picked up again and delivered (see
 // VideoRecoveryService) instead of being lost. The owning process touches heartbeatAt every minute.

@@ -30,6 +30,10 @@ export interface ImageUsage {
   // Videos: automatic retries after the quality check, and its verdict ("quality pass 82")
   retryCount?: number;
   validation?: string;
+  // Pictures: the kind of picture (image prompt types, pgvector) and whether it chose the model
+  promptType?: string;
+  promptTypeSimilarity?: number;
+  promptTypeRouted?: boolean;
 }
 
 export type TrackOutcome =
@@ -160,8 +164,11 @@ export class UsageTrackerService {
       fallbackCount: r.fallbackCount,
       status: r.status,
       errorKind: r.errorKind ?? null,
+      promptType: r.promptType ?? null,
+      promptTypeSimilarity: r.promptTypeSimilarity ?? null,
+      promptTypeRouted: !!r.promptTypeRouted,
     };
-    this.logger.log(JSON.stringify({ event: taskType, requestId: row.requestId, status: row.status, style: r.style, model: row.finalModel, costUsd: row.actualCostUsd, latencyMs: row.latencyMs }));
+    this.logger.log(JSON.stringify({ event: taskType, promptType: row.promptType, requestId: row.requestId, status: row.status, style: r.style, model: row.finalModel, costUsd: row.actualCostUsd, latencyMs: row.latencyMs }));
     void this.prisma.llmRequestLog.create({ data: row }).catch((err: any) => {
       this.logger.warn(`Could not persist ${taskType} usage ${row.requestId}: ${err?.message}`);
     });
