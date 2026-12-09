@@ -174,11 +174,20 @@ export function isImageEditRequest(text: string): boolean {
   return EDIT_REQUEST.test(t) || isImageRequest(t);
 }
 
+// Explicit art, cartoon, 3D or illustration styles requested by the user
+const ILLUSTRATION_REQUEST =
+  /\b(anime|cartoon|cartoonish|illustrat(?:e|ion)|painting|watercolou?r|oil paint|sketch|drawing|3d|pixar|ghibli|disney style|fantasy art|comic|manga|digital art|concept art|pixel art|chibi|clipart|clay(?:mation)?|plasticine|vector|flat (?:art|design|illustration)|line art|colo(?:u)?ring page|caricature|sticker|tattoo|avatar|mascot|charcoal|stained glass|pop art|abstract art|surreal art|low[- ]?poly|voxel|isometric|tarot|storyboard|t-?shirt (?:design|print)|album cover|animated|doodle|hand[- ]?drawn)\b/i;
+
+/** The user explicitly asked for a non-photographic art, cartoon, 3D or illustration style. */
+export function wantsIllustration(text: string): boolean {
+  return ILLUSTRATION_REQUEST.test(text);
+}
+
 /** Best guess of the kind of picture from the words alone (used when the planner model is unavailable). */
 export function guessImageStyle(text: string): ImageStyle {
   if (/\b(logo|icon|sticker|emblem|monogram|brand mark|mascot logo)\b/i.test(text)) return 'logo';
   if (/\b(poster|thumbnail|banner|flyer|quote|typography|infographic|invitation|greeting card|menu card|business card|certificate|saying|written|text|headline|caption on)\b|["“][^"”]{2,}["”]/i.test(text)) return 'text';
-  if (/\b(anime|cartoon|illustration|painting|watercolou?r|oil paint|sketch|drawing|3d|pixar|ghibli|fantasy|comic|manga|digital art|concept art|pixel art|chibi|clipart)\b/i.test(text)) return 'illustration';
+  if (wantsIllustration(text)) return 'illustration';
   return 'photo';
 }
 

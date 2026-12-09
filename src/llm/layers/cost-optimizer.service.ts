@@ -90,8 +90,10 @@ export class CostOptimizerService {
     candidates: CandidateModel[],
     percents: Map<string, number>,
     userTier: UserTier,
+    // Replaces the plan's budget (the prompt types' best model: a safety cap instead)
+    budgetOverrideUsd?: number,
   ): CostSelection | null {
-    const budgetUsd = this.config.userTiers[userTier].maxRequestCostUsd;
+    const budgetUsd = budgetOverrideUsd ?? this.config.userTiers[userTier].maxRequestCostUsd;
     const pct = (x: CandidateModel) => percents.get(x.model.id) ?? 0;
     const ranked = withPaidBackup(
       candidates

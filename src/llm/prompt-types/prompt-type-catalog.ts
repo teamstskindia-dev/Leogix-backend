@@ -567,7 +567,7 @@ export const PROMPT_TYPES: PromptTypeSpec[] = [
     name: 'Image + text (multimodal)',
     description: 'A question about an attached image, photo or screenshot.',
     examples: ['what is in this photo?', 'is screenshot mein error kya hai', 'read the text in this image', 'solve the question in this picture'],
-    models: top([HAIKU, 28], [GPT5_MINI, 24], [GEMINI_LITE, 20], [SONNET, 16], [KIMI, 12]),
+    models: top([SONNET, 48], [GPT5_MINI, 22], [KIMI, 14], [HAIKU, 10], [GEMINI_LITE, 6]),
   },
   {
     id: 51,
