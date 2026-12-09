@@ -197,7 +197,7 @@ export function explainSudoku(puzzle: SudokuGrid, solution: SudokuGrid): SudokuS
         if (unit.cells.some((i) => grid[i] === n)) continue;
         const spots = unit.cells.filter((i) => candidates(grid, i).includes(n));
         if (spots.length === 1) {
-          step = { cell: cellName(spots[0]), value: n, technique: 'hidden single', reason: `in ${unit.name}, ${n} fits only in ${cellName(spots[0])} (every other empty cell of it already sees a ${n})` };
+          step = { cell: cellName(spots[0]), value: n, technique: 'hidden single', reason: `only cell in ${unit.name} where ${n} fits` };
           grid[spots[0]] = n;
         }
       }
@@ -207,8 +207,7 @@ export function explainSudoku(puzzle: SudokuGrid, solution: SudokuGrid): SudokuS
       for (let i = 0; i < 81 && !step; i++) {
         const options = candidates(grid, i);
         if (options.length === 1) {
-          const missing = [1, 2, 3, 4, 5, 6, 7, 8, 9].filter((n) => n !== options[0]).join(', ');
-          step = { cell: cellName(i), value: options[0], technique: 'naked single', reason: `its row, column and box already contain ${missing}, so only ${options[0]} is left` };
+          step = { cell: cellName(i), value: options[0], technique: 'naked single', reason: `only ${options[0]} is unblocked in its row, column and box` };
           grid[i] = options[0];
         }
       }
@@ -229,7 +228,7 @@ export function explainSudoku(puzzle: SudokuGrid, solution: SudokuGrid): SudokuS
         cell: cellName(best),
         value: solution[best],
         technique: 'trial',
-        reason: `no simple move is left; ${cellName(best)} can only be ${bestOptions.join(' or ')}, and trying ${solution[best]} is the choice that leads to a valid grid (the others end in a contradiction)`,
+        reason: `only choice between ${bestOptions.join(' or ')} leading to a valid grid`,
       };
       grid[best] = solution[best];
     }
@@ -467,6 +466,10 @@ export function sudokuNote(messages: { role: string; content: string }[], fromPi
     return base + ' If the user asked how to solve it, explain the general method briefly (naked singles, hidden singles) without inventing specific moves.';
   }
   const trials = steps.filter((s) => s.technique === 'trial').length;
+  const compactSteps = steps.length > 30;
+  const moveLines = steps
+    .map((s, i) => (compactSteps && i >= 25 ? `${i + 1}. ${s.cell}=${s.value} (${s.technique})` : `${i + 1}. ${s.cell} = ${s.value} (${s.technique}): ${s.reason}`))
+    .join('\n');
   return (
     base +
     '\n\nThe user asked HOW it is solved. Below is the exact, verified order of moves (R = row, C = column, boxes numbered 1-9 left to right, top to bottom). ' +
@@ -478,7 +481,7 @@ export function sudokuNote(messages: { role: string; content: string }[], fromPi
     'For more than 30 moves, give the first 25 in full, then group the rest briefly by technique (e.g. "Moves 26-51: hidden singles in rows 7-9, filling …") without skipping any cell.\n' +
     '3. "## Final grid": the solution grid above in a code block.\n\n' +
     `Moves (${steps.length}${trials ? `, ${trials} needed a trial` : ', all by pure logic'}):\n` +
-    steps.map((s, i) => `${i + 1}. ${s.cell} = ${s.value} (${s.technique}): ${s.reason}`).join('\n')
+    moveLines
   );
 }
 
