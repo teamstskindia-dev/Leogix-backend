@@ -2,6 +2,7 @@ import { Injectable, Logger, NotFoundException } from '@nestjs/common';
 import type { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service.js';
 import { AttachmentsService } from '../uploads/attachments.service.js';
+import { effectiveRole } from '../auth/admin.js';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const PROMPT_PREVIEW_CHARS = 300;
@@ -62,7 +63,7 @@ export class AdminService {
       this.prisma.user.findMany({
         orderBy: { createdAt: 'desc' },
         take: 2000,
-        select: { id: true, email: true, name: true, role: true, plan: true, planExpiresAt: true, createdAt: true },
+        select: { id: true, email: true, name: true, role: true, emailVerified: true, plan: true, planExpiresAt: true, createdAt: true },
       }),
     ]);
 
@@ -111,7 +112,8 @@ export class AdminService {
       totals: { ...totals, users: users.length, activeUsers: [...perUser.keys()].filter((k) => k !== 'guest').length },
       byModel: [...perModel.entries()].map(([model, u]) => ({ model, ...u })).sort((a, b) => b.costUsd - a.costUsd || b.requests - a.requests),
       users: users
-        .map((u) => ({ ...u, ...summarize(u.id) }))
+        // Same admin rule as the signed-in user's badge: role in the database or a verified ADMIN_EMAILS address
+        .map(({ emailVerified, ...u }) => ({ ...u, role: effectiveRole({ ...u, emailVerified }), ...summarize(u.id) }))
         .sort((a, b) => b.costUsd - a.costUsd || b.requests - a.requests),
       guests: summarize('guest'),
     };
