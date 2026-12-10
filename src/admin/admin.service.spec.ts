@@ -135,6 +135,35 @@ describe('AdminService', () => {
     expect(res.byModel.map((m) => [m.model, m.requests])).toEqual([['m/a', 3], ['m/b', 3]]);
   });
 
+  it('marks ADMIN_EMAILS accounts as admin in the users list, like the signed-in badge', async () => {
+    const original = process.env.ADMIN_EMAILS;
+    process.env.ADMIN_EMAILS = 'team@x.com';
+    try {
+      const row = (id: string, email: string, role: string, emailVerified: boolean) => ({
+        id, email, name: null, role, emailVerified, plan: 'free', planExpiresAt: null, createdAt: t('2026-10-01T00:00:00Z'),
+      });
+      const prisma = {
+        llmRequestLog: { groupBy: vi.fn().mockResolvedValue([]) },
+        user: {
+          findMany: vi.fn().mockResolvedValue([
+            row('u1', 'team@x.com', 'user', true),
+            row('u2', 'team@x.com', 'user', false),
+            row('u3', 'db-admin@x.com', 'admin', false),
+            row('u4', 'someone@x.com', 'user', true),
+          ]),
+        },
+      };
+      const res = await new AdminService(prisma as any).overview(30);
+      const roles = Object.fromEntries(res.users.map((u) => [u.id, u.role]));
+
+      expect(roles).toEqual({ u1: 'admin', u2: 'user', u3: 'admin', u4: 'user' });
+      expect(res.users[0]).not.toHaveProperty('emailVerified');
+    } finally {
+      if (original === undefined) delete process.env.ADMIN_EMAILS;
+      else process.env.ADMIN_EMAILS = original;
+    }
+  });
+
   it('pairs each request with the prompt it answered', async () => {
     const log = (id: string, createdAt: string, conversationId: string | null, userId: string | null) => ({
       id, createdAt: t(createdAt), userId, conversationId, userTier: 'free', taskType: 'chat', complexity: 'low',
