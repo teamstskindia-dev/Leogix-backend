@@ -4,7 +4,7 @@ import { AiService, conversationContext, followUpSubject, recentContext, userTie
 // GIFs are made from the clip with ffmpeg; the tests decide what the conversion returns
 const gifMock = vi.hoisted(() => ({ videoToGif: vi.fn(async () => Buffer.from('GIF89a')) }));
 vi.mock('../videos/gif.js', () => gifMock);
-import { SYSTEM_PROMPT } from './models.js';
+import { GREETING_SYSTEM_PROMPT, SYSTEM_PROMPT } from './models.js';
 import { RoutingError } from '../llm/layers/cost-optimizer.service.js';
 import { loadRoutingConfig } from '../llm/config/routing.config.js';
 import { ConversationMemoryService } from './conversation-memory.service.js';
@@ -158,7 +158,7 @@ describe('AiService.prepareChat', () => {
       messages: [
         { role: 'user', content: 'hi' },
         { role: 'assistant', content: 'hello' },
-        { role: 'user', content: 'how are you' },
+        { role: 'user', content: 'how much RAM do I need?' },
       ],
     });
     // One system message (prompt + today's date), then the turns in strict alternation
@@ -244,6 +244,66 @@ describe('AiService.prepareChat', () => {
     });
     expect(prepared.conversationId).toBe(CONV_ID);
     await expect(prepared.titlePromise).resolves.toBe('Test Title');
+  });
+});
+
+describe('AiService greetings ("hi", "kese ho")', () => {
+  const memories = [
+    { id: 'm1', content: "User's name is Prem.", createdAt: new Date() },
+    { id: 'm2', content: 'Is a software engineer working on a React dashboard.', createdAt: new Date() },
+  ];
+  const chat = (last: string) => ({
+    conversationId: CONV_ID,
+    messages: [
+      { role: 'user' as const, content: 'explain closures in JavaScript' },
+      { role: 'assistant' as const, content: 'A closure is a function that keeps access to its outer scope...' },
+      { role: 'user' as const, content: last },
+    ],
+  });
+
+  it('answers a greeting with the short prompt, the name it should use and only the greeting itself', async () => {
+    const { service, router, userMemory } = makeService(makePrisma(OWNER.id, 'Closures', '- User is learning JavaScript closures'));
+    userMemory.list.mockResolvedValue(memories);
+    const prepared = await service.prepareChat({ ...chat('kese ho'), timeZone: 'Asia/Kolkata' }, OWNER as any);
+
+    expect(prepared.messages.map((m) => m.role)).toEqual(['system', 'user']);
+    const system = prepared.messages[0].content as string;
+    expect(system.startsWith(GREETING_SYSTEM_PROMPT)).toBe(true);
+    expect(system).toContain("User's name is Prem.");
+    expect(system).toContain('Current date and time for the user: ');
+    // Not sent for a greeting: the full prompt, other memories, the chat summary, earlier turns, search guides
+    expect(system).not.toContain(SYSTEM_PROMPT.slice(0, 60));
+    expect(system).not.toContain('React dashboard');
+    expect(system).not.toContain('closures');
+    expect(system).not.toContain('web search');
+    expect(prepared.messages[1]).toEqual({ role: 'user', content: 'kese ho' });
+    expect(prepared.decision.webSearch).toBeFalsy();
+    expect(prepared.decision.webSearchOnDemand).toBeFalsy();
+    // The router prices the short request, not the full one
+    const routed = (router.route.mock.calls[0] as any[])[0];
+    expect(routed.messages).toEqual([{ role: 'user', content: 'kese ho' }]);
+    expect(routed.systemPromptTokens).toBeLessThan(250);
+    // The short prompt is a fraction of the full one
+    expect(GREETING_SYSTEM_PROMPT.length * 5).toBeLessThan(SYSTEM_PROMPT.length);
+  });
+
+  it('keeps the full prompt, memories and chat for anything that is more than a greeting', async () => {
+    const { service, userMemory } = makeService(makePrisma(OWNER.id, 'Closures', '- User is learning JavaScript closures'));
+    userMemory.list.mockResolvedValue(memories);
+    const prepared = await service.prepareChat(chat('hi, give me one more example'), OWNER as any);
+    const system = prepared.messages[0].content as string;
+    expect(system.startsWith(SYSTEM_PROMPT)).toBe(true);
+    expect(system).toContain('React dashboard');
+    expect(system).toContain('closures');
+    expect(prepared.messages.map((m) => m.role)).toEqual(['system', 'user', 'assistant', 'user']);
+  });
+
+  it('treats a greeting with a file as a normal message', async () => {
+    const { service, attachments } = makeService();
+    attachments.findOwned.mockResolvedValue(new Map([['f1', { id: 'f1', name: 'notes.txt', kind: 'document' }]]));
+    attachments.buildModelInput.mockResolvedValue({ messages: [{ role: 'user', content: 'hi' }], routerMessages: [{ role: 'user', content: 'hi' }] });
+    const prepared = await service.prepareChat({ messages: [{ role: 'user', content: 'hi', attachmentIds: ['f1'] }] } as any, OWNER as any);
+    expect((prepared.messages[0].content as string).startsWith(SYSTEM_PROMPT)).toBe(true);
   });
 });
 
@@ -1055,13 +1115,23 @@ describe('projects', () => {
   it("a chat inside a project gets the project's instructions and files, before the conversation", async () => {
     const { service, projects } = makeService();
     projects.contextFor.mockResolvedValue({ projectId: 'p-1', message: { role: 'system', content: 'PROJECT: always answer in Hindi' }, tokens: 9 });
-    const prepared = await service.prepareChat({ conversationId: CONV_ID, messages: [{ role: 'user', content: 'hello' }] }, OWNER as any);
+    const prepared = await service.prepareChat({ conversationId: CONV_ID, messages: [{ role: 'user', content: 'draft the intro section' }] }, OWNER as any);
     // System messages reach the provider as one: the project part comes after Leo's own prompt
     const system = prepared.messages[0].content as string;
     expect(prepared.messages[0].role).toBe('system');
-    expect(system.indexOf('PROJECT: always answer in Hindi')).toBeGreaterThan(system.indexOf(SYSTEM_PROMPT.slice(0, 40)));
-    expect(prepared.messages.at(-1)).toMatchObject({ role: 'user', content: 'hello' });
+    expect(system.startsWith(SYSTEM_PROMPT)).toBe(true);
+    expect(system.indexOf('PROJECT: always answer in Hindi')).toBeGreaterThan(SYSTEM_PROMPT.length);
+    expect(prepared.messages.at(-1)).toMatchObject({ role: 'user', content: 'draft the intro section' });
     expect(projects.contextFor).toHaveBeenCalledWith(OWNER.id, CONV_ID, undefined);
+  });
+
+  it("a greeting in a project still follows the project's instructions", async () => {
+    const { service, projects } = makeService();
+    projects.contextFor.mockResolvedValue({ projectId: 'p-1', message: { role: 'system', content: 'PROJECT: always answer in Hindi' }, tokens: 9 });
+    const prepared = await service.prepareChat({ conversationId: CONV_ID, messages: [{ role: 'user', content: 'hello' }] }, OWNER as any);
+    const system = prepared.messages[0].content as string;
+    expect(system.startsWith(GREETING_SYSTEM_PROMPT)).toBe(true);
+    expect(system).toContain('PROJECT: always answer in Hindi');
   });
 
   it('a new chat started in a project is saved in it (only a project of the same user)', async () => {

@@ -2,6 +2,7 @@ import { Inject, Injectable, Logger } from '@nestjs/common';
 import { ROUTING_CONFIG, type RoutingConfig } from '../config/routing.config.js';
 import { OpenRouterClient } from '../openrouter.client.js';
 import { parseSudoku } from '../../ai/sudoku.js';
+import { isGreeting } from '../../ai/greeting.js';
 import {
   TASK_TYPES,
   type ClassificationInput,
@@ -107,6 +108,13 @@ export class PromptClassifierService {
         scores.set(rule.task, (scores.get(rule.task) ?? 0) + rule.weight);
         signals.push(rule.signal);
       }
+    }
+
+    // The greetings chat answers with its short prompt ("kese ho", "hi leo kaise ho"): casual for
+    // sure, so they never cost a call to the classifier model
+    if (!signals.includes('greeting') && isGreeting(prompt)) {
+      scores.set('casual', (scores.get('casual') ?? 0) + 5);
+      signals.push('greeting');
     }
 
     // A 9x9 puzzle pasted as rows of digits and dots, without the word "sudoku"
