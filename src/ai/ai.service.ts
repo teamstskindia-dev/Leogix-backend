@@ -738,8 +738,9 @@ export class AiService implements BeforeApplicationShutdown {
       : systemPromptParts({
           taskType: decision.classification.taskType,
           text: promptText,
-          lastReply: history.findLast((m) => m.role === 'assistant')?.content,
+          history,
           sudoku: !!sudoku,
+          hasFiles: !!modelInput,
         });
     const assemble = (summary?: ChatMessage) =>
       assembleChatMessages({
