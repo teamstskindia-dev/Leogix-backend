@@ -1,5 +1,16 @@
 import type { TaskType } from '../llm/llm.types.js';
-import { CODING_PROMPT, CORE_SYSTEM_PROMPT, FILES_PROMPT, MATHS_PROMPT } from './models.js';
+import { mentionsPictures, refusesMedia } from '../images/image-intent.js';
+import { mentionsVideo } from '../videos/video-intent.js';
+import { asksAboutLeo } from './identity-guard.js';
+import {
+  ABOUT_LEO_PROMPT,
+  ATTACHED_FILES_PROMPT,
+  CODING_PROMPT,
+  CORE_SYSTEM_PROMPT,
+  FILES_PROMPT,
+  MATHS_PROMPT,
+  MEDIA_PROMPT,
+} from './models.js';
 
 const CODING_TASKS: TaskType[] = ['coding', 'debugging', 'technical_analysis'];
 const FILES_TASKS: TaskType[] = ['writing', 'summarization', 'research'];
@@ -16,25 +27,36 @@ const MATHS_WORDS =
 const FILE_BLOCK = /```(document|xlsx|csv|pdf|docx|pptx)\b/;
 const CODE_BLOCK = /```(?!(document|xlsx|csv|pdf|docx|pptx)\b)[\w+#.-]+/;
 
+const aboutMedia = (text: string) => mentionsPictures(text) || mentionsVideo(text) || refusesMedia(text);
+
 /**
  * The system prompt for this message: the part every answer needs, then the rules for coding,
- * written/downloadable files and maths only when the message (or the reply it follows up on) needs
- * them. The first part is always the same text, so it stays cached across chats.
+ * written/downloadable files, maths, media, attached files and introducing Leo only when the message
+ * (or the chat it follows up on) needs them. The first part is always the same text, so it stays
+ * cached across chats.
  */
 export function systemPromptParts(p: {
   taskType: TaskType;
   /** The user's latest message. */
   text: string;
-  /** Leo's reply before it, if any. */
-  lastReply?: string;
+  /** The chat before it, as the model gets it. */
+  history?: { role: string; content: string }[];
   /** A verified Sudoku answer comes with the message. */
   sudoku?: boolean;
+  /** The chat has files the user attached. */
+  hasFiles?: boolean;
 }): { core: string; extras?: string } {
-  const reply = p.lastReply ?? '';
+  const earlier = (p.history ?? []).slice(0, -1);
+  const reply = earlier.findLast((m) => m.role === 'assistant')?.content ?? '';
+  const previousAsk = earlier.findLast((m) => m.role === 'user')?.content ?? '';
   const extras = [
     (CODING_TASKS.includes(p.taskType) || CODING_WORDS.test(p.text) || CODE_BLOCK.test(reply)) && CODING_PROMPT,
     (FILES_TASKS.includes(p.taskType) || FILES_WORDS.test(p.text) || FILE_BLOCK.test(reply)) && FILES_PROMPT,
     (MATHS_TASKS.includes(p.taskType) || p.sudoku || MATHS_WORDS.test(p.text)) && MATHS_PROMPT,
+    // "can you make videos?", "image mat banao", a follow-up to a picture request, or media Leo made earlier
+    (aboutMedia(p.text) || aboutMedia(previousAsk) || earlier.some((m) => m.content.includes('[Leo created a '))) && MEDIA_PROMPT,
+    p.hasFiles && ATTACHED_FILES_PROMPT,
+    asksAboutLeo(p.text) && ABOUT_LEO_PROMPT,
   ].filter((s): s is string => !!s);
   return { core: CORE_SYSTEM_PROMPT, extras: extras.length ? extras.join('\n\n') : undefined };
 }

@@ -127,8 +127,9 @@ export class UserMemoryService {
     return {
       role: 'system' as const,
       content:
-        'What you remember about this user from earlier conversations. Follow these naturally in every reply ' +
-        '(e.g. the name they want to be called, their preferences); only list them if the user asks what you remember:\n' +
+        'What you remember about this user from earlier conversations. Follow these naturally in every reply, like a friend ' +
+        '(e.g. the name they want to be called, their preferences); only list them if the user asks what you remember. ' +
+        'Never say "stored", "saved", "record", "data" or "database":\n' +
         memories.map((m) => `- ${m.content}`).join('\n'),
     };
   }
