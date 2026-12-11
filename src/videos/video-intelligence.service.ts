@@ -4,7 +4,7 @@ import { VideoBlockedError, VideoGenerationService, type GeneratedVideo, type Su
 import { VideoQualityService, type QualityCheck, type VideoQualityReport } from './video-quality.service.js';
 import { VideoAnalyticsService, type VideoAttemptLog } from './video-analytics.service.js';
 import { loadVideoIntelligenceConfig, VIDEO_INTELLIGENCE_CONFIG, type VideoIntelligenceConfig } from './video-intelligence.config.js';
-import { closestDuration, maxVideoSeconds, videoCostUsd, type VideoModel, type VideoRatings } from './video-models.js';
+import { clipSeconds, videoCostUsd, type VideoModel, type VideoRatings } from './video-models.js';
 import { requirementsFromText, type VideoRequirements } from './video-router.js';
 import { retryPrompt } from './video-prompt-adapter.js';
 
@@ -147,9 +147,8 @@ export class VideoIntelligenceService {
   }
 
   private cheapestRetryCost(plan: VideoPlan, tier: UserTier, fromImage: boolean, model: VideoModel): number {
-    const max = maxVideoSeconds(tier);
-    const same = videoCostUsd(model, closestDuration(model, plan.seconds, max), plan.audio);
-    const others = this.videos.route(plan, tier, fromImage).ranked.map((m) => videoCostUsd(m, closestDuration(m, plan.seconds, max), plan.audio));
+    const same = videoCostUsd(model, clipSeconds(model, plan, tier), plan.audio);
+    const others = this.videos.route(plan, tier, fromImage).ranked.map((m) => videoCostUsd(m, clipSeconds(m, plan, tier), plan.audio));
     return Math.min(same, ...others);
   }
 
@@ -159,8 +158,7 @@ export class VideoIntelligenceService {
    * left. Undefined when nothing affordable is left.
    */
   private retryPlan(plan: VideoPlan, first: GeneratedVideo, missed: QualityCheck[], tier: UserTier, fromImage: boolean, budget: number): { plan: VideoPlan; reason: string } | undefined {
-    const max = maxVideoSeconds(tier);
-    const cost = (m: VideoModel) => videoCostUsd(m, closestDuration(m, plan.seconds, max), plan.audio);
+    const cost = (m: VideoModel) => videoCostUsd(m, clipSeconds(m, plan, tier), plan.audio);
     const fixes = missed.map((c) => c.fix || (c.id === 'avoid' ? `Do not show: ${(plan.requirements?.avoid ?? []).join(', ')}` : c.label));
     const weakIn = [...new Set(missed.flatMap((c) => MODEL_WEAKNESS[c.id] ?? []))].filter((k) => k !== 'animation' || plan.requirements?.style === 'animation');
     let model: VideoModel | undefined;

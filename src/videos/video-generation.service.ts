@@ -6,7 +6,7 @@ import { BILLING_HINT, isBillingError } from '../llm/billing.js';
 import type { UserTier } from '../llm/llm.types.js';
 import {
   affordableVideoModels,
-  closestDuration,
+  clipSeconds,
   closestVideoAspect,
   findVideoModel,
   maxVideoSeconds,
@@ -212,8 +212,12 @@ export function askSubjectReply(userText: string, gif = false): string {
       );
 }
 
-/** The clip came out shorter than asked: the plan's limit, the model with sound (8 seconds at most), or the backup model. */
-export function lengthNote(userText: string, asked: number, made: number, limit: number, audio = false): string {
+/**
+ * The clip came out shorter than asked: the plan's limit, a model that only makes a few lengths
+ * (Veo: 4, 6 or 8 seconds), or a backup model. It used to say the model with sound "can only make it
+ * this long", which was wrong: Veo makes 8 seconds, just not 5 (Dec 2026).
+ */
+export function lengthNote(userText: string, asked: number, made: number, limit: number, lengths?: number[]): string {
   if (made >= limit) {
     return pickLanguage(
       userText,
@@ -222,19 +226,23 @@ export function lengthNote(userText: string, asked: number, made: number, limit:
       `(आपने ${asked} सेकंड माँगे थे; अभी एक वीडियो ज़्यादा से ज़्यादा ${limit} सेकंड का बन सकता है, इसलिए यह ${made} सेकंड का है।)`,
     );
   }
-  if (!audio) {
+  // Only a few lengths, and not the one asked for within the limit: say which lengths there are
+  if (lengths && lengths.length <= 4 && !lengths.some((d) => d === asked && d <= limit)) {
+    const list = (or: string) => `${lengths.slice(0, -1).join(', ')} ${or} ${lengths.at(-1)}`;
+    // A length at least as close was over the plan's limit: say so, or "why not 6?" stays open
+    const cut = lengths.some((d) => d > made && d > limit && Math.abs(d - asked) <= Math.abs(made - asked));
     return pickLanguage(
       userText,
-      `(You asked for ${asked} seconds; this time it came out ${made} seconds long.)`,
-      `(Aapne ${asked} second maange the; is baar ye ${made} second ka bana hai.)`,
-      `(आपने ${asked} सेकंड माँगे थे; इस बार यह ${made} सेकंड का बना है।)`,
+      `(You asked for ${asked} seconds; this kind of video comes in ${list('or')} seconds${cut ? `, and one video can be up to ${limit} seconds right now` : ''}, so this one is ${made} seconds.)`,
+      `(Aapne ${asked} second maange the; is tarah ka video ${list('ya')} second ka hi banta hai${cut ? `, aur abhi ek video max ${limit} second ka ban sakta hai` : ''}, isliye ye ${made} second ka hai.)`,
+      `(आपने ${asked} सेकंड माँगे थे; इस तरह का वीडियो ${list('या')} सेकंड का ही बनता है${cut ? `, और अभी एक वीडियो ज़्यादा से ज़्यादा ${limit} सेकंड का बन सकता है` : ''}, इसलिए यह ${made} सेकंड का है।)`,
     );
   }
   return pickLanguage(
     userText,
-    `(You asked for ${asked} seconds; this one is ${made} seconds, the most the model that adds sound can make.)`,
-    `(Aapne ${asked} second maange the; ye ${made} second ka hai, awaaz wala model itna hi lamba bana sakta hai.)`,
-    `(आपने ${asked} सेकंड माँगे थे; यह ${made} सेकंड का है, आवाज़ वाला मॉडल इतना ही लंबा बना सकता है।)`,
+    `(You asked for ${asked} seconds; this time it came out ${made} seconds long.)`,
+    `(Aapne ${asked} second maange the; is baar ye ${made} second ka bana hai.)`,
+    `(आपने ${asked} सेकंड माँगे थे; इस बार यह ${made} सेकंड का बना है।)`,
   );
 }
 
@@ -519,11 +527,11 @@ export class VideoGenerationService {
   modelsToTry(plan: VideoPlan, tier: UserTier, fromImage = false): VideoModel[] {
     // The router's order (smart mode): its first choice, then the next best as the backup
     if (plan.route?.length) {
-      const allowed = affordableVideoModels(tier, plan.seconds, fromImage, plan.audio);
+      const allowed = affordableVideoModels(tier, plan.seconds, fromImage, plan.audio, plan.askedSeconds !== undefined);
       const routed = plan.route.map((id) => allowed.find((m) => m.id === id)).filter((m): m is VideoModel => !!m);
       if (routed.length) return routed.slice(0, MAX_ATTEMPTS);
     }
-    const affordable = affordableVideoModels(tier, plan.seconds, fromImage);
+    const affordable = affordableVideoModels(tier, plan.seconds, fromImage, undefined, plan.askedSeconds !== undefined);
     // Grok first (cheapest, any length, makes sound too), Veo as the backup; a model whose sound
     // was turned off (VIDEO_MODEL_OVERRIDES) goes after one that makes it when sound is wanted
     const preferred: VideoModel[] = [VIDEO_MODELS.grokLite, VIDEO_MODELS.veoLite].sort((a, b) => (plan.audio ? Number(b.audio) - Number(a.audio) : 0));
@@ -555,7 +563,7 @@ export class VideoGenerationService {
 
     for (let i = 0; i < models.length; i++) {
       const model = models[i];
-      const seconds = closestDuration(model, plan.seconds, maxVideoSeconds(tier));
+      const seconds = clipSeconds(model, plan, tier);
       try {
         const video = await this.callModel(model, plan, seconds, image, onStatus, onSubmitted);
         return { ...video, model, seconds, latencyMs: Date.now() - startedAt, fallbackCount: i, ...(failures.length ? { failures } : {}) };

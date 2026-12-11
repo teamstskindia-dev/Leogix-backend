@@ -162,16 +162,16 @@ export function routeVideo(input: RouteInput): RouteDecision {
   const wanted = Math.min(input.seconds, max);
   const needs = requiredRatings(requirements, audio);
   const budget = input.maxCostUsd;
-  const pool = affordableVideoModels(tier, wanted, fromImage, audio).filter((m) => {
+  const pool = affordableVideoModels(tier, wanted, fromImage, audio, input.exactLength).filter((m) => {
     if (input.exclude?.includes(m.id)) return false;
-    return budget === undefined || videoCostUsd(m, closestDuration(m, wanted, max), audio) <= budget + 1e-9;
+    return budget === undefined || videoCostUsd(m, closestDuration(m, wanted, max, input.exactLength), audio) <= budget + 1e-9;
   });
   const failing = (m: VideoModel) => {
     const s = input.stats?.get(m.id);
     return !!s && s.samples >= (input.minSamples ?? 20) && s.passRate < (input.minPassRate ?? 0.6);
   };
   const info = pool.map((m) => {
-    const made = closestDuration(m, wanted, max);
+    const made = closestDuration(m, wanted, max, input.exactLength);
     const cost = videoCostUsd(m, made, audio);
     return {
       m,
