@@ -49,7 +49,7 @@ import {
 import { asksVideoChange, guessVideoSeconds, isVideoRequest, mentionsVideo, wantsGif } from '../videos/video-intent.js';
 import { VideoIntelligenceService, type IntelligentVideo } from '../videos/video-intelligence.service.js';
 import { videoToGif } from '../videos/gif.js';
-import { closestDuration, maxVideoSeconds, videoCostUsd } from '../videos/video-models.js';
+import { clipSeconds, maxVideoSeconds, videoCostUsd } from '../videos/video-models.js';
 
 // Leo's pictures in this many of its latest replies can still be changed ("usmein products dikhao")
 const RECENT_IMAGE_REPLIES = 3;
@@ -1413,7 +1413,7 @@ export class AiService implements BeforeApplicationShutdown {
       method: plan.method,
       candidates: toTry.map((m) => m.id),
       // At the length the model will actually make, with or without sound
-      estCostUsd: toTry[0] ? videoCostUsd(toTry[0], toTry[0].durations ? closestDuration(toTry[0], plan.seconds, maxVideoSeconds(track.userTier)) : plan.seconds, plan.audio) : 0,
+      estCostUsd: toTry[0] ? videoCostUsd(toTry[0], toTry[0].durations ? clipSeconds(toTry[0], plan, track.userTier) : plan.seconds, plan.audio) : 0,
     };
 
     if (plan.blocked || plan.ask) {
@@ -1492,7 +1492,7 @@ export class AiService implements BeforeApplicationShutdown {
         let created: PublicAttachment;
         let reply = [
           plan.reply,
-          plan.askedSeconds && video.seconds < plan.askedSeconds ? lengthNote(prepared.userText, plan.askedSeconds, video.seconds, maxVideoSeconds(track.userTier), plan.audio) : '',
+          plan.askedSeconds && video.seconds < plan.askedSeconds ? lengthNote(prepared.userText, plan.askedSeconds, video.seconds, maxVideoSeconds(track.userTier), video.model.durations) : '',
           plan.note ?? '',
           missed ? notCountedNote(prepared.userText) : '',
         ]

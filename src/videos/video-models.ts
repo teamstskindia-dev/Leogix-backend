@@ -226,12 +226,23 @@ export function videoBudgetUsd(tier: UserTier, env: Record<string, string | unde
 /** Longest clip per plan, in seconds. */
 export const maxVideoSeconds = (tier: UserTier) => (tier === 'pro' ? 10 : 5);
 
-/** The length this model can make closest to what was asked, without going over `max` when it can help it. */
-export function closestDuration(model: VideoModel, wanted: number, max: number): number {
+/**
+ * The length this model can make closest to what was asked, without going over `max` when it can
+ * help it. Equally close: the shorter (cheaper) one, or the longer one when the user wrote the
+ * length (`longerOnTie`): "5 second" on Pro gave 4 seconds from a model that makes 4, 6 or 8 (Dec 2026).
+ */
+export function closestDuration(model: VideoModel, wanted: number, max: number, longerOnTie = false): number {
   const fits = model.durations.filter((d) => d <= max);
   const pool = fits.length ? fits : [Math.min(...model.durations)];
-  return pool.reduce((best, d) => (Math.abs(d - wanted) < Math.abs(best - wanted) ? d : best));
+  return pool.reduce((best, d) => {
+    const diff = Math.abs(d - wanted) - Math.abs(best - wanted);
+    return diff < 0 || (diff === 0 && longerOnTie && d > best) ? d : best;
+  });
 }
+
+/** How long this model makes the clip for this plan: a length the user wrote rounds up on a tie. */
+export const clipSeconds = (model: VideoModel, plan: { seconds: number; askedSeconds?: number }, tier: UserTier) =>
+  closestDuration(model, plan.seconds, maxVideoSeconds(tier), plan.askedSeconds !== undefined);
 
 /**
  * Estimated price of a clip. `audio` undefined = the most the clip could cost (budget checks made
@@ -248,10 +259,10 @@ export function closestVideoAspect(model: VideoModel, wanted: VideoAspectRatio):
 }
 
 /** Models this plan can afford for a clip of `seconds` (each at the length it would actually make). */
-export function affordableVideoModels(tier: UserTier, seconds: number, fromImage = false, audio?: boolean): VideoModel[] {
+export function affordableVideoModels(tier: UserTier, seconds: number, fromImage = false, audio?: boolean, longerOnTie = false): VideoModel[] {
   const budget = videoBudgetUsd(tier);
   const max = maxVideoSeconds(tier);
-  return VIDEO_MODEL_LIST.filter((m) => (!fromImage || m.acceptsImage) && videoCostUsd(m, closestDuration(m, seconds, max), audio) <= budget + 1e-9);
+  return VIDEO_MODEL_LIST.filter((m) => (!fromImage || m.acceptsImage) && videoCostUsd(m, closestDuration(m, seconds, max, longerOnTie), audio) <= budget + 1e-9);
 }
 
 export const findVideoModel = (id: string) => VIDEO_MODEL_LIST.find((m) => m.id === id);
