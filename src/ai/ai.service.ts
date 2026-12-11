@@ -16,7 +16,8 @@ import {
 import { randomUUID } from 'node:crypto';
 import { ChatRequestDto, ChatMessage } from './dto/chat.dto.js';
 import { PrismaService } from '../prisma/prisma.service.js';
-import { AUTO_MODEL, SYSTEM_PROMPT } from './models.js';
+import { AUTO_MODEL, GREETING_SYSTEM_PROMPT, SYSTEM_PROMPT } from './models.js';
+import { isGreeting, nameMemories } from './greeting.js';
 import type { AuthUser } from '../auth/authenticated-request.js';
 
 import { LlmRouterService } from '../llm/llm-router.service.js';
@@ -217,7 +218,9 @@ import {
   WEB_ON_DEMAND_GUIDE,
   WEB_UNAVAILABLE_GUIDE,
 } from './web-search.js';
-import { toProviderMessages } from './message-format.js';
+import { assembleChatMessages } from './message-format.js';
+import { CLIENT_HISTORY_WINDOW, trimHistory } from './history-window.js';
+import { systemPromptParts } from './system-prompt.js';
 import {
   gridFromPictureReply,
   hasSudokuInText,
@@ -254,9 +257,8 @@ const ENHANCE_GUIDE = `Convert the user input into a professionally written prom
 const ENHANCE_IMAGE_NOTE = `
 
 The user is in "Create image" mode: the improved prompt describes the picture to create. Start with "Create an image of", then the subject, setting, what is happening, colours, lighting, mood and art style (photo, watercolour, 3D, cartoon…) when the user gave or clearly implied one. Words that must appear in the picture go in double quotes. 2 to 4 sentences.`;
-const GREETING =
-  /^(hi+|hello+|hey+|hola|namaste|good\s+(?:morning|afternoon|evening|night)|wassup|yo|kaise\s+ho|kya\s+haal(?:\s+hai)?|how\s+are\s+you|sup|hii+)[\s,.]*(?:there|dude|bro|bhai|buddy|friend|sir|ji|yaar|all|everyone)?(?:[\s!.?]|🙂|😊|👍)*$/i;
 const SYSTEM_PROMPT_TOKENS = estimateTokens(SYSTEM_PROMPT);
+const GREETING_PROMPT_TOKENS = estimateTokens(GREETING_SYSTEM_PROMPT);
 
 export interface PreparedChat {
   // Only when the request sets one; otherwise the gateway uses the task's default
@@ -498,7 +500,7 @@ export class AiService implements BeforeApplicationShutdown {
     const clean = promptText.trim();
     if (!clean) return DEFAULT_TITLE;
 
-    if (GREETING.test(clean)) return GREETING_TITLE;
+    if (isGreeting(clean)) return GREETING_TITLE;
 
     // Free mode keeps the tiny daily free quota for real answers
     const useLlm = process.env.TITLE_STRATEGY !== 'heuristic' && !this.routingConfig.freeMode;
@@ -563,7 +565,7 @@ export class AiService implements BeforeApplicationShutdown {
       throw new ServiceUnavailableException('AI service is not configured');
     }
 
-    const turns: TurnWithFiles[] =
+    const sent: TurnWithFiles[] =
       dto.messages && dto.messages.length > 0
         ? dto.messages.map((m) => ({
           role: m.role,
@@ -573,7 +575,13 @@ export class AiService implements BeforeApplicationShutdown {
         : dto.prompt?.trim()
           ? [{ role: 'user', content: dto.prompt }]
           : [];
+    // The model (and the router) get the latest messages, with Leo's older replies shortened; older
+    // messages reach it through the chat's running summary. Sudoku checks still look further back
+    const turns = trimHistory(sent);
     const history: ChatMessage[] = turns.map(({ role, content }) => ({ role, content }));
+    const sentHistory: ChatMessage[] = sent.map(({ role, content }) => ({ role, content }));
+    // Nothing was cut from the start of the chat: the next request will start the same way
+    const wholeChat = sent.length - 1 <= CLIENT_HISTORY_WINDOW;
 
     const lastMessage = history[history.length - 1];
     const lastAttachmentIds = turns[turns.length - 1]?.attachmentIds ?? [];
@@ -582,9 +590,12 @@ export class AiService implements BeforeApplicationShutdown {
     }
 
     // Uploaded files are for logged-in users; their own files only
-    const allAttachmentIds = turns.flatMap((t) => t.attachmentIds ?? []);
+    const allAttachmentIds = sent.flatMap((t) => t.attachmentIds ?? []);
     if (allAttachmentIds.length && !user) throw new ForbiddenException('Please log in to attach files.');
     const files = user && allAttachmentIds.length ? await this.attachments.findOwned(user.id, allAttachmentIds) : undefined;
+    // "hi", "kese ho", "thanks": a short prompt and only the greeting itself (no earlier turns, chat
+    // summary, web search or notes). The full prompt alone cost ~1,400 input tokens for a "hi" (Dec 2026)
+    const greeting = !lastAttachmentIds.length && isGreeting(lastMessage.content);
     // A message that is only a file still needs words for the title, memory and search rules
     const promptText =
       lastMessage.content.trim() || `About the attached file: ${lastAttachmentIds.map((id) => files?.get(id)?.name).join(', ')}`;
@@ -594,7 +605,7 @@ export class AiService implements BeforeApplicationShutdown {
     const track: TrackContext = { requestId, userId: user?.id, conversationId: dto.conversationId, userTier };
     // A photo of a Sudoku: its grid is read now (alongside the checks and routing below) and solved
     // exactly before the answer, instead of leaving the model to read and solve it itself
-    const sudokuPicture = this.readSudokuPicture(files, turns, history, requestId);
+    const sudokuPicture = this.readSudokuPicture(files, sent, sentHistory, requestId);
 
     // Daily message limit (guests by IP, users by account) and Pro's monthly budget
     const quotaSubject: QuotaSubject = { tier: userTier, userId: user?.id, ip: clientIp, unlimited: isUnlimitedUser(user) };
@@ -609,15 +620,17 @@ export class AiService implements BeforeApplicationShutdown {
     ]);
 
     // Documents become text; images and PDFs become content parts (vision / file parser)
-    const modelInput: ModelInput | undefined = files ? await this.attachments.buildModelInput(turns, files) : undefined;
+    const modelInput: ModelInput | undefined = files && !greeting ? await this.attachments.buildModelInput(turns, files) : undefined;
 
     // Layers 1-4: decide which model answers BEFORE generating anything
     let decision: RoutingDecision;
     try {
       decision = await this.router.route({
         requestId,
-        messages: modelInput?.routerMessages ?? history.map((m) => ({ role: m.role as 'user' | 'assistant', content: m.content })),
-        systemPromptTokens: SYSTEM_PROMPT_TOKENS,
+        messages: greeting
+          ? [{ role: 'user', content: lastMessage.content }]
+          : (modelInput?.routerMessages ?? history.map((m) => ({ role: m.role as 'user' | 'assistant', content: m.content }))),
+        systemPromptTokens: greeting ? GREETING_PROMPT_TOKENS : SYSTEM_PROMPT_TOKENS,
         userTier: quota.routingTier,
         pinnedModelId: dto.model && dto.model !== AUTO_MODEL ? dto.model : undefined,
         requiresVision: modelInput?.requiresVision,
@@ -633,12 +646,7 @@ export class AiService implements BeforeApplicationShutdown {
 
     const prepared: PreparedChat = {
       temperature: dto.temperature,
-      // Today's date and time, so "what's the time / date / day" never needs a guess
-      messages: [
-        { role: 'system', content: SYSTEM_PROMPT },
-        { role: 'system', content: currentDateLine(dto.timeZone) },
-        ...(modelInput?.messages ?? history),
-      ],
+      messages: [],
       decision,
       track,
       userText: promptText,
@@ -646,31 +654,33 @@ export class AiService implements BeforeApplicationShutdown {
       replyId: randomUUID(),
       quotaSubject,
     };
+    // Besides the chat, the model gets context that lasts (memory, project) and notes for this
+    // message only. Today's date and time, so "what's the time / date / day" never needs a guess
+    const context: ChatMessage[] = [];
+    const notes: string[] = [currentDateLine(dto.timeZone)];
 
     // Long-term memory (all chats): what Leo knows about this user, e.g. the name they want to be called
     if (user) {
-      const remembered = this.userMemory.contextMessage(memories);
-      if (remembered) prepared.messages.splice(2, 0, remembered);
+      // A greeting only needs what to call the user ("Hi Prem!"), not everything Leo remembers
+      const remembered = this.userMemory.contextMessage(greeting ? nameMemories(memories) : memories);
+      if (remembered) context.push(remembered);
       // "Call me buddy", "I'm a teacher", "forget that": update the memory in the background
       if (lastMessage.content.trim()) this.userMemory.learnInBackground(user.id, lastMessage.content);
     }
 
     // A chat inside a project: the project's instructions and files, before the conversation
-    if (project?.message) {
-      const firstTurn = prepared.messages.findIndex((m) => m.role !== 'system');
-      prepared.messages.splice(firstTurn === -1 ? prepared.messages.length : firstTurn, 0, project.message);
-    }
+    if (project?.message) context.push(project.message);
 
     // A Sudoku in the recent chat: solved exactly here, so the model presents a correct grid
     // instead of guessing one (models put a digit twice in a row, then apologise in a loop)
     // Safety net: a Sudoku picture that could not be read or solved automatically gets high reasoning to fix & solve directly
     const picture = await sudokuPicture;
     const pictureUnsolved = !!picture.grid && sudokuReadScore(picture.grid) === 0;
-    const sudoku = sudokuNote(history, picture.grid) ?? (picture.unreadable ? SUDOKU_UNREAD_NOTE : null);
+    const sudoku = greeting ? null : (sudokuNote(sentHistory, picture.grid) ?? (picture.unreadable ? SUDOKU_UNREAD_NOTE : null));
     if (sudoku) this.upgradeSudokuDecision(decision, picture.unreadable || pictureUnsolved);
     // How the picture read went, in the request log (admin), so a failure is never a guess again
     if (picture.outcome) decision.reason = `${decision.reason} | sudoku picture: ${picture.outcome}`.slice(0, 2000);
-    if (sudoku) prepared.messages.push({ role: 'system', content: sudoku });
+    if (sudoku) notes.push(sudoku);
     prepared.progressLabel = progressLabel({
       sudoku: !!sudoku,
       files: lastAttachmentIds.map((id) => files?.get(id)?.kind),
@@ -683,44 +693,69 @@ export class AiService implements BeforeApplicationShutdown {
       needsWebSearch(promptText, decision.classification.taskType) || !!decision.classification.needsWebSearch;
     // A verified Sudoku answer, or a message that is only a file: the answer is in the chat, not on
     // the web (a Sudoku photo sent alone was answered with search results about image tools, Dec 2026)
-    const answerIsHere = !!sudoku || (!lastMessage.content.trim() && lastAttachmentIds.length > 0);
+    // A greeting needs no search either
+    const answerIsHere = greeting || !!sudoku || (!lastMessage.content.trim() && lastAttachmentIds.length > 0);
     if (answerIsHere) {
       // no web search
     } else if (!prepared.fixedReply && wantsSearch) {
       if (await searchAllowed) {
         decision.webSearch = true;
         decision.webSearchMultiPart = isMultiPart(lastMessage.content);
-        prepared.messages.push({ role: 'system', content: WEB_ANSWER_GUIDE });
+        notes.push(WEB_ANSWER_GUIDE);
         // Search answers are research: let the model in the plan that is best at research write
         // it (never a free one, they stall on long pages), cheaper ones stay as backups.
         // The Auto Router already picks per prompt, so it stays first; so does a model chosen from
         // the matched prompt types (their percentages already favour research models).
+        // Premium models only for complex research: for the rest the results carry the answer, and
+        // Claude Sonnet cost ~10x Claude Haiku per search answer (Dec 2026)
         const paid = [decision.selected, ...decision.fallbacks].filter((c) => !isFreeModel(c.model.id));
         if (paid.length && !decision.selected.model.autoRouter && !decision.promptTypes) {
           const research = (c: (typeof paid)[number]) => c.model.quality.research;
-          const best = [...paid].sort((a, b) => research(b) - research(a) || a.estimatedCostUsd - b.estimatedCostUsd)[0];
+          const affordable = decision.classification.complexity === 'high' ? paid : paid.filter((c) => c.model.tier !== 'premium');
+          const best = [...(affordable.length ? affordable : paid)].sort((a, b) => research(b) - research(a) || a.estimatedCostUsd - b.estimatedCostUsd)[0];
           decision.selected = best;
           decision.fallbacks = paid.filter((c) => c !== best);
         }
         await this.quota.consumeSearch(quotaSubject);
       } else {
         decision.notice ??= "Today's live web searches are used up, so this answer is from what Leo already knows.";
-        prepared.messages.push({ role: 'system', content: WEB_UNAVAILABLE_GUIDE });
+        notes.push(WEB_UNAVAILABLE_GUIDE);
       }
     } else if (!prepared.fixedReply && decision.classification.taskType !== 'casual') {
       // Everything else: the model decides itself whether the question needs current information
       // (no keyword list can cover every way people ask). Counted only when it actually searches.
       if (await searchAllowed) {
         decision.webSearchOnDemand = true;
-        prepared.messages.push({ role: 'system', content: WEB_ON_DEMAND_GUIDE });
+        notes.push(WEB_ON_DEMAND_GUIDE);
       } else {
-        prepared.messages.push({ role: 'system', content: WEB_UNAVAILABLE_GUIDE });
+        notes.push(WEB_UNAVAILABLE_GUIDE);
       }
     }
 
+    // The system prompt: the shared part, then the coding / files / maths rules this message needs
+    const prompt = greeting
+      ? { core: GREETING_SYSTEM_PROMPT }
+      : systemPromptParts({
+          taskType: decision.classification.taskType,
+          text: promptText,
+          lastReply: history.findLast((m) => m.role === 'assistant')?.content,
+          sudoku: !!sudoku,
+        });
+    const assemble = (summary?: ChatMessage) =>
+      assembleChatMessages({
+        prompt,
+        context,
+        summary,
+        turns: greeting ? [lastMessage] : (modelInput?.messages ?? history),
+        notes,
+        // A forced search keeps its notes in the instructions: the web plugin may search for the latest message's text
+        notesInInstructions: !!decision.webSearch,
+        cacheTurns: wholeChat && !greeting,
+      });
+
     if (!user || !dto.conversationId) {
       await this.quota.consume(quotaSubject);
-      prepared.messages = toProviderMessages(prepared.messages);
+      prepared.messages = assemble();
       return prepared;
     }
 
@@ -741,10 +776,7 @@ export class AiService implements BeforeApplicationShutdown {
     prepared.titlePromise = saved.titlePromise;
 
     // Older parts of a long chat reach the model through its running summary
-    const memory = this.memory.contextMessage(saved.summary);
-    if (memory) prepared.messages.splice(1, 0, memory);
-
-    prepared.messages = toProviderMessages(prepared.messages);
+    prepared.messages = assemble(greeting ? undefined : this.memory.contextMessage(saved.summary));
     return prepared;
   }
   /**
@@ -957,7 +989,7 @@ export class AiService implements BeforeApplicationShutdown {
 
     const needsTitle =
       conversation.title === DEFAULT_TITLE ||
-      (conversation.title === GREETING_TITLE && !GREETING.test(p.promptText.trim()));
+      (conversation.title === GREETING_TITLE && !isGreeting(p.promptText.trim()));
     if (!needsTitle || dto.regenerate) return { summary: conversation.summary };
 
     const titleSource = p.fixedTitle ? Promise.resolve(p.fixedTitle) : this.generateSmartTitle(p.promptText, p.requestId);
@@ -1057,7 +1089,7 @@ export class AiService implements BeforeApplicationShutdown {
     // "Don't create any image", "pehle discuss karte hain": never overruled by a model's guess
     if (refusesMedia(text)) return null;
     // Greetings ("hi", "hello", "kaise ho", etc.): fast-path out immediately, don't query intent model
-    if (GREETING.test(text.trim())) return null;
+    if (isGreeting(text.trim())) return null;
     // "mujhe ek php ka page bana ke do with modern design and layout": code, written in the reply.
     // The intent model once read "design and layout" as a picture (Dec 2026); a clip that is
     // named outright ("website ka promo video") still goes to the video rules / model below

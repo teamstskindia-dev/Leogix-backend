@@ -1,4 +1,4 @@
-import type { ModelSpec, TaskType } from '../llm.types.js';
+import type { ModelSpec, ProviderPreferences, TaskType } from '../llm.types.js';
 
 /**
  * Curated model registry. IDs are exact OpenRouter model ids (verified against
@@ -23,7 +23,15 @@ function q(
   };
 }
 
-const PREFER_GROQ = { order: ['groq'], allow_fallbacks: true };
+// The fastest server that charges at most the model's OpenRouter list price, which is the price the
+// router compares models by. gpt-oss used to be pinned to Groq for speed, but Groq bills gpt-oss-120b
+// $0.33 / $0.71 per 1M tokens against a $0.09 / $0.36 list price: it cost ~3x what the router assumed,
+// and more than Claude Haiku for casual chat (Dec 2026). Caps in USD per 1M tokens.
+const fastestUpTo = (prompt: number, completion: number): ProviderPreferences => ({
+  sort: 'throughput',
+  max_price: { prompt, completion },
+  allow_fallbacks: true,
+});
 
 export const MODEL_CATALOG: ModelSpec[] = [
   // ---------- Economy ----------
@@ -43,7 +51,8 @@ export const MODEL_CATALOG: ModelSpec[] = [
     multimodal: false,
     quality: q(7, 6, 6, 5, 6, 6, 7, 5, 6, 5, 5),
     fallbackPricing: { inputPerMTok: 0.018, outputPerMTok: 0.09 },
-    providerPreferences: PREFER_GROQ,
+    // List $0.03 / $0.13; Groq $0.17 / $0.36
+    providerPreferences: fastestUpTo(0.04, 0.18),
   },
   {
     id: 'openai/gpt-oss-120b',
@@ -61,7 +70,8 @@ export const MODEL_CATALOG: ModelSpec[] = [
     multimodal: false,
     quality: q(8, 8, 7, 7, 7, 7, 8, 7, 7, 7, 7),
     fallbackPricing: { inputPerMTok: 0.037, outputPerMTok: 0.17 },
-    providerPreferences: PREFER_GROQ,
+    // List $0.09 / $0.36; Groq $0.33 / $0.71
+    providerPreferences: fastestUpTo(0.1, 0.4),
   },
   {
     id: 'qwen/qwen3.7-flash',

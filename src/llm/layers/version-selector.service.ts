@@ -1,5 +1,5 @@
 import { Inject, Injectable } from '@nestjs/common';
-import { COMPLEXITY_RANK, isFreeModel, ROUTING_CONFIG, TIER_RANK, type RoutingConfig } from '../config/routing.config.js';
+import { accuracyRaisesBar, COMPLEXITY_RANK, isFreeModel, ROUTING_CONFIG, TIER_RANK, type RoutingConfig } from '../config/routing.config.js';
 import { ModelRegistryService } from '../model-registry.service.js';
 import type {
   CandidateModel,
@@ -42,7 +42,7 @@ export class VersionSelectorService {
     const planMax = this.config.userTiers[userTier].maxModelTier;
     if (pinned) return planMax;
     let rank = TIER_RANK[this.config.complexityTierCeiling[c.complexity]];
-    if (c.accuracyRequirement === 'high') rank = Math.min(rank + 1, TIER_RANK.premium);
+    if (accuracyRaisesBar(c)) rank = Math.min(rank + 1, TIER_RANK.premium);
     // Pro: one level up (simple requests may use standard models, harder ones premium)
     if (userTier === 'pro') rank = Math.min(rank + 1, TIER_RANK.premium);
     rank = Math.min(rank, TIER_RANK[planMax]);

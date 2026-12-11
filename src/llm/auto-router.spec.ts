@@ -61,7 +61,8 @@ describe('Hybrid routing: Leo’s layers for simple requests, Auto Router for ha
     expect(await band(SIMPLE, 'guest')).toBe('medium');
     expect(await band(SIMPLE, 'free')).toBe('medium');
     expect(await band(HARD, 'free')).toBe('high');
-    expect(await band(SIMPLE, 'pro')).toBe('high');
+    // Pro's everyday questions no longer reach the premium band; complex ones still get the best
+    expect(await band(SIMPLE, 'pro')).toBe('medium');
     expect(await band(HARD, 'pro')).toBe('max');
   });
 
@@ -122,13 +123,35 @@ describe('Hybrid routing: Leo’s layers for simple requests, Auto Router for ha
     const body = create.mock.calls[0][0];
 
     expect(body.model).toBe('openrouter/auto');
-    expect(body.plugins).toContainEqual({ id: 'auto-router', cost_tier: 'high' });
+    const plugin = body.plugins.find((p: any) => p.id === 'auto-router');
+    expect(plugin.cost_tier).toBe('high');
+    // Only catalog models: never one Leo has no quality scores or pricing rules for
+    expect(plugin.allowed_models).toContain('anthropic/claude-haiku-5.5');
+    expect(plugin.allowed_models).toContain('openai/gpt-oss-120b');
+    expect(plugin.allowed_models).not.toContain('google/gemini-4-hydrogen');
     expect(body.session_id).toBe('chat-1');
     expect(body.provider).toEqual({ sort: 'latency', max_price: { completion: 10 } });
     expect(body).toMatchObject({ temperature: 0.2, top_p: 0.1 });
     // Tracking and history record the model OpenRouter picked, at the price it reported
     expect(answeredBy(result)).toBe('anthropic/claude-sonnet-5.5');
     expect(result).toMatchObject({ actualCostUsd: 0.0004, costSource: 'provider' });
+  });
+
+  it('gpt-oss asks for the fastest server within its list price, never pinning Groq (3x the price)', async () => {
+    const { decision, config, registry, optimizer } = await route('hi', 'free', {}, { pinnedModelId: 'openai/gpt-oss-120b' });
+    expect(decision.selected.model.id).toBe('openai/gpt-oss-120b');
+    const client = new OpenRouterClient(loadOpenRouterSettings({ OPENROUTER_API_KEY: 'k' }));
+    const create = vi.fn().mockResolvedValue({ model: 'openai/gpt-oss-120b', choices: [{ message: { content: 'Hi!' }, finish_reason: 'stop' }], usage: { prompt_tokens: 10, completion_tokens: 5, cost: 0.000002 } });
+    (client as any).client = { chat: { completions: { create } } };
+    const gateway = new LlmGatewayService(config, client, registry, optimizer);
+
+    await gateway.complete(decision, [{ role: 'user', content: 'hi' }]);
+
+    expect(create.mock.calls[0][0].provider).toEqual({ sort: 'throughput', max_price: { prompt: 0.1, completion: 0.4 }, allow_fallbacks: true });
+    // The cap never sits below the price the router compares (live list price, else the fallback)
+    const model = registry.getModels().find((m) => m.id === 'openai/gpt-oss-120b')!;
+    expect(model.providerPreferences?.max_price?.prompt).toBeGreaterThanOrEqual(model.pricing.inputPerMTok);
+    expect(model.providerPreferences?.max_price?.completion).toBeGreaterThanOrEqual(model.pricing.outputPerMTok);
   });
 
   it('on-demand web search: the model gets the search tool, capped at one search, and the count is reported', async () => {

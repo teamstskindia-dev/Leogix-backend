@@ -2,6 +2,7 @@ import { Inject, Injectable, Logger } from '@nestjs/common';
 import { ROUTING_CONFIG, type RoutingConfig } from '../config/routing.config.js';
 import { OpenRouterClient } from '../openrouter.client.js';
 import { parseSudoku } from '../../ai/sudoku.js';
+import { isGreeting } from '../../ai/greeting.js';
 import {
   TASK_TYPES,
   type ClassificationInput,
@@ -107,6 +108,13 @@ export class PromptClassifierService {
         scores.set(rule.task, (scores.get(rule.task) ?? 0) + rule.weight);
         signals.push(rule.signal);
       }
+    }
+
+    // The greetings chat answers with its short prompt ("kese ho", "hi leo kaise ho"): casual for
+    // sure, so they never cost a call to the classifier model
+    if (!signals.includes('greeting') && isGreeting(prompt)) {
+      scores.set('casual', (scores.get('casual') ?? 0) + 5);
+      signals.push('greeting');
     }
 
     // A 9x9 puzzle pasted as rows of digits and dots, without the word "sudoku"
@@ -241,6 +249,20 @@ export class PromptClassifierService {
       const prev = this.classifyByRules(previousUser.content);
       if (prev.taskType !== 'casual' && prev.confidence >= this.config.classifier.confidenceThreshold) {
         return this.finalize(previousUser.content, input, { ...prev, signals: [...prev.signals, 'confirms-previous-request'] }, 'rules+context');
+      }
+      // Rules unsure what that request was: the decider model reads the request, not the "yes" (which
+      // it called small talk: "ya sure" in a long planning chat went to a casual model, Dec 2026)
+      if (prev.confidence < this.config.classifier.confidenceThreshold && this.config.classifier.llmEnabled && this.client.isConfigured()) {
+        const llm = await this.classifyWithLlm(previousUser.content, requestId);
+        if (llm && llm.taskType !== 'casual') {
+          return this.finalize(
+            previousUser.content,
+            input,
+            { taskType: llm.taskType, complexity: llm.complexity, confidence: 0.75, signals: [...prev.signals, 'confirms-previous-request', 'llm'] },
+            'llm',
+            { reasoningRequired: llm.reasoningRequired, accuracyRequirement: llm.accuracyRequirement, needsWebSearch: llm.needsWebSearch },
+          );
+        }
       }
     }
 
