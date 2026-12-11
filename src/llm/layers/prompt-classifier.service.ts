@@ -250,6 +250,20 @@ export class PromptClassifierService {
       if (prev.taskType !== 'casual' && prev.confidence >= this.config.classifier.confidenceThreshold) {
         return this.finalize(previousUser.content, input, { ...prev, signals: [...prev.signals, 'confirms-previous-request'] }, 'rules+context');
       }
+      // Rules unsure what that request was: the decider model reads the request, not the "yes" (which
+      // it called small talk: "ya sure" in a long planning chat went to a casual model, Dec 2026)
+      if (prev.confidence < this.config.classifier.confidenceThreshold && this.config.classifier.llmEnabled && this.client.isConfigured()) {
+        const llm = await this.classifyWithLlm(previousUser.content, requestId);
+        if (llm && llm.taskType !== 'casual') {
+          return this.finalize(
+            previousUser.content,
+            input,
+            { taskType: llm.taskType, complexity: llm.complexity, confidence: 0.75, signals: [...prev.signals, 'confirms-previous-request', 'llm'] },
+            'llm',
+            { reasoningRequired: llm.reasoningRequired, accuracyRequirement: llm.accuracyRequirement, needsWebSearch: llm.needsWebSearch },
+          );
+        }
+      }
     }
 
     let result = this.classifyByRules(prompt);

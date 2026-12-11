@@ -4,7 +4,7 @@ import { AiService, conversationContext, followUpSubject, recentContext, userTie
 // GIFs are made from the clip with ffmpeg; the tests decide what the conversion returns
 const gifMock = vi.hoisted(() => ({ videoToGif: vi.fn(async () => Buffer.from('GIF89a')) }));
 vi.mock('../videos/gif.js', () => gifMock);
-import { GREETING_SYSTEM_PROMPT, SYSTEM_PROMPT } from './models.js';
+import { CORE_SYSTEM_PROMPT, GREETING_SYSTEM_PROMPT, SYSTEM_PROMPT } from './models.js';
 import { RoutingError } from '../llm/layers/cost-optimizer.service.js';
 import { loadRoutingConfig } from '../llm/config/routing.config.js';
 import { ConversationMemoryService } from './conversation-memory.service.js';
@@ -13,6 +13,20 @@ import { UserMemoryService } from './user-memory.service.js';
 const OWNER = { id: 'user-owner', email: 'o@x.com', name: 'O', avatarUrl: null, role: 'user', plan: 'free', createdAt: new Date() };
 const OTHER = 'user-other';
 const CONV_ID = '6f1c1f4e-8a6a-4f4e-9c55-2c1f6c1b8a10';
+
+/** A message's text, plain or in parts (cache breakpoints split the system message into parts). */
+const textOf = (content: unknown): string =>
+  typeof content === 'string' ? content : (content as any[]).filter((p) => p.type === 'text').map((p) => p.text).join('\n\n');
+/** The instructions at the top. */
+const systemOf = (prepared: { messages: any[] }) => textOf(prepared.messages[0].content);
+/** The note from Ask Leo that comes with the latest user message ('' if none). */
+const noteOf = (prepared: { messages: any[] }) =>
+  /<ask_leo_note>\n([\s\S]*?)\n<\/ask_leo_note>/.exec(textOf(prepared.messages.at(-1).content))?.[1] ?? '';
+/** The user's own words in the latest message, without the note. */
+const userTextOf = (prepared: { messages: any[] }) =>
+  textOf(prepared.messages.at(-1).content).replace(/^<ask_leo_note>[\s\S]*?<\/ask_leo_note>(\n\n)?/, '');
+/** Everything the model is told besides the chat: the instructions and the note. */
+const toldOf = (prepared: { messages: any[] }) => `${systemOf(prepared)}\n${noteOf(prepared)}`;
 
 const fakeDecision = {
   requestId: 'req-1',
@@ -109,8 +123,7 @@ describe('AiService long-term memory (across chats)', () => {
     const { service, userMemory } = makeService();
     userMemory.list.mockResolvedValue([{ id: 'm1', content: "Wants to be called 'buddy'.", createdAt: new Date() }]);
     const prepared = await service.prepareChat({ prompt: 'hello' }, OWNER as any);
-    const memory = prepared.messages.find((m) => m.role === 'system' && typeof m.content === 'string' && m.content.includes('buddy'));
-    expect(memory).toBeDefined();
+    expect(systemOf(prepared)).toContain('buddy');
   });
 
   it('passes each message to the memory learner, and skips guests', async () => {
@@ -125,21 +138,23 @@ describe('AiService long-term memory (across chats)', () => {
 describe('AiService long-chat memory and titles', () => {
   const ask = (content: string) => ({ conversationId: CONV_ID, messages: [{ role: 'user' as const, content }] });
 
-  it('gives the model the summary of older messages right after the system prompt', async () => {
+  it('gives the model the summary of older messages after the system prompt, and the date with the message', async () => {
     const { service } = makeService(makePrisma(OWNER.id, 'Trip Plan', '- User is planning a Goa trip in May'));
     const prepared = await service.prepareChat(ask('what was my budget?'), OWNER as any);
-    const system = prepared.messages[0].content as string;
-    expect(system.startsWith(SYSTEM_PROMPT)).toBe(true);
-    expect(system.indexOf('Goa trip')).toBeGreaterThan(SYSTEM_PROMPT.length);
-    expect(system.indexOf('Goa trip')).toBeLessThan(system.indexOf('Current date and time'));
-    expect(prepared.messages.at(-1)!.content).toBe('what was my budget?');
+    const system = systemOf(prepared);
+    expect(system.startsWith(CORE_SYSTEM_PROMPT)).toBe(true);
+    expect(system.indexOf('Goa trip')).toBeGreaterThan(CORE_SYSTEM_PROMPT.length);
+    // The date changes every minute: it comes after everything that can be cached
+    expect(system).not.toContain('Current date and time');
+    expect(noteOf(prepared)).toMatch(/^Current date and time for the user: /);
+    expect(userTextOf(prepared)).toBe('what was my budget?');
   });
 
   it('adds nothing when the chat has no summary yet', async () => {
     const { service } = makeService(makePrisma(OWNER.id, 'Trip Plan'));
     const prepared = await service.prepareChat(ask('hello again'), OWNER as any);
     expect(prepared.messages.filter((m) => m.role === 'system')).toHaveLength(1);
-    expect(prepared.messages[0].content).not.toContain('Summary of the earlier part');
+    expect(systemOf(prepared)).not.toContain('Summary of the earlier part');
     expect(prepared.titlePromise).toBeUndefined();
   });
 
@@ -161,9 +176,11 @@ describe('AiService.prepareChat', () => {
         { role: 'user', content: 'how much RAM do I need?' },
       ],
     });
-    // One system message (prompt + today's date), then the turns in strict alternation
+    // One system message, then the turns in strict alternation; today's date comes with the latest message
     expect(prepared.messages.map((m) => m.role)).toEqual(['system', 'user', 'assistant', 'user']);
-    expect(prepared.messages[0].content).toMatch(new RegExp(`^${SYSTEM_PROMPT.slice(0, 40)}[\\s\\S]*\\n\\nCurrent date and time for the user: `));
+    expect(systemOf(prepared).startsWith(CORE_SYSTEM_PROMPT)).toBe(true);
+    expect(noteOf(prepared)).toMatch(/^Current date and time for the user: /);
+    expect(userTextOf(prepared)).toBe('how much RAM do I need?');
     expect(prepared.temperature).toBeUndefined();
   });
 
@@ -183,8 +200,42 @@ describe('AiService.prepareChat', () => {
       expect.objectContaining({ role: 'system' }),
       { role: 'user', content: 'what is RAM\n\nwhat is RAM?' },
       { role: 'assistant', content: 'RAM is memory.\n\nIt is fast.' },
-      { role: 'user', content: 'and ROM' },
+      expect.objectContaining({ role: 'user' }),
     ]);
+    expect(userTextOf(prepared)).toBe('and ROM');
+  });
+
+  // Dec 2026: from the 7th message on, history was ~16k of every message's input tokens
+  const longChat = (exchanges: number) => ({
+    messages: [
+      ...Array.from({ length: exchanges }, (_, i) => [
+        { role: 'user' as const, content: `question ${i}` },
+        { role: 'assistant' as const, content: `answer ${i}: ` + 'One more detail of this answer. '.repeat(100) },
+      ]).flat(),
+      { role: 'user' as const, content: 'and the last question' },
+    ],
+  });
+  const cachedTurns = (prepared: { messages: any[] }) =>
+    prepared.messages.slice(1).flatMap((m, i) => (typeof m.content !== 'string' && m.content.some((p: any) => p.cache_control) ? [i + 1] : []));
+
+  it("sends the model (and the router) the last 10 messages, Leo's older replies shortened", async () => {
+    const { service, router } = makeService();
+    const prepared = await service.prepareChat(longChat(15));
+    expect(prepared.messages).toHaveLength(12);
+    expect(prepared.messages[1]).toEqual({ role: 'user', content: 'question 10' });
+    const replies = prepared.messages.filter((m) => m.role === 'assistant').map((m) => textOf(m.content));
+    expect(replies.slice(0, 3).every((r) => r.length < 1300 && r.endsWith('\n…'))).toBe(true);
+    expect(replies.slice(-2).every((r) => r.length > 3000)).toBe(true);
+    expect((router.route.mock.calls[0] as any[])[0].messages).toHaveLength(11);
+  });
+
+  it('marks the start of a short chat for caching, but not once its start is cut off (it changes every message then)', async () => {
+    const { service } = makeService();
+    const short = await service.prepareChat(longChat(4));
+    // Leo's third-newest reply: the newest one the next message sends again unchanged (already shortened)
+    expect(cachedTurns(short)).toEqual([4]);
+    expect(textOf(short.messages[4].content)).toMatch(/^answer 1: [\s\S]*\n…$/);
+    expect(cachedTurns(await service.prepareChat(longChat(6)))).toEqual([]);
   });
 
   it('rejects requests whose last message is not from the user', async () => {
@@ -267,16 +318,16 @@ describe('AiService greetings ("hi", "kese ho")', () => {
     const prepared = await service.prepareChat({ ...chat('kese ho'), timeZone: 'Asia/Kolkata' }, OWNER as any);
 
     expect(prepared.messages.map((m) => m.role)).toEqual(['system', 'user']);
-    const system = prepared.messages[0].content as string;
+    const system = systemOf(prepared);
     expect(system.startsWith(GREETING_SYSTEM_PROMPT)).toBe(true);
     expect(system).toContain("User's name is Prem.");
-    expect(system).toContain('Current date and time for the user: ');
+    expect(noteOf(prepared)).toMatch(/^Current date and time for the user: [^\n]*$/);
     // Not sent for a greeting: the full prompt, other memories, the chat summary, earlier turns, search guides
     expect(system).not.toContain(SYSTEM_PROMPT.slice(0, 60));
     expect(system).not.toContain('React dashboard');
     expect(system).not.toContain('closures');
-    expect(system).not.toContain('web search');
-    expect(prepared.messages[1]).toEqual({ role: 'user', content: 'kese ho' });
+    expect(toldOf(prepared)).not.toContain('web search');
+    expect(userTextOf(prepared)).toBe('kese ho');
     expect(prepared.decision.webSearch).toBeFalsy();
     expect(prepared.decision.webSearchOnDemand).toBeFalsy();
     // The router prices the short request, not the full one
@@ -291,8 +342,8 @@ describe('AiService greetings ("hi", "kese ho")', () => {
     const { service, userMemory } = makeService(makePrisma(OWNER.id, 'Closures', '- User is learning JavaScript closures'));
     userMemory.list.mockResolvedValue(memories);
     const prepared = await service.prepareChat(chat('hi, give me one more example'), OWNER as any);
-    const system = prepared.messages[0].content as string;
-    expect(system.startsWith(SYSTEM_PROMPT)).toBe(true);
+    const system = systemOf(prepared);
+    expect(system.startsWith(CORE_SYSTEM_PROMPT)).toBe(true);
     expect(system).toContain('React dashboard');
     expect(system).toContain('closures');
     expect(prepared.messages.map((m) => m.role)).toEqual(['system', 'user', 'assistant', 'user']);
@@ -303,7 +354,7 @@ describe('AiService greetings ("hi", "kese ho")', () => {
     attachments.findOwned.mockResolvedValue(new Map([['f1', { id: 'f1', name: 'notes.txt', kind: 'document' }]]));
     attachments.buildModelInput.mockResolvedValue({ messages: [{ role: 'user', content: 'hi' }], routerMessages: [{ role: 'user', content: 'hi' }] });
     const prepared = await service.prepareChat({ messages: [{ role: 'user', content: 'hi', attachmentIds: ['f1'] }] } as any, OWNER as any);
-    expect((prepared.messages[0].content as string).startsWith(SYSTEM_PROMPT)).toBe(true);
+    expect(systemOf(prepared).startsWith(CORE_SYSTEM_PROMPT)).toBe(true);
   });
 });
 
@@ -337,7 +388,8 @@ describe('AiService attachments', () => {
 
     expect(attachments.findOwned).toHaveBeenCalledWith(OWNER.id, [FILE_ID]);
     expect((router.route.mock.calls[0] as any[])[0]).toMatchObject({ requiresVision: true, extraInputTokens: 1000 });
-    expect(prepared.messages.at(-1)).toEqual(imageTurn);
+    expect(prepared.messages.at(-1)).toEqual({ role: 'user', content: [expect.objectContaining({ type: 'text' }), ...imageTurn.content] });
+    expect(userTextOf(prepared)).toBe('what is in this photo?');
     expect(attachments.linkToMessage).toHaveBeenCalledWith(OWNER.id, [FILE_ID], 'msg-1');
   });
 
@@ -385,6 +437,9 @@ describe('AiService.generateChat', () => {
     const prepared = await service.prepareChat({ prompt: 'aaj ki taaza khabar batao' });
     expect(prepared.decision.webSearch).toBe(true);
     expect(quota.consumeSearch).toHaveBeenCalledTimes(1);
+    // The web plugin may search for the latest message's text: the notes stay in the instructions
+    expect(systemOf(prepared)).toContain('use the web search results');
+    expect(prepared.messages.at(-1)).toEqual({ role: 'user', content: 'aaj ki taaza khabar batao' });
     const events: any[] = [];
     for await (const ev of service.streamChat(prepared)) events.push(ev);
     expect(events[0]).toEqual({ type: 'status', status: 'searching' });
@@ -422,12 +477,32 @@ describe('AiService.generateChat', () => {
     expect(quota.consumeSearch).not.toHaveBeenCalled();
   });
 
+  // Dec 2026: Claude Sonnet wrote search answers at ~10x Claude Haiku's cost, where the results carry the answer
+  it('a search answer goes to the model best at research, but a premium one only for complex questions', async () => {
+    const { service, router } = makeService();
+    const candidate = (id: string, tier: string, research: number, cost: number) => ({ model: { id, tier, quality: { research } }, estimatedCostUsd: cost });
+    const sonnet = candidate('anthropic/claude-sonnet-5.5', 'premium', 10, 0.01);
+    const haiku = candidate('anthropic/claude-haiku-5.5', 'standard', 9, 0.001);
+    const oss = candidate('openai/gpt-oss-120b', 'economy', 7, 0.0002);
+    const decide = (complexity: string) =>
+      router.route.mockResolvedValueOnce({ ...fakeDecision, classification: { taskType: 'research', complexity }, selected: oss, fallbacks: [haiku, sonnet] });
+
+    decide('medium');
+    const medium = await service.prepareChat({ prompt: 'aaj ki taaza khabar batao' });
+    expect(medium.decision.webSearch).toBe(true);
+    expect(medium.decision.selected).toBe(haiku);
+    expect(medium.decision.fallbacks).toEqual([oss, sonnet]);
+
+    decide('high');
+    expect((await service.prepareChat({ prompt: 'aaj ki taaza khabar batao' })).decision.selected).toBe(sonnet);
+  });
+
   it('ordinary questions: no forced search, the model gets the search tool and decides itself', async () => {
     const { service, quota } = makeService();
     const prepared = await service.prepareChat({ prompt: 'Explain photosynthesis simply' });
     expect(prepared.decision.webSearch).toBeFalsy();
     expect(prepared.decision.webSearchOnDemand).toBe(true);
-    expect(prepared.messages[0].content).toContain('You have a web search tool for this message');
+    expect(noteOf(prepared)).toContain('You have a web search tool for this message');
     // Nothing is counted up front
     expect(quota.consumeSearch).not.toHaveBeenCalled();
   });
@@ -452,7 +527,7 @@ describe('AiService.generateChat', () => {
     quota.canSearch.mockResolvedValue(false);
     const prepared = await service.prepareChat({ prompt: 'Explain photosynthesis simply' });
     expect(prepared.decision.webSearchOnDemand).toBeFalsy();
-    expect(prepared.messages[0].content).toContain("Live web search isn't available");
+    expect(noteOf(prepared)).toContain("Live web search isn't available");
   });
 
   it('answers questions about itself with the fixed reply, without calling any model', async () => {
@@ -1117,11 +1192,11 @@ describe('projects', () => {
     projects.contextFor.mockResolvedValue({ projectId: 'p-1', message: { role: 'system', content: 'PROJECT: always answer in Hindi' }, tokens: 9 });
     const prepared = await service.prepareChat({ conversationId: CONV_ID, messages: [{ role: 'user', content: 'draft the intro section' }] }, OWNER as any);
     // System messages reach the provider as one: the project part comes after Leo's own prompt
-    const system = prepared.messages[0].content as string;
+    const system = systemOf(prepared);
     expect(prepared.messages[0].role).toBe('system');
-    expect(system.startsWith(SYSTEM_PROMPT)).toBe(true);
-    expect(system.indexOf('PROJECT: always answer in Hindi')).toBeGreaterThan(SYSTEM_PROMPT.length);
-    expect(prepared.messages.at(-1)).toMatchObject({ role: 'user', content: 'draft the intro section' });
+    expect(system.startsWith(CORE_SYSTEM_PROMPT)).toBe(true);
+    expect(system.indexOf('PROJECT: always answer in Hindi')).toBeGreaterThan(CORE_SYSTEM_PROMPT.length);
+    expect(userTextOf(prepared)).toBe('draft the intro section');
     expect(projects.contextFor).toHaveBeenCalledWith(OWNER.id, CONV_ID, undefined);
   });
 
@@ -1129,7 +1204,7 @@ describe('projects', () => {
     const { service, projects } = makeService();
     projects.contextFor.mockResolvedValue({ projectId: 'p-1', message: { role: 'system', content: 'PROJECT: always answer in Hindi' }, tokens: 9 });
     const prepared = await service.prepareChat({ conversationId: CONV_ID, messages: [{ role: 'user', content: 'hello' }] }, OWNER as any);
-    const system = prepared.messages[0].content as string;
+    const system = systemOf(prepared);
     expect(system.startsWith(GREETING_SYSTEM_PROMPT)).toBe(true);
     expect(system).toContain('PROJECT: always answer in Hindi');
   });
@@ -1205,7 +1280,7 @@ describe('AiService: a Sudoku photo', () => {
     const prepared = await service.prepareChat(withPhoto('solve this sudoku and tell how u solve this step by step'), OWNER as any);
     const read = client.complete.mock.calls.find((c: any[]) => String(c[0].requestId).endsWith(':sudoku-picture'))[0];
     expect(read.messages[1].content[1]).toEqual({ type: 'image_url', image_url: { url: 'data:image/jpeg;base64,SUDOKU' } });
-    const system = prepared.messages[0].content as string;
+    const system = toldOf(prepared);
     expect(system).toContain('read from the picture');
     expect(system).toContain('5 3 4 | 6 7 8 | 9 1 2');
   });
@@ -1214,13 +1289,13 @@ describe('AiService: a Sudoku photo', () => {
     const { service, client } = setup();
     const prepared = await service.prepareChat(withPhoto('what is in this photo?'), OWNER as any);
     expect(client.complete.mock.calls.some((c: any[]) => String(c[0].requestId).endsWith(':sudoku-picture'))).toBe(false);
-    expect(prepared.messages[0].content).not.toContain('Sudoku check');
+    expect(toldOf(prepared)).not.toContain('Sudoku check');
   });
 
   it('answers normally when the photo cannot be read', async () => {
     const { service } = setup('{"rows": []}');
     const prepared = await service.prepareChat(withPhoto('solve this sudoku'), OWNER as any);
-    expect(prepared.messages[0].content).not.toContain('Sudoku check');
+    expect(toldOf(prepared)).not.toContain('Sudoku check');
   });
 
   // Real chat, Dec 2026: the one vision model stalled on the photo, the read timed out and the
@@ -1237,7 +1312,7 @@ describe('AiService: a Sudoku photo', () => {
     // Sonnet copies digits without thinking (thinking made the first pass slow enough to time out)
     expect(models[0].reasoningEffort).toBe('none');
     expect(models[1].reasoningEffort).toBeUndefined();
-    expect(prepared.messages[0].content).toContain('5 3 4 | 6 7 8 | 9 1 2');
+    expect(toldOf(prepared)).toContain('5 3 4 | 6 7 8 | 9 1 2');
   });
 
   // Real chat, Dec 2026: the fast model put four lone digits one column right ("column 6 has two
@@ -1297,7 +1372,7 @@ describe('AiService: a Sudoku photo', () => {
     const { service, client } = setup();
     client.complete.mockRejectedValue(new Error('Request timed out'));
     const prepared = await service.prepareChat(withPhoto('solve this'), OWNER as any);
-    const system = prepared.messages[0].content as string;
+    const system = toldOf(prepared);
     expect(system).toContain('could not read it automatically');
     expect(system).toContain('Never give a well-known example Sudoku');
     expect(prepared.decision.webSearchOnDemand).toBeFalsy();
@@ -1398,12 +1473,12 @@ describe('AiService: a Sudoku photo', () => {
   it('adds nothing when the photo is not a Sudoku', async () => {
     const { service } = setup('{"rows": []}');
     const prepared = await service.prepareChat(withPhoto('solve this'), OWNER as any);
-    expect(prepared.messages[0].content).not.toContain('Sudoku check');
-    expect(prepared.messages[0].content).not.toContain('could not read it automatically');
+    expect(toldOf(prepared)).not.toContain('Sudoku check');
+    expect(toldOf(prepared)).not.toContain('could not read it automatically');
   });
 
   const readCalls = (client: any) => client.complete.mock.calls.filter((c: any[]) => String(c[0].requestId).endsWith(':sudoku-picture'));
-  const systemText = (prepared: any) => prepared.messages.filter((m: any) => m.role === 'system').map((m: any) => m.content).join('\n');
+  const systemText = toldOf;
 
   // Real chat, Dec 2026: "solve this" + a Sudoku photo was answered with a made-up grid
   it('reads a photo sent with just "solve this"', async () => {

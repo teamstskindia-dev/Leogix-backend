@@ -1,4 +1,5 @@
-import { TASK_TYPES, type AutoCostTier, type Complexity, type ModelTier, type ProviderPreferences, type ReasoningEffort, type TaskType, type UserTier } from '../llm.types.js';
+import { MODEL_CATALOG } from './model-catalog.js';
+import { TASK_TYPES, type AutoCostTier, type Complexity, type ModelTier, type PromptClassification, type ProviderPreferences, type ReasoningEffort, type TaskType, type UserTier } from '../llm.types.js';
 
 /**
  * All routing knobs live here. Defaults are sensible for a small product; every value
@@ -127,6 +128,15 @@ export const COMPLEXITY_RANK: Record<Complexity, number> = { low: 0, medium: 1, 
 /** OpenRouter free endpoints: $0, but rate-limited. */
 export const isFreeModel = (id: string) => id.endsWith(':free');
 
+/**
+ * Whether "needs high accuracy" raises the quality bar and the model tier. Not for research that isn't
+ * complex: its accuracy comes from the web results it is given, and the raised bar left only premium
+ * models for Pro ("is it true that ... today": Claude Sonnet, ~10x Claude Haiku per answer, Dec 2026).
+ */
+export function accuracyRaisesBar(c: Pick<PromptClassification, 'accuracyRequirement' | 'taskType' | 'complexity'>): boolean {
+  return c.accuracyRequirement === 'high' && !(c.taskType === 'research' && c.complexity !== 'high');
+}
+
 function num(value: string | undefined, fallback: number): number {
   const n = value === undefined || value === '' ? NaN : Number(value);
   return Number.isFinite(n) ? n : fallback;
@@ -175,7 +185,9 @@ export function loadRoutingConfig(env: Record<string, string | undefined> = proc
       costTier: {
         guest: { standard: costTier(env.ROUTER_AUTO_COST_TIER_GUEST, 'medium'), complex: costTier(env.ROUTER_AUTO_COST_TIER_GUEST_COMPLEX, 'high') },
         free: { standard: costTier(env.ROUTER_AUTO_COST_TIER_FREE, 'medium'), complex: costTier(env.ROUTER_AUTO_COST_TIER_FREE_COMPLEX, 'high') },
-        pro: { standard: costTier(env.ROUTER_AUTO_COST_TIER_PRO, 'high'), complex: costTier(env.ROUTER_AUTO_COST_TIER_PRO_COMPLEX, 'max') },
+        // Pro's everyday questions at 'high' went to premium models ("learn JavaScript in depth" ->
+        // gemini-4-hydrogen, $1.5 / $7.5 per 1M, Dec 2026); the most capable band stays for complex ones
+        pro: { standard: costTier(env.ROUTER_AUTO_COST_TIER_PRO, 'medium'), complex: costTier(env.ROUTER_AUTO_COST_TIER_PRO_COMPLEX, 'max') },
       },
       maxOutputPricePerMTok: {
         guest: num(env.ROUTER_AUTO_MAX_OUTPUT_PRICE_GUEST, 10),
@@ -183,7 +195,9 @@ export function loadRoutingConfig(env: Record<string, string | undefined> = proc
         pro: num(env.ROUTER_AUTO_MAX_OUTPUT_PRICE_PRO, 25),
       },
       providerSort: sort === 'latency' || sort === 'throughput' || sort === 'price' ? sort : undefined,
-      allowedModels: list(env.ROUTER_AUTO_ALLOWED_MODELS),
+      // Only models in Leo's catalog (quality scores, pricing, provider rules): unrestricted, the Auto
+      // Router picked models Leo knows nothing about (gemini-4-hydrogen, glm-5.4, gpt-6-luna, Dec 2026)
+      allowedModels: env.ROUTER_AUTO_ALLOWED_MODELS === undefined ? MODEL_CATALOG.filter((m) => m.enabled).map((m) => m.id) : list(env.ROUTER_AUTO_ALLOWED_MODELS),
       excludedModels: list(env.ROUTER_AUTO_EXCLUDED_MODELS),
     },
     freeModels: {
@@ -197,7 +211,8 @@ export function loadRoutingConfig(env: Record<string, string | undefined> = proc
       // Exa returns full page extracts (Parallel fast gave thin snippets and weak answers): ~$0.007
       engine: env.ROUTER_WEB_SEARCH_ENGINE || 'exa',
       mode: env.ROUTER_WEB_SEARCH_MODE || undefined,
-      maxResults: num(env.ROUTER_WEB_SEARCH_RESULTS, 8),
+      // 8 full page extracts made a search answer 12-24k input tokens (Dec 2026); 5 still covers a topic
+      maxResults: num(env.ROUTER_WEB_SEARCH_RESULTS, 5),
     },
     classifier: {
       // Off by default in free mode: every extra call eats the small daily free quota

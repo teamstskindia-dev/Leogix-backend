@@ -1,5 +1,5 @@
 import { Inject, Injectable } from '@nestjs/common';
-import { isFreeModel, ROUTING_CONFIG, type RoutingConfig, type RoutingStrategy } from '../config/routing.config.js';
+import { accuracyRaisesBar, isFreeModel, ROUTING_CONFIG, type RoutingConfig, type RoutingStrategy } from '../config/routing.config.js';
 
 // balanced strategy: how much more than the cheapest good-enough model a better one may cost
 const BALANCED_FACTOR = 3;
@@ -54,7 +54,7 @@ export class CostOptimizerService {
 
   minQuality(c: PromptClassification): number {
     const base = this.config.minQuality[c.complexity];
-    return Math.min(10, base + (c.accuracyRequirement === 'high' ? this.config.highAccuracyBonus : 0));
+    return Math.min(10, base + (accuracyRaisesBar(c) ? this.config.highAccuracyBonus : 0));
   }
 
   /** Cheapest first; near-ties broken by quality, then reliability, then latency. */
