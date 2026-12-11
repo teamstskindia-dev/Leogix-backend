@@ -3,6 +3,7 @@
 import { makeRoutingStack, SYSTEM_TOKENS, userMsg } from './routing-fixtures.spec.js';
 import { LlmGatewayService, REPETITION } from './llm-gateway.service.js';
 import { LlmRouterService } from './llm-router.service.js';
+import { accuracyRaisesBar } from './config/routing.config.js';
 import type { PromptTypeMatch, RouteRequest } from './llm.types.js';
 import type { PromptTypeService } from './prompt-types/prompt-type.service.js';
 
@@ -67,6 +68,52 @@ describe('a confirmation carries on the previous request', () => {
     expect(sent).toContain('User: mujhe ek cheez chahiye thi');
     expect(sent).toContain('Assistant: Batao, kya chahiye?');
     expect(sent).toContain('LAST message to classify:\nwo jo pehle bola tha na wahi');
+  });
+});
+
+describe('a confirmation of a request the rules cannot read', () => {
+  // Dec 2026: "ya sure" in a long planning chat went to a casual model; the decider read the "yes"
+  it('the decider model reads the request that was confirmed, not the "yes"', async () => {
+    const { classifier, client } = makeRoutingStack();
+    client.complete.mockResolvedValue({ content: '{"task_type":"writing","complexity":"medium"}' });
+    const result = await classifier.classify(
+      { messages: [userMsg('mujhe ek cheez chahiye thi'), leo('Batao, kya chahiye? Shuru karun?'), userMsg('yes')], systemPromptTokens: SYSTEM_TOKENS },
+      'r',
+    );
+    const sent = client.complete.mock.calls[0][0].messages[1].content as string;
+    expect(sent).toContain('mujhe ek cheez chahiye thi');
+    expect(sent).not.toMatch(/LAST message to classify:\s*yes/);
+    expect(result).toMatchObject({ taskType: 'writing', complexity: 'medium', method: 'llm' });
+    expect(result.signals).toContain('confirms-previous-request');
+  });
+
+  it('a request the decider calls small talk leaves the "yes" to the normal rules', async () => {
+    const { classifier, client } = makeRoutingStack();
+    client.complete.mockResolvedValue({ content: '{"task_type":"casual","complexity":"low"}' });
+    const result = await classifier.classify(
+      { messages: [userMsg('mujhe ek cheez chahiye thi'), leo('Batao, kya chahiye?'), userMsg('yes')], systemPromptTokens: SYSTEM_TOKENS },
+      'r',
+    );
+    expect(result.signals).not.toContain('confirms-previous-request');
+  });
+});
+
+describe('high accuracy raises the quality bar, except for everyday research', () => {
+  it.each([
+    [{ accuracyRequirement: 'high', taskType: 'coding', complexity: 'medium' }, true],
+    [{ accuracyRequirement: 'high', taskType: 'research', complexity: 'high' }, true],
+    // Search answers: the results carry the facts (Claude Sonnet cost ~10x Claude Haiku per answer, Dec 2026)
+    [{ accuracyRequirement: 'high', taskType: 'research', complexity: 'medium' }, false],
+    [{ accuracyRequirement: 'normal', taskType: 'coding', complexity: 'high' }, false],
+  ] as const)('%o → %s', (c, expected) => {
+    expect(accuracyRaisesBar(c)).toBe(expected);
+  });
+});
+
+describe('web search', () => {
+  it('reads 5 results per search by default (was 8: each one is input tokens), still set by ROUTER_WEB_SEARCH_RESULTS', () => {
+    expect(makeRoutingStack().config.webSearch.maxResults).toBe(5);
+    expect(makeRoutingStack({ ROUTER_WEB_SEARCH_RESULTS: '8' }).config.webSearch.maxResults).toBe(8);
   });
 });
 

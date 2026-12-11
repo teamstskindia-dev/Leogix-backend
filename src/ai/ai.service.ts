@@ -218,7 +218,9 @@ import {
   WEB_ON_DEMAND_GUIDE,
   WEB_UNAVAILABLE_GUIDE,
 } from './web-search.js';
-import { toProviderMessages } from './message-format.js';
+import { assembleChatMessages } from './message-format.js';
+import { CLIENT_HISTORY_WINDOW, trimHistory } from './history-window.js';
+import { systemPromptParts } from './system-prompt.js';
 import {
   gridFromPictureReply,
   hasSudokuInText,
@@ -563,7 +565,7 @@ export class AiService implements BeforeApplicationShutdown {
       throw new ServiceUnavailableException('AI service is not configured');
     }
 
-    const turns: TurnWithFiles[] =
+    const sent: TurnWithFiles[] =
       dto.messages && dto.messages.length > 0
         ? dto.messages.map((m) => ({
           role: m.role,
@@ -573,7 +575,13 @@ export class AiService implements BeforeApplicationShutdown {
         : dto.prompt?.trim()
           ? [{ role: 'user', content: dto.prompt }]
           : [];
+    // The model (and the router) get the latest messages, with Leo's older replies shortened; older
+    // messages reach it through the chat's running summary. Sudoku checks still look further back
+    const turns = trimHistory(sent);
     const history: ChatMessage[] = turns.map(({ role, content }) => ({ role, content }));
+    const sentHistory: ChatMessage[] = sent.map(({ role, content }) => ({ role, content }));
+    // Nothing was cut from the start of the chat: the next request will start the same way
+    const wholeChat = sent.length - 1 <= CLIENT_HISTORY_WINDOW;
 
     const lastMessage = history[history.length - 1];
     const lastAttachmentIds = turns[turns.length - 1]?.attachmentIds ?? [];
@@ -582,7 +590,7 @@ export class AiService implements BeforeApplicationShutdown {
     }
 
     // Uploaded files are for logged-in users; their own files only
-    const allAttachmentIds = turns.flatMap((t) => t.attachmentIds ?? []);
+    const allAttachmentIds = sent.flatMap((t) => t.attachmentIds ?? []);
     if (allAttachmentIds.length && !user) throw new ForbiddenException('Please log in to attach files.');
     const files = user && allAttachmentIds.length ? await this.attachments.findOwned(user.id, allAttachmentIds) : undefined;
     // "hi", "kese ho", "thanks": a short prompt and only the greeting itself (no earlier turns, chat
@@ -597,7 +605,7 @@ export class AiService implements BeforeApplicationShutdown {
     const track: TrackContext = { requestId, userId: user?.id, conversationId: dto.conversationId, userTier };
     // A photo of a Sudoku: its grid is read now (alongside the checks and routing below) and solved
     // exactly before the answer, instead of leaving the model to read and solve it itself
-    const sudokuPicture = this.readSudokuPicture(files, turns, history, requestId);
+    const sudokuPicture = this.readSudokuPicture(files, sent, sentHistory, requestId);
 
     // Daily message limit (guests by IP, users by account) and Pro's monthly budget
     const quotaSubject: QuotaSubject = { tier: userTier, userId: user?.id, ip: clientIp, unlimited: isUnlimitedUser(user) };
@@ -638,12 +646,7 @@ export class AiService implements BeforeApplicationShutdown {
 
     const prepared: PreparedChat = {
       temperature: dto.temperature,
-      // Today's date and time, so "what's the time / date / day" never needs a guess
-      messages: [
-        { role: 'system', content: greeting ? GREETING_SYSTEM_PROMPT : SYSTEM_PROMPT },
-        { role: 'system', content: currentDateLine(dto.timeZone) },
-        ...(greeting ? [lastMessage] : (modelInput?.messages ?? history)),
-      ],
+      messages: [],
       decision,
       track,
       userText: promptText,
@@ -651,32 +654,33 @@ export class AiService implements BeforeApplicationShutdown {
       replyId: randomUUID(),
       quotaSubject,
     };
+    // Besides the chat, the model gets context that lasts (memory, project) and notes for this
+    // message only. Today's date and time, so "what's the time / date / day" never needs a guess
+    const context: ChatMessage[] = [];
+    const notes: string[] = [currentDateLine(dto.timeZone)];
 
     // Long-term memory (all chats): what Leo knows about this user, e.g. the name they want to be called
     if (user) {
       // A greeting only needs what to call the user ("Hi Prem!"), not everything Leo remembers
       const remembered = this.userMemory.contextMessage(greeting ? nameMemories(memories) : memories);
-      if (remembered) prepared.messages.splice(2, 0, remembered);
+      if (remembered) context.push(remembered);
       // "Call me buddy", "I'm a teacher", "forget that": update the memory in the background
       if (lastMessage.content.trim()) this.userMemory.learnInBackground(user.id, lastMessage.content);
     }
 
     // A chat inside a project: the project's instructions and files, before the conversation
-    if (project?.message) {
-      const firstTurn = prepared.messages.findIndex((m) => m.role !== 'system');
-      prepared.messages.splice(firstTurn === -1 ? prepared.messages.length : firstTurn, 0, project.message);
-    }
+    if (project?.message) context.push(project.message);
 
     // A Sudoku in the recent chat: solved exactly here, so the model presents a correct grid
     // instead of guessing one (models put a digit twice in a row, then apologise in a loop)
     // Safety net: a Sudoku picture that could not be read or solved automatically gets high reasoning to fix & solve directly
     const picture = await sudokuPicture;
     const pictureUnsolved = !!picture.grid && sudokuReadScore(picture.grid) === 0;
-    const sudoku = greeting ? null : (sudokuNote(history, picture.grid) ?? (picture.unreadable ? SUDOKU_UNREAD_NOTE : null));
+    const sudoku = greeting ? null : (sudokuNote(sentHistory, picture.grid) ?? (picture.unreadable ? SUDOKU_UNREAD_NOTE : null));
     if (sudoku) this.upgradeSudokuDecision(decision, picture.unreadable || pictureUnsolved);
     // How the picture read went, in the request log (admin), so a failure is never a guess again
     if (picture.outcome) decision.reason = `${decision.reason} | sudoku picture: ${picture.outcome}`.slice(0, 2000);
-    if (sudoku) prepared.messages.push({ role: 'system', content: sudoku });
+    if (sudoku) notes.push(sudoku);
     prepared.progressLabel = progressLabel({
       sudoku: !!sudoku,
       files: lastAttachmentIds.map((id) => files?.get(id)?.kind),
@@ -697,37 +701,61 @@ export class AiService implements BeforeApplicationShutdown {
       if (await searchAllowed) {
         decision.webSearch = true;
         decision.webSearchMultiPart = isMultiPart(lastMessage.content);
-        prepared.messages.push({ role: 'system', content: WEB_ANSWER_GUIDE });
+        notes.push(WEB_ANSWER_GUIDE);
         // Search answers are research: let the model in the plan that is best at research write
         // it (never a free one, they stall on long pages), cheaper ones stay as backups.
         // The Auto Router already picks per prompt, so it stays first; so does a model chosen from
         // the matched prompt types (their percentages already favour research models).
+        // Premium models only for complex research: for the rest the results carry the answer, and
+        // Claude Sonnet cost ~10x Claude Haiku per search answer (Dec 2026)
         const paid = [decision.selected, ...decision.fallbacks].filter((c) => !isFreeModel(c.model.id));
         if (paid.length && !decision.selected.model.autoRouter && !decision.promptTypes) {
           const research = (c: (typeof paid)[number]) => c.model.quality.research;
-          const best = [...paid].sort((a, b) => research(b) - research(a) || a.estimatedCostUsd - b.estimatedCostUsd)[0];
+          const affordable = decision.classification.complexity === 'high' ? paid : paid.filter((c) => c.model.tier !== 'premium');
+          const best = [...(affordable.length ? affordable : paid)].sort((a, b) => research(b) - research(a) || a.estimatedCostUsd - b.estimatedCostUsd)[0];
           decision.selected = best;
           decision.fallbacks = paid.filter((c) => c !== best);
         }
         await this.quota.consumeSearch(quotaSubject);
       } else {
         decision.notice ??= "Today's live web searches are used up, so this answer is from what Leo already knows.";
-        prepared.messages.push({ role: 'system', content: WEB_UNAVAILABLE_GUIDE });
+        notes.push(WEB_UNAVAILABLE_GUIDE);
       }
     } else if (!prepared.fixedReply && decision.classification.taskType !== 'casual') {
       // Everything else: the model decides itself whether the question needs current information
       // (no keyword list can cover every way people ask). Counted only when it actually searches.
       if (await searchAllowed) {
         decision.webSearchOnDemand = true;
-        prepared.messages.push({ role: 'system', content: WEB_ON_DEMAND_GUIDE });
+        notes.push(WEB_ON_DEMAND_GUIDE);
       } else {
-        prepared.messages.push({ role: 'system', content: WEB_UNAVAILABLE_GUIDE });
+        notes.push(WEB_UNAVAILABLE_GUIDE);
       }
     }
 
+    // The system prompt: the shared part, then the coding / files / maths rules this message needs
+    const prompt = greeting
+      ? { core: GREETING_SYSTEM_PROMPT }
+      : systemPromptParts({
+          taskType: decision.classification.taskType,
+          text: promptText,
+          lastReply: history.findLast((m) => m.role === 'assistant')?.content,
+          sudoku: !!sudoku,
+        });
+    const assemble = (summary?: ChatMessage) =>
+      assembleChatMessages({
+        prompt,
+        context,
+        summary,
+        turns: greeting ? [lastMessage] : (modelInput?.messages ?? history),
+        notes,
+        // A forced search keeps its notes in the instructions: the web plugin may search for the latest message's text
+        notesInInstructions: !!decision.webSearch,
+        cacheTurns: wholeChat && !greeting,
+      });
+
     if (!user || !dto.conversationId) {
       await this.quota.consume(quotaSubject);
-      prepared.messages = toProviderMessages(prepared.messages);
+      prepared.messages = assemble();
       return prepared;
     }
 
@@ -748,10 +776,7 @@ export class AiService implements BeforeApplicationShutdown {
     prepared.titlePromise = saved.titlePromise;
 
     // Older parts of a long chat reach the model through its running summary
-    const memory = greeting ? undefined : this.memory.contextMessage(saved.summary);
-    if (memory) prepared.messages.splice(1, 0, memory);
-
-    prepared.messages = toProviderMessages(prepared.messages);
+    prepared.messages = assemble(greeting ? undefined : this.memory.contextMessage(saved.summary));
     return prepared;
   }
   /**

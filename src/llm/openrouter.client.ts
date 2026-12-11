@@ -5,7 +5,8 @@ import type { AutoRouterSettings, ProviderErrorKind, ProviderPreferences, Reason
 
 
 export type ContentPart =
-  | { type: 'text'; text: string }
+  // cache_control: a prompt-cache breakpoint after this text (Anthropic; removed for other models)
+  | { type: 'text'; text: string; cache_control?: { type: 'ephemeral' } }
   // Base64 audio (voice typing): OpenRouter accepts wav, mp3, ogg, flac, m4a...
   | { type: 'input_audio'; input_audio: { data: string; format: string } }
   // Uploaded image, as a base64 data URL (only sent to vision-capable models)
@@ -15,6 +16,24 @@ export type ContentPart =
 
 export const hasFileParts = (messages: ChatMessageParam[]) =>
   messages.some((m) => Array.isArray(m.content) && m.content.some((p) => p.type === 'file'));
+
+/** Models that take cache_control breakpoints (others cache a repeated prefix by themselves). */
+export const takesCacheBreakpoints = (model: string) => model.startsWith('anthropic/');
+
+/**
+ * The messages without cache breakpoints, text-only content back to plain text: exactly what every
+ * other model got before breakpoints existed.
+ */
+export function withoutCacheBreakpoints(messages: ChatMessageParam[]): ChatMessageParam[] {
+  return messages.map((m) => {
+    if (typeof m.content === 'string' || !m.content.some((p) => p.type === 'text' && p.cache_control)) return m;
+    const parts = m.content.map((p) => (p.type === 'text' && p.cache_control ? { type: 'text' as const, text: p.text } : p));
+    return {
+      ...m,
+      content: parts.every((p) => p.type === 'text') ? parts.map((p) => (p as { text: string }).text).join('\n\n') : parts,
+    };
+  });
+}
 
 export interface ChatMessageParam {
   role: 'system' | 'user' | 'assistant';
@@ -148,7 +167,7 @@ export class OpenRouterClient {
     // OpenRouter-specific fields (provider, reasoning, usage) are passed through as-is
     return {
       model: params.model,
-      messages: params.messages,
+      messages: takesCacheBreakpoints(params.model) ? params.messages : withoutCacheBreakpoints(params.messages),
       max_tokens: params.maxTokens,
       ...(params.temperature !== undefined ? { temperature: params.temperature } : {}),
       ...(params.topP !== undefined ? { top_p: params.topP } : {}),

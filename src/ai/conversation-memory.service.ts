@@ -3,11 +3,11 @@ import { PrismaService } from '../prisma/prisma.service.js';
 import { OpenRouterClient } from '../llm/openrouter.client.js';
 import { ROUTING_CONFIG, type RoutingConfig } from '../llm/config/routing.config.js';
 
-/**
- * How many earlier turns the web client sends with each message (leogix-chat chat-payload MAX_HISTORY).
- * Anything older is only "remembered" through the conversation summary.
- */
-export const CLIENT_HISTORY_WINDOW = 20;
+import { CLIENT_HISTORY_WINDOW } from './history-window.js';
+
+// How many earlier messages reach the model with each message (prepareChat trims to it); anything
+// older is only "remembered" through the conversation summary
+export { CLIENT_HISTORY_WINDOW };
 /** Fold older messages into the summary in batches, so it's one cheap call every few turns. */
 const SUMMARY_BATCH = 4;
 const MAX_SUMMARY_CHARS = 2000;
