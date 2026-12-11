@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { guessVideoAspect, guessVideoSeconds, isVideoRequest, wantsSound } from './video-intent.js';
-import { affordableVideoModels, closestDuration, closestVideoAspect, VIDEO_MODELS } from './video-models.js';
+import { affordableVideoModels, clipSeconds, closestDuration, closestVideoAspect, VIDEO_MODELS } from './video-models.js';
 import { VideoBlockedError, VideoFailedError, VideoGenerationService, type VideoPlan } from './video-generation.service.js';
 import { loadRoutingConfig } from '../llm/config/routing.config.js';
 import { byteRange } from '../uploads/uploads.controller.js';
@@ -71,6 +71,18 @@ describe('video models and budgets', () => {
     expect(closestDuration(VIDEO_MODELS.veoLite, 10, 10)).toBe(8);
     expect(closestDuration(VIDEO_MODELS.grokLite, 10, 5)).toBe(5);
     expect(closestVideoAspect(VIDEO_MODELS.veoLite, '1:1')).toBe('16:9');
+  });
+
+  // Dec 2026: "5 sec ki video" on Veo (4, 6 or 8 s) came out 4 s even on Pro, where 6 s fits
+  it('a length the user wrote rounds up when two lengths are equally close; the default length stays the cheaper one', () => {
+    expect(closestDuration(VIDEO_MODELS.veoLite, 5, 10, true)).toBe(6);
+    expect(closestDuration(VIDEO_MODELS.veoLite, 7, 10, true)).toBe(8);
+    expect(closestDuration(VIDEO_MODELS.veoLite, 5, 10)).toBe(4);
+    // Free: 5 s at most, so 4 s is the only Veo length that fits
+    expect(closestDuration(VIDEO_MODELS.veoLite, 5, 5, true)).toBe(4);
+    expect(clipSeconds(VIDEO_MODELS.veoLite, { seconds: 5, askedSeconds: 5 }, 'pro')).toBe(6);
+    expect(clipSeconds(VIDEO_MODELS.veoLite, { seconds: 5 }, 'pro')).toBe(4);
+    expect(clipSeconds(VIDEO_MODELS.grokLite, { seconds: 5, askedSeconds: 5 }, 'free')).toBe(5);
     expect(closestVideoAspect(VIDEO_MODELS.grokLite, '1:1')).toBe('1:1');
   });
 });
@@ -291,10 +303,27 @@ describe('length notes', () => {
     expect((await svc.plan('isme fireworks daalo', false, 'r', 'pro', {}, 'User: 10 second ka video')).askedSeconds).toBeUndefined();
   });
 
-  it('says the plan limit, the sound model, or just the length made', async () => {
+  it('says the plan limit, the lengths a model makes, or just the length made', async () => {
     const { lengthNote } = await import('./video-generation.service.js');
+    const veo = VIDEO_MODELS.veoLite.durations;
     expect(lengthNote('20 second ka video banao', 20, 10, 10)).toMatch(/max 10 second/);
-    expect(lengthNote('10 second ka video banao', 10, 8, 10, true)).toMatch(/awaaz wala model/);
+    expect(lengthNote('10 second ka video banao', 10, 8, 10, VIDEO_MODELS.grokLite.durations)).toMatch(/is baar ye 8 second/);
     expect(lengthNote('10 second ka video banao', 10, 8, 10)).toMatch(/is baar ye 8 second/);
+    // Pro, 9 s asked: Veo's longest is 8 s
+    expect(lengthNote('9 second ka video banao', 9, 8, 10, veo)).toBe('(Aapne 9 second maange the; is tarah ka video 4, 6 ya 8 second ka hi banta hai, isliye ye 8 second ka hai.)');
+  });
+
+  // Dec 2026 (prod): "ye 4 second ka hai, awaaz wala model itna hi lamba bana sakta hai": wrong, Veo
+  // makes 8 s; it can't make 5, and 6 is over the free plan's 5 s. Users shouldn't hear about "models"
+  it('free plan, 5 s asked on Veo: the lengths it makes and the plan limit, never "the model"', async () => {
+    const { lengthNote } = await import('./video-generation.service.js');
+    const veo = VIDEO_MODELS.veoLite.durations;
+    const hinglish = lengthNote('mujhe ek 5 sec ki video do jisme christmas pr snow fall ho rha ho', 5, 4, 5, veo);
+    expect(hinglish).toBe('(Aapne 5 second maange the; is tarah ka video 4, 6 ya 8 second ka hi banta hai, aur abhi ek video max 5 second ka ban sakta hai, isliye ye 4 second ka hai.)');
+    expect(hinglish).not.toMatch(/model/i);
+    expect(lengthNote('make a 5 second video of snowfall', 5, 4, 5, veo)).toBe(
+      '(You asked for 5 seconds; this kind of video comes in 4, 6 or 8 seconds, and one video can be up to 5 seconds right now, so this one is 4 seconds.)',
+    );
+    expect(lengthNote('बर्फ़ गिरने का 5 सेकंड का वीडियो बनाओ', 5, 4, 5, veo)).toMatch(/^\(आपने 5 सेकंड माँगे थे; इस तरह का वीडियो 4, 6 या 8 सेकंड का ही बनता है, और अभी/);
   });
 });
