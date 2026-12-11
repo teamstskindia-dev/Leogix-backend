@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { guessVideoAspect, guessVideoSeconds, isVideoRequest, wantsSound } from './video-intent.js';
+import { guessVideoAspect, guessVideoSeconds, isVideoRequest, replyWithoutLength, wantsSound } from './video-intent.js';
 import { affordableVideoModels, clipSeconds, closestDuration, closestVideoAspect, VIDEO_MODELS } from './video-models.js';
 import { VideoBlockedError, VideoFailedError, VideoGenerationService, type VideoPlan } from './video-generation.service.js';
 import { loadRoutingConfig } from '../llm/config/routing.config.js';
@@ -259,7 +259,7 @@ describe('VideoGenerationService.plan', () => {
   it('never shows the planner talking about "the user" or "the prompt", in the reply or the note', async () => {
     const { svc } = planner({ prompt: 'p', reply: `Ye raha aapka 10 second ka invitation video! ${LEAKED}`, note: LEAKED });
     const plan = await svc.plan(SKETCH_REQUEST, true, 'r', 'pro');
-    expect(plan.reply).toBe('Ye raha aapka 10 second ka invitation video!');
+    expect(plan.reply).toBe('Ye raha aapka invitation video!');
     expect(plan.note).toBeUndefined();
   });
 
@@ -280,6 +280,45 @@ describe('VideoGenerationService.plan', () => {
     expect(system).toContain('drawn, sketched or built up piece by piece');
     expect(system).toContain('choose the best quality in the list for what it needs, not the cheapest');
     expect(system).toContain('never about "the user"');
+  });
+});
+
+describe('the reply never states a length (11 Dec 2026, prod: "Here\'s your 10-second video" over a 4 second clip)', () => {
+  const FALLBACK = "Here's your video!";
+  it('removes the length and keeps the rest of the sentence', () => {
+    expect(replyWithoutLength("Here's your 10-second video of two people taking coffee!", FALLBACK)).toBe("Here's your video of two people taking coffee!");
+    expect(replyWithoutLength('Ye raha aapka 10 second ka coffee video!', FALLBACK)).toBe('Ye raha aapka coffee video!');
+    expect(replyWithoutLength('Ye raha aapka das sec wala video!', FALLBACK)).toBe('Ye raha aapka video!');
+    expect(replyWithoutLength('यह रहा आपका 10 सेकंड का वीडियो!', FALLBACK)).toBe('यह रहा आपका वीडियो!');
+    expect(replyWithoutLength("Here's your video, 10 seconds long!", FALLBACK)).toBe("Here's your video!");
+    expect(replyWithoutLength("Here's your video (8 seconds) of the sunset!", FALLBACK)).toBe("Here's your video of the sunset!");
+    expect(replyWithoutLength('Ten-second clip of the beach, coming right up!', FALLBACK)).toBe('Clip of the beach, coming right up!');
+    expect(replyWithoutLength("Here's your 1-minute travel video!", FALLBACK)).toBe("Here's your travel video!");
+  });
+
+  it('fixes "a" / "an" after the length goes', () => {
+    expect(replyWithoutLength("Here's an 8-second video of the cat!", FALLBACK)).toBe("Here's a video of the cat!");
+    expect(replyWithoutLength("Here's a 10-second animated clip!", FALLBACK)).toBe("Here's an animated clip!");
+  });
+
+  it('leaves a reply without a length as it is', () => {
+    for (const reply of ["Here's your 80s disco party video!", "Here's your second video of the kitten!", 'Ye raha aapka 2 sisters wala video!', 'यह रहा आपका वीडियो।']) {
+      expect(replyWithoutLength(reply, FALLBACK)).toBe(reply);
+    }
+  });
+
+  it('gives the plain reply when a length is still mentioned some other way', () => {
+    expect(replyWithoutLength("Here's a few seconds of rain falling!", FALLBACK)).toBe(FALLBACK);
+    expect(replyWithoutLength('10 seconds!', FALLBACK)).toBe(FALLBACK);
+  });
+
+  it("the planner is told not to name a length, and a length it names anyway doesn't reach the user", async () => {
+    const complete = vi.fn(async () => ({ content: JSON.stringify({ prompt: 'p', reply: "Here's your 10-second video of two people taking coffee!" }) }));
+    const svc = new VideoGenerationService({ isConfigured: () => true, complete } as any, { apiKey: 'k', baseUrl: 'https://or.test/api/v1', appName: 'Ask Leo' }, loadRoutingConfig({}));
+    const plan = await svc.plan('create a video 10 sec of 2 people taking coffee and put the coffee cup on the table', false, 'r', 'free');
+    expect(plan.reply).toBe("Here's your video of two people taking coffee!");
+    expect(plan.askedSeconds).toBe(10);
+    expect((complete.mock.calls[0] as any)[0].messages[0].content).toContain('never the length');
   });
 });
 
