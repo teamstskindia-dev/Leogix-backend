@@ -102,6 +102,47 @@ const NUMBER_WORDS: Record<string, number> = {
 };
 const SECONDS_WORD = String.raw`(?:s|sec|secs|second|seconds|seconds?\s*ka|sec\s*ka)\b`;
 
+// Not part of a word (Devanagari vowel signs are marks, not letters)
+const NOT_IN_WORD_BEFORE = String.raw`(?<![\p{L}\p{M}\p{N}])`;
+const NOT_IN_WORD_AFTER = String.raw`(?![\p{L}\p{M}\p{N}])`;
+// A length in Leo's reply: "10-second", "an 8 sec", "das second ka", "10 सेकंड का", "1-minute long".
+// No bare "s": "your 80s disco video" is a decade, not a length.
+const REPLY_LENGTH = new RegExp(
+  String.raw`(?:${NOT_IN_WORD_BEFORE}(an?)\s+)?${NOT_IN_WORD_BEFORE}(?:\d{1,2}|${Object.keys(NUMBER_WORDS).join('|')})[\s-]*` +
+    String.raw`(?:secs?|seconds?|mins?|minutes?|सेकंड|सेकेंड|सेकण्ड|मिनट)` +
+    String.raw`(?:[\s-]+(?:long|ka|ki|ke|wala|wali|wale|vala|vali|vale|का|की|के|वाला|वाली|वाले|लंबा|लंबी))?${NOT_IN_WORD_AFTER}`,
+  'giu',
+);
+// A length still mentioned without a number ("a few seconds", "a minute-long clip"). Not "second"
+// alone: "your second video" is an order.
+const LENGTH_WORD = new RegExp(`${NOT_IN_WORD_BEFORE}(?:secs?|seconds|minutes?|सेकंड|सेकेंड|सेकण्ड|मिनट)${NOT_IN_WORD_AFTER}`, 'iu');
+
+/**
+ * The planner's reply without a length: "Here's your 10-second video!" became "Here's your video!".
+ * It is written before the clip exists, so it can't know the length: on 11 Dec 2026 (prod) it said
+ * "10-second" over a 4 second clip, right before the note saying 4. The length note says the length.
+ * A length still mentioned some other way gives the plain `fallback` reply instead.
+ */
+export function replyWithoutLength(reply: string, fallback: string): string {
+  let found = false;
+  let cut = reply.replace(REPLY_LENGTH, (match: string, article: string | undefined, offset: number, whole: string) => {
+    found = true;
+    if (!article) return ' ';
+    // "an 8-second video" → "a video", "a 10-second animated clip" → "an animated clip"
+    const next = whole.slice(offset + match.length).trimStart();
+    return ` ${article[0]}${/^[aeiou]/i.test(next) ? 'n' : ''} `;
+  });
+  if (!found) return LENGTH_WORD.test(reply) ? fallback : reply;
+  cut = cut
+    .replace(/\(\s*\)/g, '')
+    .replace(/\s{2,}/g, ' ')
+    .replace(/\s+([!.,?;:।])/g, '$1')
+    .replace(/,(?=[!.?;:।])/g, '')
+    .trim();
+  if (/^\p{Lu}/u.test(reply)) cut = cut.charAt(0).toUpperCase() + cut.slice(1);
+  return cut.length >= 3 && !LENGTH_WORD.test(cut) ? cut : fallback;
+}
+
 /** Length asked for in seconds ("10 second", "8 sec ka", "15s", "das second", "10 सेकंड"), if any. */
 export function guessVideoSeconds(text: string): number | undefined {
   const m = new RegExp(String.raw`\b(\d{1,2})\s*(?:-|\s)?${SECONDS_WORD}`, 'i').exec(text);
