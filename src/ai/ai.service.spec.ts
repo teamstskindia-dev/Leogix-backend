@@ -1,5 +1,5 @@
 import { BadRequestException, ForbiddenException, HttpException, NotFoundException } from '@nestjs/common';
-import { AiService, conversationContext, followUpSubject, newestPictures, recentContext, userTierOf, withEarlierContext, withPictureNote } from './ai.service.js';
+import { AiService, conversationContext, followUpSubject, isLeoPicture, newestPictures, recentContext, userTierOf, withEarlierContext, withPictureNote } from './ai.service.js';
 
 // GIFs are made from the clip with ffmpeg; the tests decide what the conversion returns
 const gifMock = vi.hoisted(() => ({ videoToGif: vi.fn(async () => Buffer.from('GIF89a')) }));
@@ -301,7 +301,7 @@ describe('AiService.prepareChat', () => {
 
 describe('AiService greetings ("hi", "kese ho")', () => {
   const memories = [
-    { id: 'm1', content: "User's name is Prem.", createdAt: new Date() },
+    { id: 'm1', content: "User's name is Asha.", createdAt: new Date() },
     { id: 'm2', content: 'Is a software engineer working on a React dashboard.', createdAt: new Date() },
   ];
   const chat = (last: string) => ({
@@ -321,7 +321,7 @@ describe('AiService greetings ("hi", "kese ho")', () => {
     expect(prepared.messages.map((m) => m.role)).toEqual(['system', 'user']);
     const system = systemOf(prepared);
     expect(system.startsWith(GREETING_SYSTEM_PROMPT)).toBe(true);
-    expect(system).toContain("User's name is Prem.");
+    expect(system).toContain("User's name is Asha.");
     expect(noteOf(prepared)).toMatch(/^Current date and time for the user: [^\n]*$/);
     // Not sent for a greeting: the full prompt, other memories, the chat summary, earlier turns, search guides
     expect(system).not.toContain(SYSTEM_PROMPT.slice(0, 60));
@@ -705,7 +705,7 @@ describe('AiService image creation', () => {
     await collect(service.streamImage(prepared as any));
     // The planner also sees the photo itself, so its prompt matches what is in it
     // (no earlier message: nothing for a short follow-up to continue)
-    expect(images.plan).toHaveBeenCalledWith('remove the background', 1, expect.any(String), 'free', undefined, '', ['data:image/jpeg;base64,AAA'], undefined);
+    expect(images.plan).toHaveBeenCalledWith('remove the background', 1, expect.any(String), 'free', undefined, '', ['data:image/jpeg;base64,AAA'], undefined, false);
     expect(images.generate.mock.calls[0][2]).toEqual(['data:image/jpeg;base64,AAA']);
   });
 
@@ -718,48 +718,72 @@ describe('AiService image creation', () => {
     expect((prepared as any).image.references).toEqual(['data:image/png;base64,BBB']);
   });
 
-  // The chat from the bug report (15 Dec 2026): a photo of a circuit, Leo explains the fix in text,
-  // then "give edit image" drew an unrelated photo, as only Leo's own pictures were looked at
-  const FIX = `The buzzer is not wired into the circuit. ${'Its legs are in the wrong columns. '.repeat(15)}The fix: move the buzzer + leg to column 21 and the - leg to column 26.`;
-  const circuitChat = (last: string) => ({
+  // A photo asking for a fix, Leo explains the fix in text, then "give edit image" drew an unrelated
+  // picture, as only Leo's own pictures were looked at (15 Dec 2026)
+  const FIX = `The layout needs one change. ${'The parts are in the wrong places. '.repeat(15)}The fix: move the lamp to the left table and turn the chair to face the window.`;
+  const fixChat = (last: string) => ({
     conversationId: CONV_ID,
     messages: [
-      { role: 'user' as const, content: 'correct the buzzer connection' },
+      { role: 'user' as const, content: 'correct this' },
       { role: 'assistant' as const, content: FIX },
       { role: 'user' as const, content: last },
     ],
   });
-  const CIRCUIT = { id: 'circuit', kind: 'image', mimeType: 'image/jpeg', userId: OWNER.id, extractedText: null, createdAt: new Date('2026-12-15T07:52:00Z') };
+  const PHOTO = { id: 'photo', kind: 'image', mimeType: 'image/jpeg', userId: OWNER.id, extractedText: null, createdAt: new Date('2026-12-15T07:52:00Z') };
 
   it('"give edit image" after the user\'s photo and Leo\'s explanation changes that photo, with the whole fix', async () => {
     const { service, attachments, images } = makeService();
-    attachments.latestUserImages.mockResolvedValue([CIRCUIT]);
-    attachments.imageDataUrls.mockResolvedValue(['data:image/jpeg;base64,CIRCUIT']);
+    attachments.latestUserImages.mockResolvedValue([PHOTO]);
+    attachments.imageDataUrls.mockResolvedValue(['data:image/jpeg;base64,PHOTO']);
     images.intent.mockResolvedValue('edit');
-    const prepared: any = await service.prepare(circuitChat('give edit image.'), OWNER as any);
+    const prepared: any = await service.prepare(fixChat('give edit image.'), OWNER as any);
     // The intent check is told there is a picture, so "edit" isn't turned into a new picture
     expect(images.intent.mock.calls[0][2]).toBe(true);
-    expect(attachments.imageDataUrls).toHaveBeenCalledWith([CIRCUIT]);
-    expect(prepared.image.references).toEqual(['data:image/jpeg;base64,CIRCUIT']);
+    expect(attachments.imageDataUrls).toHaveBeenCalledWith([PHOTO]);
+    expect(prepared.image.references).toEqual(['data:image/jpeg;base64,PHOTO']);
     // The fix is past Leo's first 400 characters, and still reaches the planner
-    expect(prepared.image.context).toContain('column 21 and the - leg to column 26');
+    expect(prepared.image.context).toContain('turn the chair to face the window');
   });
 
   it('the same without the intent model: the word rules also change the user\'s photo', async () => {
     const { service, attachments } = makeService();
-    attachments.latestUserImages.mockResolvedValue([CIRCUIT]);
-    attachments.imageDataUrls.mockResolvedValue(['data:image/jpeg;base64,CIRCUIT']);
-    const prepared: any = await service.prepare(circuitChat('give edit image.'), OWNER as any);
-    expect(prepared.image.references).toEqual(['data:image/jpeg;base64,CIRCUIT']);
+    attachments.latestUserImages.mockResolvedValue([PHOTO]);
+    attachments.imageDataUrls.mockResolvedValue(['data:image/jpeg;base64,PHOTO']);
+    const prepared: any = await service.prepare(fixChat('give edit image.'), OWNER as any);
+    expect(prepared.image.references).toEqual(['data:image/jpeg;base64,PHOTO']);
   });
 
   it('after a screenshot, a follow-up not about a picture ("change it to Python") ignores the upload', async () => {
     const { service, attachments, images } = makeService();
-    attachments.latestUserImages.mockResolvedValue([CIRCUIT]);
+    attachments.latestUserImages.mockResolvedValue([PHOTO]);
     images.intent.mockResolvedValue('none');
-    const prepared = await service.prepare(circuitChat('change it to Python'), OWNER as any);
+    const prepared = await service.prepare(fixChat('change it to Python'), OWNER as any);
     expect('image' in prepared).toBe(false);
     expect(images.intent).not.toHaveBeenCalled();
+  });
+
+  // Then a fix to Leo's edit ("keep only one lamp and give edit image again") changes Leo's edit:
+  // the planner is told so, and writes only that change (15 Dec 2026)
+  it('a fix to Leo\'s own edited picture changes that picture and tells the planner it is Leo\'s', async () => {
+    const { service, attachments, images } = makeService();
+    const EDITED = { id: 'edit-1', kind: 'image', mimeType: 'image/png', userId: OWNER.id, storagePath: `${OWNER.id}/generated/edit-1.png`, extractedText: 'Move the lamp to the left table.', createdAt: new Date('2026-12-15T08:42:17Z') };
+    attachments.latestUserImages.mockResolvedValue([{ ...PHOTO, storagePath: `${OWNER.id}/photo.jpg` }]);
+    attachments.latestGeneratedImages.mockResolvedValue([EDITED]);
+    attachments.imageDataUrls.mockResolvedValue(['data:image/png;base64,EDITED']);
+    images.intent.mockResolvedValue('edit');
+    const prepared: any = await service.prepare(fixChat('you have drawn 2 lamps, keep only one and give edit image again.'), OWNER as any);
+    expect(attachments.imageDataUrls).toHaveBeenCalledWith([EDITED]);
+    expect(prepared.image.leoPicture).toBe(true);
+    await collect(service.streamImage(prepared));
+    expect(images.plan.mock.calls[0][8]).toBe(true);
+  });
+
+  it('isLeoPicture: only pictures Leo saved for this user count', () => {
+    expect(isLeoPicture('u1', [{ storagePath: 'u1/generated/a.png' }])).toBe(true);
+    expect(isLeoPicture('u1', [{ storagePath: 'u1/a.jpg' }])).toBe(false);
+    expect(isLeoPicture('u1', [{ storagePath: 'u2/generated/a.png' }])).toBe(false);
+    expect(isLeoPicture('u1', [{ storagePath: 'u1/generated/a.png' }, { storagePath: 'u1/b.jpg' }])).toBe(false);
+    expect(isLeoPicture('u1', [])).toBe(false);
   });
 
   it('the user\'s newer upload wins over Leo\'s older picture, and Leo\'s newer picture over an older upload', async () => {

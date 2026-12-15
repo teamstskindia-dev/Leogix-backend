@@ -164,7 +164,7 @@ export function conversationContext(
     const text = m.content?.trim().replace(/\s+/g, ' ');
     if (!text) continue;
     // Leo's reply right before the request keeps more: "give edit image" after an explanation draws
-    // what it said, and the fix was past the first 400 characters (buzzer circuit, 15 Dec 2026).
+    // what it said, and the fix was past the first 400 characters (15 Dec 2026).
     // Its extra length doesn't take room from older messages.
     const latest = i === 0 && m.role === 'assistant';
     const line = `${m.role === 'user' ? 'User' : 'Leo'}: ${text.slice(0, latest ? latestReply : perMessage)}`;
@@ -174,6 +174,11 @@ export function conversationContext(
     used += counted + 1;
   }
   return lines.join('\n');
+}
+
+/** Whether the pictures to change are all ones Leo made (saved under <userId>/generated/), not the user's uploads. */
+export function isLeoPicture(userId: string, pictures: { storagePath?: string | null }[]): boolean {
+  return pictures.length > 0 && pictures.every((p) => !!p.storagePath?.startsWith(`${userId}/generated/`));
 }
 
 /** The newer of two sets of pictures (Leo's latest, the user's latest upload); either may be empty. */
@@ -315,6 +320,8 @@ export interface PreparedImage {
     context?: string;
     // What a short follow-up continues, for matching the kind of picture
     subject?: string;
+    // The pictures to change are Leo's own earlier results: the planner writes only the new change
+    leoPicture?: boolean;
   };
   track: TrackContext;
   // What the user asked for (planned into the image prompt)
@@ -680,7 +687,7 @@ export class AiService implements BeforeApplicationShutdown {
 
     // Long-term memory (all chats): what Leo knows about this user, e.g. the name they want to be called
     if (user) {
-      // A greeting only needs what to call the user ("Hi Prem!"), not everything Leo remembers
+      // A greeting only needs what to call the user ("Hi Asha!"), not everything Leo remembers
       const remembered = this.userMemory.contextMessage(greeting ? nameMemories(memories) : memories);
       if (remembered) context.push(remembered);
       // "Call me buddy", "I'm a teacher", "forget that": update the memory in the background
@@ -1089,8 +1096,8 @@ export class AiService implements BeforeApplicationShutdown {
     // picture or a video: after a screenshot of code, "change it to Python" stays a text answer
     const uploads = loaded.uploads?.length && (mentionsPictures(text) || mentionsVideo(text)) ? loaded.uploads : [];
     // The picture a change / animation starts from: one attached now, else the newest in the chat,
-    // Leo's or the user's ("correct the buzzer connection" with a photo, then "give edit image":
-    // only Leo's pictures were looked at, so it drew a stranger in a café instead, 15 Dec 2026)
+    // Leo's or the user's (a photo asking for a fix, then "give edit image": only Leo's pictures
+    // were looked at, so an unrelated picture was drawn instead, 15 Dec 2026)
     const pictures = newestPictures(recent, uploads);
     // The quick intent check reads the last few turns; the planners read more of the chat
     const intentContext = withVideoNote(withPictureNote(recentContext(dto.messages ?? []), recent), recentVideo);
@@ -1281,6 +1288,7 @@ export class AiService implements BeforeApplicationShutdown {
         options: dto.imageOptions,
         context: withEarlierContext(request.context, undefined, request.memories),
         subject: request.subject,
+        leoPicture: isLeoPicture(user.id, toEdit),
       },
       track: { requestId, userId: user.id, conversationId: dto.conversationId, userTier },
       userText: promptText,
@@ -1339,6 +1347,7 @@ export class AiService implements BeforeApplicationShutdown {
       prepared.image.context,
       references,
       prepared.image.subject,
+      prepared.image.leoPicture,
     );
     const toTry = this.images.modelsToTry(plan, track.userTier);
     const usage = {

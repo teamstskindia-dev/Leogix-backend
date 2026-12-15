@@ -129,8 +129,8 @@ export class UserMemoryService {
       content:
         'What you remember about this user from earlier conversations. Follow these naturally in every reply, like a friend ' +
         '(e.g. the name they want to be called, their preferences); only list them if the user asks what you remember. ' +
-        // Every answer opened with "Hello Prem," (15 Dec 2026): extra words on every reply
-        'Use their name only now and then, never as an opening greeting ("Hello Prem,") unless they greeted you. ' +
+        // Every answer opened with "Hello <name>," (15 Dec 2026): extra words on every reply
+        'Use their name only now and then, never as an opening greeting ("Hello <name>,") unless they greeted you. ' +
         'Never say "stored", "saved", "record", "data" or "database":\n' +
         memories.map((m) => `- ${m.content}`).join('\n'),
     };

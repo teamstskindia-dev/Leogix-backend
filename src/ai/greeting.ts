@@ -41,7 +41,7 @@ export function isGreeting(text: string): boolean {
   return GREETING_MESSAGE.test(normalized);
 }
 
-/** For a greeting, only what Leo should call the user ("User's name is Prem.", "Wants to be called 'buddy'."). */
+/** For a greeting, only what Leo should call the user ("User's name is Asha.", "Wants to be called 'buddy'."). */
 export function nameMemories<T extends { content: string }>(memories: T[]): T[] {
   return memories.filter((m) => /\b(name|called)\b/i.test(m.content));
 }

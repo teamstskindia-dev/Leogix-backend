@@ -107,12 +107,14 @@ export function failedImageReply(userText: string): string {
   return "Sorry, the image couldn't be created this time. It wasn't counted against your daily limit; please try again in a little while.";
 }
 
+// One value or choice per thing: a range copied into the prompt ("X – Y") made the image model draw
+// the thing twice (15 Dec 2026)
 const PLANNER_GUIDE = `You plan a picture for an AI image generator. Read the user's request (English, Hindi or Hinglish) and reply with JSON only:
 {"style": "photo|text|illustration|logo", "aspect_ratio": "1:1|16:9|9:16|4:3|3:4", "model": "<id from the list>", "transparent": false, "prompt": "...", "reply": "...", "blocked": false}
 
 - style: DEFAULT to "photo" (photorealistic real-world photography) for all scenes, people, animals, places, and objects — even playful, surreal or unusual actions (e.g. an animal playing cricket or driving a car), unless the user explicitly asks for another style. "text" = the picture must show readable words (poster, YouTube thumbnail, quote, banner, card, invitation, infographic, menu); "illustration" = ONLY when the user asks for art, anime, cartoon, claymation, painting, watercolour, 3D, fantasy art, comic, sketch or drawing; "logo" = logo, icon, sticker, brand mark.
 - aspect_ratio: the shape the user asked for; otherwise 16:9 for YouTube thumbnails, banners, desktop wallpapers and landscapes; 9:16 for stories, reels and phone wallpapers; 3:4 for posters and flyers; else 1:1.
-- prompt: a detailed English prompt for the generator, 40 to 120 words: subject, setting, composition, lighting, colours, mood, and the medium or camera. When style is "photo", make it look like a genuine real-life photograph (real textures, natural fur/skin/materials, real daylight/studio lighting, DSLR camera optics and depth of field — never cartoon, clay, 3D render or animation). Keep every detail the user gave. Words that must appear in the picture go in double quotes, copied exactly (keep their language). Don't add any text to the picture that the user didn't ask for.
+- prompt: a detailed English prompt for the generator, 40 to 120 words: subject, setting, composition, lighting, colours, mood, and the medium or camera. When style is "photo", make it look like a genuine real-life photograph (real textures, natural fur/skin/materials, real daylight/studio lighting, DSLR camera optics and depth of field — never cartoon, clay, 3D render or animation). Keep every detail the user gave. Words that must appear in the picture go in double quotes, copied exactly (keep their language). Don't add any text to the picture that the user didn't ask for. Each thing appears exactly as many times as asked: give it one value or one choice, never a range or alternatives ("a 2-litre bottle", not "a 1 – 2 litre bottle"; "a red car", not "a red or blue car"), or both get drawn.
 - reply: one short friendly sentence to the user, in the same language and script they wrote in (Hinglish stays Hinglish in Latin letters), naming what THIS picture shows (for a request for a red panda painting: "Here's your watercolour red panda!"; in Hinglish: "Ye rahi aapki red panda painting!"). Never name anything that isn't in this picture. No questions, no description of how it was made.
 - If you keep a request tasteful instead of how it was asked (e.g. "hot clothes" or "sexy" become stylish, non-revealing clothes), say so honestly in the reply in a few words, in the user's language: "Ye rahi aapki photo, kapde stylish rakhe hain, revealing nahi." / "Here's your portrait, styled in elegant (not revealing) clothes." Never pretend it is exactly what was asked.
 - blocked: true only for sexual content or nudity, anything sexual involving someone who may be a minor, realistic pictures meant to deceive about a real person, graphic gore, or hate symbols. Then "prompt" is "" and "reply" politely says you can't create that, in the user's language.
@@ -158,9 +160,21 @@ const OPTIONS_NOTE = (o: ImageOptions) =>
 const EDIT_NOTE = (n: number) =>
   `\n\nThe user attached ${n} picture(s) to change. Write "prompt" as an instruction for the change only (for example "Remove the background and replace it with a clean white studio background; keep the person, pose and lighting exactly the same."). Use "style": "photo".` +
   ' When the pictures are shown to you, look at them carefully and name what must stay (objects, text, colours, layout). If a picture is a floor plan, drawing or sketch, the result must follow it exactly: the same room shape, walls, doors, windows, furniture positions and labelled dimensions, turned into a realistic design.' +
-  // "correct the buzzer connection" + a photo, Leo explains the fix, then "give edit image" (15 Dec 2026)
+  // The user asks for a fix with a photo, Leo explains it in text, then "give edit image" (15 Dec 2026)
   ' When the user asks for an edited picture of something Leo just explained in the conversation (a fix, a correction, a rewiring, a suggested change), the change is exactly what Leo\'s latest reply says: write it as concrete edits to this picture (what moves where, what is added, removed or reconnected) and keep everything else as it is. Never write a generic retouch (lighting, colour correction) instead.' +
-  ' Keep the picture\'s medium and look: a diagram, circuit simulator, screenshot, chart, drawing or render stays exactly that (same flat style, colours, labels and layout), never turned into a photograph or "realistic" unless the user asks for it; the photo rules above are for photographs only.';
+  ' Keep the picture\'s medium and look: a diagram, screenshot, chart, drawing or render stays exactly that (same flat style, colours, labels and layout), never turned into a photograph or "realistic" unless the user asks for it; the photo rules above are for photographs only.';
+
+// The picture to change is Leo's own earlier result (any kind of picture): its earlier changes are
+// already in it. Prompts that repeated every earlier change or described the whole picture again
+// buried the one new change and the same picture came back; the change alone worked (15 Dec 2026)
+const OWN_PICTURE_NOTE =
+  '\n\nThe picture to change is one Leo made earlier in this chat: every change asked for before is already in it. Write "prompt" with ONLY the new change: what the user\'s LAST message asks for (or what Leo explained since that picture). ' +
+  'Start with that change in plain words and point at the exact thing by where it is in the picture and what it looks like (for example "Make the man on the left look about ten years older: fine lines around the eyes, a little grey at the temples", ' +
+  '"Change the headline at the top to read Diwali Sale, same font, colour and position", "Remove the second of the two lamps on the right-hand table, so exactly one remains"), ' +
+  'then one sentence: "Change nothing else; keep everything else exactly as it is." Never repeat earlier changes or describe the whole picture again: a long description buries the one change and the picture comes back unchanged.';
+// Also next to the request: with the system note alone, 1 replay in 2 still repeated every correction
+const OWN_PICTURE_HINT =
+  '\n\n(The attached picture is Leo\'s earlier result: the earlier changes are already in it. Write "prompt" as only the change asked for here, pointing at the exact part, then "Change nothing else.")';
 
 // The conversation, plus what Leo's latest picture shows: "another one", "same but at night" and
 // "iska gif bana do" keep the same subject instead of inventing a new one
@@ -196,7 +210,7 @@ export type ImageIntent = 'create' | 'edit' | 'video' | 'animate' | 'gif' | 'ani
 
 const HINGLISH = /\b(?:banao|bana do|banade|bana de|bnao|bna de|mujhe|mera|meri|ek|ki|ka|ke|hai|karo|chahiye|chiye|aur|wala|wali|iski|iska|isko|isme|yeh|yee|bhai|nahi|nhi|mein)\b/i;
 const defaultReply = (text: string) => (/[ऀ-ॿ]/.test(text) ? 'यह रही आपकी इमेज!' : HINGLISH.test(text) ? 'Ye rahi aapki image!' : "Here's your image!");
-// The language of "reply", fixed from the user's message: after "Hello Prem" in the chat, an English
+// The language of "reply", fixed from the user's message: after a greeting by name in the chat, an English
 // "give edit image." got a Hinglish reply, which was then dropped for "Here's your image!" (15 Dec 2026)
 const replyLanguage = (text: string) => (/[ऀ-ॿ]/.test(text) ? 'Hindi (Devanagari script)' : HINGLISH.test(text) ? 'Hinglish (Hindi in Latin letters)' : 'English');
 const REPLY_LANGUAGE_NOTE = (text: string) =>
@@ -285,6 +299,8 @@ export class ImageGenerationService {
     referenceUrls: string[] = [],
     // What a short follow-up continues (Leo's latest picture or the request before), for matching
     followUpOf?: string,
+    // The pictures to change are Leo's own earlier results (a follow-up fix), not the user's
+    leoPicture = false,
   ): Promise<ImagePlan> {
     const editing = references > 0;
     const allowIllustration = !!options.style || wantsIllustration(text);
@@ -332,6 +348,7 @@ export class ImageGenerationService {
     const backup =
       process.env.IMAGE_PLANNER_FALLBACK_MODEL || (primary === this.routingConfig.classifier.llmModel ? 'anthropic/claude-haiku-5.5' : this.routingConfig.classifier.llmModel);
     try {
+      const request = withReplyLanguage(text) + (references && leoPicture ? OWN_PICTURE_HINT : '');
       const askPlanner = async (withPictures: boolean, model: string) => {
         const res = await this.client.complete({
         requestId: `${requestId}:image-plan`,
@@ -359,6 +376,7 @@ export class ImageGenerationService {
                   )
                 : modelList(choices, editing ? Infinity : generalBudget)) +
               (references ? EDIT_NOTE(references) : '') +
+              (references && leoPicture ? OWN_PICTURE_NOTE : '') +
               (options.style || options.aspectRatio ? OPTIONS_NOTE(options) : '') +
               (context ? CONTEXT_NOTE(context) : '') +
               REPLY_LANGUAGE_NOTE(text),
@@ -367,8 +385,8 @@ export class ImageGenerationService {
             role: 'user',
             content:
               withPictures && shown.length
-                ? [{ type: 'text', text: withReplyLanguage(text) }, ...shown.map((url) => ({ type: 'image_url' as const, image_url: { url } }))]
-                : withReplyLanguage(text),
+                ? [{ type: 'text', text: request }, ...shown.map((url) => ({ type: 'image_url' as const, image_url: { url } }))]
+                : request,
           },
         ],
         });
