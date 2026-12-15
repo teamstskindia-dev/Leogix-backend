@@ -365,15 +365,15 @@ describe('LlmGatewayService thinking + stall handling', () => {
   });
 });
 
-describe('Thinking only for complex requests', () => {
+describe('No thinking for small talk', () => {
   async function* thinkingThenAnswer() {
     yield { type: 'reasoning' as const, content: 'hmm' };
     yield { type: 'delta' as const, content: 'Hello!' };
     yield { type: 'done' as const, finishReason: 'stop', servedModel: 'x', usage: {} };
   }
 
-  it('hides thinking for a simple question and asks the model not to think', async () => {
-    const { gateway, decision, messages, client } = await setup('What is JavaScript?');
+  it('hides thinking for a greeting and asks the model not to think', async () => {
+    const { gateway, decision, messages, client } = await setup('hi');
     expect(decision.showThinking).toBe(false);
     expect(decision.reasoningEffort).toBe('none');
     client.stream.mockReturnValueOnce(thinkingThenAnswer());
@@ -382,7 +382,7 @@ describe('Thinking only for complex requests', () => {
   });
 
   it('sends the lowest effort to models whose thinking cannot be disabled', async () => {
-    const { gateway, decision, messages, client } = await setup('What is JavaScript?');
+    const { gateway, decision, messages, client } = await setup('hi');
     client.stream.mockReturnValueOnce(thinkingThenAnswer());
     await collect(gateway.stream(decision, messages));
     const sent = client.stream.mock.calls[0][0];

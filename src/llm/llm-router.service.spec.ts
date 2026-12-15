@@ -86,10 +86,10 @@ describe('Layer 3: VersionSelectorService', () => {
   it('estimates cost from tokens and price, padding reasoning output and non-live prices', () => {
     const { versions, registry, config } = makeRoutingStack();
     const model = registry.getModel('openai/gpt-oss-120b')!;
-    // Medium complexity + reasoning => 'medium' thinking effort for a reasoning model
+    // Anything but small talk => 'high' thinking effort for a reasoning model
     const c = baseClassification({ complexity: 'medium', reasoningRequired: true, estimatedInputTokens: 1000, estimatedOutputTokens: 1000 });
     const est = versions.estimate(model, c);
-    const out = Math.round(1000 * config.reasoningOverhead.medium);
+    const out = Math.round(1000 * config.reasoningOverhead.high);
     const expected =
       ((1000 * model.fallbackPricing.inputPerMTok + out * model.fallbackPricing.outputPerMTok) / 1e6) *
       config.stalePricingSafetyFactor;
@@ -305,15 +305,18 @@ describe('Circuit breaker for rate-limited models', () => {
   });
 });
 
-describe('Thinking effort by request difficulty', () => {
-  it('answers simple questions directly and thinks on hard ones', async () => {
+describe('Thinking effort', () => {
+  it('thinks hard on every question, simple or hard, and not on small talk', async () => {
     const stack = makeRoutingStack();
+    const greeting = await route(stack, 'hi', 'pro');
     const simple = await route(stack, 'What is JavaScript?', 'pro');
     const hard = await route(stack, RACE_PROMPT, 'pro');
-    expect(simple.reasoningEffort).toBe('none');
-    expect(simple.showThinking).toBe(false);
-    expect(hard.reasoningEffort).not.toBe('none');
-    expect(hard.showThinking).toBe(true);
+    expect(greeting.reasoningEffort).toBe('none');
+    expect(greeting.showThinking).toBe(false);
+    for (const d of [simple, hard]) {
+      expect(d.reasoningEffort).toBe('high');
+      expect(d.showThinking).toBe(true);
+    }
   });
 });
 
