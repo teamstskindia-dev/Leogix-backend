@@ -158,10 +158,10 @@ describe('ImageGenerationService', () => {
   it('a planner answer in prose is not a plan: asked again (words only, then the backup model) before the word rules', async () => {
     const { service, client } = make();
     const prose = { content: "I can't generate or edit images in this chat. Here are the exact changes to make…", finishReason: 'stop', servedModel: 'x', usage: {} };
-    const plan = { content: JSON.stringify({ style: 'photo', prompt: 'Move the buzzer legs to columns 21 and 26', reply: 'Here is your corrected circuit!' }), finishReason: 'stop', servedModel: 'x', usage: {} };
+    const plan = { content: JSON.stringify({ style: 'photo', prompt: 'Move the lamp to the left table', reply: 'Here is your edited picture!' }), finishReason: 'stop', servedModel: 'x', usage: {} };
     client.complete.mockResolvedValueOnce(prose).mockResolvedValueOnce(plan);
     const result = await service.plan('give edit image.', 1, 'r', 'pro', {}, 'Leo: The fix: …', ['data:image/jpeg;base64,AAA']);
-    expect(result).toMatchObject({ method: 'llm', prompt: 'Move the buzzer legs to columns 21 and 26', reply: 'Here is your corrected circuit!' });
+    expect(result).toMatchObject({ method: 'llm', prompt: 'Move the lamp to the left table', reply: 'Here is your edited picture!' });
     // First with the picture, then from the words alone
     expect(client.complete.mock.calls.map((c: any) => Array.isArray(c[0].messages[1].content))).toEqual([true, false]);
     // Prose every time: the backup model is asked too, then the word rules
@@ -173,7 +173,7 @@ describe('ImageGenerationService', () => {
 
   it('tells the planner the language of the reply from the last message, not from the chat before', async () => {
     const { service, client } = make(JSON.stringify({ style: 'photo', prompt: 'p', reply: 'r' }));
-    await service.plan('give edit image.', 0, 'r', 'pro', {}, 'Leo: Hello Prem, …');
+    await service.plan('give edit image.', 0, 'r', 'pro', {}, 'Leo: Hello Asha, …');
     await service.plan('ek logo bana do', 0, 'r', 'pro');
     await service.plan('एक बिल्ली की तस्वीर बनाओ', 0, 'r', 'pro');
     const systems = client.complete.mock.calls.map((c: any) => c[0].messages[0].content as string);
@@ -280,6 +280,30 @@ describe('ImageGenerationService', () => {
     expect(body).toMatchObject({ model: 'bytedance-seed/seedream-5-0-flash', prompt: 'a cat', aspect_ratio: '9:16', resolution: '1K' });
     expect(image).toMatchObject({ mediaType: 'image/jpeg', costUsd: 0.018, fallbackCount: 0 });
     expect(image.data.toString()).toBe('img');
+  });
+
+  // A follow-up fix to Leo's picture: a prompt repeating every earlier change brought back the same picture
+  it('a change to Leo\'s own picture asks the planner for only the new change; the user\'s photo does not', async () => {
+    const reply = JSON.stringify({ style: 'photo', aspect_ratio: '16:9', model: 'openai/gpt-image-2.6-sunburst', prompt: 'p', reply: 'r', blocked: false });
+    const own = make(reply);
+    await own.service.plan('keep only one lamp and give edit image again', 1, 'r', 'pro', {}, undefined, ['data:image/png;base64,AAA'], undefined, true);
+    const ownSystem = (own.client.complete.mock.calls[0] as any)[0].messages[0].content as string;
+    expect(ownSystem).toContain('Write "prompt" with ONLY the new change');
+    expect(ownSystem).toContain('Never repeat earlier changes');
+
+    const users = make(reply);
+    await users.service.plan('give edit image', 1, 'r', 'pro', {}, undefined, ['data:image/png;base64,AAA']);
+    expect((users.client.complete.mock.calls[0] as any)[0].messages[0].content).not.toContain('ONLY the new change');
+    // Not for a new picture either, even if the flag is set
+    const fresh = make(reply);
+    await fresh.service.plan('a diagram of a room', 0, 'r', 'pro', {}, undefined, [], undefined, true);
+    expect((fresh.client.complete.mock.calls[0] as any)[0].messages[0].content).not.toContain('ONLY the new change');
+  });
+
+  it('tells the planner each thing gets one value or choice, never a range or alternatives', async () => {
+    const { service, client } = make(JSON.stringify({ style: 'photo', aspect_ratio: '1:1', model: 'openai/gpt-image-2.6-sunburst', prompt: 'p', reply: 'r', blocked: false }));
+    await service.plan('give edit image', 1, 'r', 'pro', {}, 'Leo: 3. Put a lamp (40 – 60 W) on the left table.');
+    expect((client.complete.mock.calls[0] as any)[0].messages[0].content).toContain('give it one value or one choice, never a range or alternatives');
   });
 
   it('passes pictures to edit as references', async () => {

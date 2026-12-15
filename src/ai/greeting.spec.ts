@@ -26,11 +26,11 @@ describe('isGreeting', () => {
 describe('nameMemories', () => {
   it('keeps only what to call the user', () => {
     const memories = [
-      { content: "User's name is Prem." },
+      { content: "User's name is Asha." },
       { content: "Wants to be called 'buddy'." },
       { content: 'Is a software engineer with 3 years of experience.' },
       { content: 'Prefers short answers.' },
     ];
-    expect(nameMemories(memories).map((m) => m.content)).toEqual(["User's name is Prem.", "Wants to be called 'buddy'."]);
+    expect(nameMemories(memories).map((m) => m.content)).toEqual(["User's name is Asha.", "Wants to be called 'buddy'."]);
   });
 });

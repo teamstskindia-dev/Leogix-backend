@@ -192,7 +192,7 @@ describe('When the "Thinking" block is shown', () => {
     const decision = await stack.router.route({ requestId: 'r', messages: [userMsg('hello')], systemPromptTokens: SYSTEM_TOKENS, userTier: 'free', pinnedModelId: 'anthropic/claude-haiku-5.5' });
     expect(decision.reasoningEffort).toBe('none');
     stack.client.stream.mockImplementation(async function* () {
-      yield { type: 'delta', content: 'Hi Prem!' };
+      yield { type: 'delta', content: 'Hi Asha!' };
       yield { type: 'done', finishReason: 'stop', servedModel: 'x', usage: {} };
     });
     const gateway = new LlmGatewayService(stack.config, stack.client as any, stack.registry, stack.optimizer);

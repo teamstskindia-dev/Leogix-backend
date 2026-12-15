@@ -249,7 +249,7 @@ export class AttachmentsService {
 
   /**
    * The pictures the user attached to the newest of their last `lookback` messages that has any:
-   * "correct the buzzer connection" with a photo, then "give edit image" changes that photo.
+   * a photo asking for a fix, then "give edit image" changes that photo.
    */
   async latestUserImages(userId: string, conversationId: string, lookback = 1): Promise<Attachment[]> {
     const messages = await this.prisma.message.findMany({
