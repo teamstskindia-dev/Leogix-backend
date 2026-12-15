@@ -1,5 +1,5 @@
 import { BadRequestException, ForbiddenException, HttpException, NotFoundException } from '@nestjs/common';
-import { AiService, conversationContext, followUpSubject, recentContext, userTierOf, withEarlierContext, withPictureNote } from './ai.service.js';
+import { AiService, conversationContext, followUpSubject, newestPictures, recentContext, userTierOf, withEarlierContext, withPictureNote } from './ai.service.js';
 
 // GIFs are made from the clip with ffmpeg; the tests decide what the conversion returns
 const gifMock = vi.hoisted(() => ({ videoToGif: vi.fn(async () => Buffer.from('GIF89a')) }));
@@ -78,6 +78,7 @@ function makeService(prisma = makePrisma(), routeImpl?: () => Promise<any>) {
     buildModelInput: vi.fn(),
     linkToMessage: vi.fn().mockResolvedValue(undefined),
     latestGeneratedImages: vi.fn().mockResolvedValue([]),
+    latestUserImages: vi.fn().mockResolvedValue([]),
     latestGeneratedVideo: vi.fn().mockResolvedValue(undefined),
     generatedReplies: vi.fn().mockResolvedValue([]),
     imageDataUrls: vi.fn().mockResolvedValue([]),
@@ -715,6 +716,60 @@ describe('AiService image creation', () => {
     const prepared = await service.prepare(ask('make it darker'), OWNER as any);
     expect('image' in prepared).toBe(true);
     expect((prepared as any).image.references).toEqual(['data:image/png;base64,BBB']);
+  });
+
+  // The chat from the bug report (15 Dec 2026): a photo of a circuit, Leo explains the fix in text,
+  // then "give edit image" drew an unrelated photo, as only Leo's own pictures were looked at
+  const FIX = `The buzzer is not wired into the circuit. ${'Its legs are in the wrong columns. '.repeat(15)}The fix: move the buzzer + leg to column 21 and the - leg to column 26.`;
+  const circuitChat = (last: string) => ({
+    conversationId: CONV_ID,
+    messages: [
+      { role: 'user' as const, content: 'correct the buzzer connection' },
+      { role: 'assistant' as const, content: FIX },
+      { role: 'user' as const, content: last },
+    ],
+  });
+  const CIRCUIT = { id: 'circuit', kind: 'image', mimeType: 'image/jpeg', userId: OWNER.id, extractedText: null, createdAt: new Date('2026-12-15T07:52:00Z') };
+
+  it('"give edit image" after the user\'s photo and Leo\'s explanation changes that photo, with the whole fix', async () => {
+    const { service, attachments, images } = makeService();
+    attachments.latestUserImages.mockResolvedValue([CIRCUIT]);
+    attachments.imageDataUrls.mockResolvedValue(['data:image/jpeg;base64,CIRCUIT']);
+    images.intent.mockResolvedValue('edit');
+    const prepared: any = await service.prepare(circuitChat('give edit image.'), OWNER as any);
+    // The intent check is told there is a picture, so "edit" isn't turned into a new picture
+    expect(images.intent.mock.calls[0][2]).toBe(true);
+    expect(attachments.imageDataUrls).toHaveBeenCalledWith([CIRCUIT]);
+    expect(prepared.image.references).toEqual(['data:image/jpeg;base64,CIRCUIT']);
+    // The fix is past Leo's first 400 characters, and still reaches the planner
+    expect(prepared.image.context).toContain('column 21 and the - leg to column 26');
+  });
+
+  it('the same without the intent model: the word rules also change the user\'s photo', async () => {
+    const { service, attachments } = makeService();
+    attachments.latestUserImages.mockResolvedValue([CIRCUIT]);
+    attachments.imageDataUrls.mockResolvedValue(['data:image/jpeg;base64,CIRCUIT']);
+    const prepared: any = await service.prepare(circuitChat('give edit image.'), OWNER as any);
+    expect(prepared.image.references).toEqual(['data:image/jpeg;base64,CIRCUIT']);
+  });
+
+  it('after a screenshot, a follow-up not about a picture ("change it to Python") ignores the upload', async () => {
+    const { service, attachments, images } = makeService();
+    attachments.latestUserImages.mockResolvedValue([CIRCUIT]);
+    images.intent.mockResolvedValue('none');
+    const prepared = await service.prepare(circuitChat('change it to Python'), OWNER as any);
+    expect('image' in prepared).toBe(false);
+    expect(images.intent).not.toHaveBeenCalled();
+  });
+
+  it('the user\'s newer upload wins over Leo\'s older picture, and Leo\'s newer picture over an older upload', async () => {
+    const leo = [{ id: 'leo', createdAt: new Date('2026-12-15T08:00:00Z') }];
+    const before = [{ id: 'mine', createdAt: new Date('2026-12-15T07:00:00Z') }];
+    const after = [{ id: 'mine', createdAt: new Date('2026-12-15T09:00:00Z') }];
+    expect(newestPictures(leo, before)).toBe(leo);
+    expect(newestPictures(leo, after)).toBe(after);
+    expect(newestPictures([], after)).toBe(after);
+    expect(newestPictures(leo, [])).toBe(leo);
   });
 
   // The chat from the bug report: the rules don't know these words, the intent model does
@@ -1555,6 +1610,17 @@ describe('context for picture requests (follow-ups and earlier messages)', () =>
     expect(ctx.length).toBeLessThanOrEqual(3600);
     expect(ctx).toContain('User: 18 ');
     expect(ctx).not.toContain('User: 7 ');
+  });
+
+  it("keeps more of Leo's reply right before the request, without dropping older messages for it", () => {
+    const reply = `Leo answer ${'y'.repeat(1500)} THE FIX`;
+    const messages = [...chat(10), { role: 'assistant', content: reply }, { role: 'user', content: 'give edit image' }];
+    const ctx = conversationContext(messages);
+    expect(ctx).toContain('THE FIX');
+    expect(ctx).toContain('Chai Point');
+    // Only the latest one: an older long reply is still cut at 400 characters
+    const older = [{ role: 'assistant', content: reply }, { role: 'user', content: 'ok' }, { role: 'user', content: 'now' }];
+    expect(conversationContext(older)).not.toContain('THE FIX');
   });
 
   it('adds the chat summary and what the user told Leo before', () => {

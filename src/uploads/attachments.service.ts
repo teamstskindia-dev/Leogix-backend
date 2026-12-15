@@ -248,6 +248,24 @@ export class AttachmentsService {
   }
 
   /**
+   * The pictures the user attached to the newest of their last `lookback` messages that has any:
+   * "correct the buzzer connection" with a photo, then "give edit image" changes that photo.
+   */
+  async latestUserImages(userId: string, conversationId: string, lookback = 1): Promise<Attachment[]> {
+    const messages = await this.prisma.message.findMany({
+      where: { conversationId, role: 'user', conversation: { userId } },
+      orderBy: { createdAt: 'desc' },
+      take: lookback,
+      select: { attachments: true },
+    });
+    for (const message of messages) {
+      const images = message.attachments.filter((a) => a.kind === 'image' && a.mimeType !== 'image/gif' && a.userId === userId);
+      if (images.length) return images;
+    }
+    return [];
+  }
+
+  /**
    * Leo's replies in a chat that carried a picture, video or GIF it made, oldest first, with what
    * each one shows. The browser sends Leo's earlier replies as text only ("Ye raha aapka video!"),
    * so without this the text model thinks nothing was made and apologises for a "fake" reply.
