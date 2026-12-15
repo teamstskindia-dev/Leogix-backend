@@ -29,6 +29,8 @@ export class AppController {
   @ApiResponse({ status: 200, description: 'Node process is live and responsive' })
   @Get('live')
   getLive() {
-    return { status: 'ok', timestamp: new Date().toISOString() };
+    // The commit this image was built from (GIT_SHA, set by CI): the "Wait for production" job in
+    // GitHub Actions reads it to show when the server has pulled a new image
+    return { status: 'ok', timestamp: new Date().toISOString(), revision: (process.env.GIT_SHA || 'unknown').slice(0, 7) };
   }
 }
