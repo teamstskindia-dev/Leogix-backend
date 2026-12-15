@@ -148,6 +148,8 @@ export class ChatService {
             sources: true,
             createdAt: true,
             model: true,
+            // A GIF still being made is shown as a GIF, not a video
+            videoJob: { select: { gif: true } },
             attachments: { orderBy: { createdAt: 'asc' }, select: { id: true, name: true, kind: true, mimeType: true, size: true } },
           },
         },
@@ -168,9 +170,11 @@ export class ChatService {
     return {
       ...conversation,
       hasMore,
-      messages: page.map(({ model, ...m }) => ({
+      messages: page.map(({ model, videoJob, ...m }) => ({
         ...m,
-        ...(model === 'video' && !m.attachments.length && now - m.createdAt.getTime() < VIDEO_PENDING_MS ? { videoPending: true } : {}),
+        ...(model === 'video' && !m.attachments.length && now - m.createdAt.getTime() < VIDEO_PENDING_MS
+          ? { videoPending: true, ...(videoJob?.gif ? { videoGif: true } : {}) }
+          : {}),
         ...(ratings.has(m.id) ? { feedback: ratings.get(m.id) } : {}),
       })),
     };
