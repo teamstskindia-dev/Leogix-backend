@@ -196,6 +196,12 @@ const INTENT_GUIDE = `You decide what the user's LAST message asks Ask Leo to ma
 A video of a storyboard, script, plan or scene list ("is storyboard ki video banao") films the scenes it describes: "video", not "animate".
 A GIF is always "gif" or "animate_gif", never "create" or "edit": a still picture is not a GIF.`;
 
+// Whether a picture request first needs an answer worked out: "correct this and give image" went
+// straight to the image model, which only tidied the user's own mistakes (15 Dec 2026)
+const SOLVE_GUIDE = `You decide whether a request for a picture first needs Leo to work out an answer. Reply with JSON only: {"solve_first": true | false}
+- true: the picture must show the solution to a problem the user asks Leo to solve, fix, correct, complete or check: something with a right and a wrong answer that has to be worked out before it can be drawn. For example: correct the connections / mistakes in this picture and give the image, fix this diagram or layout and show it, solve this puzzle and show the solved one, draw the correct version, complete the missing parts, "sahi karke image do", "galti theek karke photo bana do". Also a new technical picture whose details must be right and have to be worked out first: the correct wiring or circuit for something, a labelled technical diagram, the steps of a procedure, a chart of real figures. In any language.
+- false: everything else: a picture described directly ("a cat on a sofa", "a poster that says Sale"), a change of look or content the user states themselves ("make it darker", "add a hat", "change the background", "make it realistic"), variations or another one, and drawing an answer Leo ALREADY gave in the conversation ("give edit image" right after Leo explained the fix: the answer is written, it only needs drawing).`;
+
 // What the user told Leo earlier (long-term memory), e.g. "discuss image ideas before creating"
 const PREFERENCES_NOTE = (memories: string[]) =>
   `\n\nWhat this user told Leo earlier (follow it):\n${memories.map((m) => `- ${m}`).join('\n')}\n` +
@@ -212,12 +218,14 @@ const HINGLISH = /\b(?:banao|bana do|banade|bana de|bnao|bna de|mujhe|mera|meri|
 const defaultReply = (text: string) => (/[ऀ-ॿ]/.test(text) ? 'यह रही आपकी इमेज!' : HINGLISH.test(text) ? 'Ye rahi aapki image!' : "Here's your image!");
 // The language of "reply", fixed from the user's message: after a greeting by name in the chat, an English
 // "give edit image." got a Hinglish reply, which was then dropped for "Here's your image!" (15 Dec 2026)
-const replyLanguage = (text: string) => (/[ऀ-ॿ]/.test(text) ? 'Hindi (Devanagari script)' : HINGLISH.test(text) ? 'Hinglish (Hindi in Latin letters)' : 'English');
+export const replyLanguage = (text: string) => (/[ऀ-ॿ]/.test(text) ? 'Hindi (Devanagari script)' : HINGLISH.test(text) ? 'Hinglish (Hindi in Latin letters)' : 'English');
 const REPLY_LANGUAGE_NOTE = (text: string) =>
   `\n\nThe user's LAST message is in ${replyLanguage(text)}: write "reply" in that language, whatever language the conversation used before.`;
 // Also next to the request itself: the system note alone was ignored 2 times in 3
 const withReplyLanguage = (text: string) => `${text.slice(0, 2000)}\n\n(Write "reply" in ${replyLanguage(text)}.)`;
 
+// The planner's thinking (high effort, up to ~8k tokens) plus its JSON answer
+const PLANNER_MAX_TOKENS = 10_000;
 // An image takes 5-90 seconds depending on the model
 const GENERATION_TIMEOUT_MS = 120_000;
 // The best model plus one backup
@@ -353,15 +361,13 @@ export class ImageGenerationService {
         const res = await this.client.complete({
         requestId: `${requestId}:image-plan`,
         model,
-        maxTokens: 600,
-        // Claude Haiku 5.5 thinks at "medium" effort unless told otherwise: the thinking used most of
-        // the 600 tokens, so the answer came back empty ("Unexpected end of JSON input": word rules)
-        // or cut and patched into valid JSON without its reply ("Here's your image!", or a reply cut
-        // mid-sentence). Seen on 25 of 29 image replies since 1 Dec 2026. Filling in this JSON needs no thinking.
-        reasoningEffort: 'none',
-        temperature: 0.3,
+        // Thinks carefully about what the picture must show (high effort). The thinking counts against
+        // max_tokens: with 600 it used them up and the JSON came back empty or cut (Dec 2026), so
+        // there is room for the thinking plus the answer
+        maxTokens: PLANNER_MAX_TOKENS,
+        reasoningEffort: 'high',
         jsonMode: true,
-        timeoutMs: withPictures ? 25_000 : 15_000,
+        timeoutMs: withPictures ? 90_000 : 60_000,
         messages: [
           {
             role: 'system',
@@ -447,6 +453,33 @@ export class ImageGenerationService {
    * text answer. `hasPicture`: Leo made a picture recently or the user attached one now.
    * Returns null when the model can't be asked (the word rules decide then).
    */
+  /**
+   * Whether this picture request first needs an answer worked out (correct, fix, solve, complete):
+   * Leo then answers in text with careful thinking and the picture is drawn from that answer.
+   * False when the model can't be asked (the picture is made directly, as before).
+   */
+  async solveFirst(text: string, context: string, requestId: string): Promise<boolean> {
+    if (!this.client.isConfigured()) return false;
+    try {
+      const res = await this.client.complete({
+        requestId: `${requestId}:solve-first`,
+        model: this.routingConfig.classifier.llmModel,
+        maxTokens: 30,
+        temperature: 0,
+        jsonMode: true,
+        timeoutMs: 6_000,
+        messages: [
+          { role: 'system', content: SOLVE_GUIDE },
+          { role: 'user', content: `${context ? `<conversation>\n${context}\n</conversation>\n\n` : ''}LAST message: ${text.slice(0, 1000)}` },
+        ],
+      });
+      return /"solve_first"\s*:\s*true/.test(res.content ?? '');
+    } catch (err) {
+      this.logger.warn(`[${requestId}] Solve-first check failed (${(err as Error).message}); making the picture directly`);
+      return false;
+    }
+  }
+
   async intent(text: string, context: string, hasPicture: boolean, requestId: string, hasVideo = false, memories: string[] = []): Promise<ImageIntent | null> {
     if (!this.client.isConfigured()) return null;
     try {

@@ -182,11 +182,13 @@ describe('ImageGenerationService', () => {
     expect(systems[2]).toContain('LAST message is in Hindi');
   });
 
-  it('asks the planner not to think, with or without a picture (thinking used up its tokens and cut the reply)', async () => {
+  it('the planner thinks hard, with room in max_tokens for the thinking plus its answer', async () => {
     const { service, client } = make(JSON.stringify({ style: 'photo', prompt: 'p', reply: 'r' }));
     await service.plan('a cat on a sofa', 0, 'r', 'free');
     await service.plan('remove the background', 1, 'r', 'free', {}, '', ['data:image/png;base64,AAA']);
-    expect(client.complete.mock.calls.map((c: any) => c[0].reasoningEffort)).toEqual(['none', 'none']);
+    expect(client.complete.mock.calls.map((c: any) => c[0].reasoningEffort)).toEqual(['high', 'high']);
+    // (600 tokens let the thinking use them all up: empty or cut answers)
+    for (const c of client.complete.mock.calls as any[]) expect(c[0].maxTokens).toBeGreaterThanOrEqual(8000);
   });
 
   it('uses the model the planner picked for the prompt, with the ranked backups after it', async () => {
@@ -304,6 +306,16 @@ describe('ImageGenerationService', () => {
     const { service, client } = make(JSON.stringify({ style: 'photo', aspect_ratio: '1:1', model: 'openai/gpt-image-2.6-sunburst', prompt: 'p', reply: 'r', blocked: false }));
     await service.plan('give edit image', 1, 'r', 'pro', {}, 'Leo: 3. Put a lamp (40 – 60 W) on the left table.');
     expect((client.complete.mock.calls[0] as any)[0].messages[0].content).toContain('give it one value or one choice, never a range or alternatives');
+  });
+
+  it('solveFirst: true only when the model says the picture needs an answer worked out; false when it can\'t be asked', async () => {
+    const yes = make('{"solve_first": true}');
+    expect(await yes.service.solveFirst('correct the connections and give image', '', 'r')).toBe(true);
+    expect((yes.client.complete.mock.calls[0] as any)[0].messages[0].content).toContain('right and a wrong answer');
+    expect(await make('{"solve_first": false}').service.solveFirst('make it darker', '', 'r')).toBe(false);
+    const broken = make('');
+    broken.client.complete.mockRejectedValue(new Error('timeout'));
+    expect(await broken.service.solveFirst('fix this and show', '', 'r')).toBe(false);
   });
 
   it('passes pictures to edit as references', async () => {

@@ -14,12 +14,9 @@ import type {
 export function reasoningEffortFor(c: PromptClassification): ReasoningEffort {
   // Greetings / small talk: thinking only adds seconds of delay and tokens
   if (c.taskType === 'casual') return 'none';
-  // Simple, non-reasoning questions: answer directly instead of thinking first (much faster)
-  if (c.complexity === 'low' && !c.reasoningRequired) return 'none';
-  // Harder requests get real thinking time, like Claude / ChatGPT
-  if (c.complexity === 'high') return 'high';
-  if (c.complexity === 'medium') return 'medium';
-  return 'low';
+  // Everything else thinks hard before answering: a question rated "low" can still need care (a
+  // wiring fix rated low got a quick, wrong answer, 15 Dec 2026). Correct answers over speed and cost.
+  return 'high';
 }
 
 /**

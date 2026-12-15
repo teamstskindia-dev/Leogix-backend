@@ -48,6 +48,7 @@ function makePrisma(existingOwner: string = OWNER.id, title = 'New Chat', summar
     },
     message: {
       create: vi.fn().mockResolvedValue({}),
+      update: vi.fn().mockResolvedValue({}),
     },
   };
 }
@@ -90,6 +91,7 @@ function makeService(prisma = makePrisma(), routeImpl?: () => Promise<any>) {
     generate: vi.fn().mockResolvedValue({ data: Buffer.from('x'), mediaType: 'image/png', model: { id: 'google/gemini-nano-banana-2.1', name: 'Nano Banana 2.1' }, costUsd: 0.039, latencyMs: 9000, fallbackCount: 0 }),
     modelsToTry: vi.fn().mockReturnValue([{ id: 'google/gemini-nano-banana-2.1', estCostUsd: 0.037 }]),
     intent: vi.fn().mockResolvedValue(null),
+    solveFirst: vi.fn().mockResolvedValue(false),
   };
   const videos = {
     isConfigured: () => true,
@@ -675,6 +677,144 @@ describe('AiService image creation', () => {
     // Saved under the id the page is told about (so it can be rated)
     expect((prepared as any).replyId).toEqual(expect.any(String));
     expect(prisma.message.create).toHaveBeenLastCalledWith({ data: expect.objectContaining({ id: (prepared as any).replyId }) });
+  });
+
+  // "correct this and give image" went straight to the image model, which only tidied the user's own
+  // mistakes: Leo now works out the answer first, then draws it in the same reply (15 Dec 2026)
+  describe('a picture of a solution: answer first, then the picture drawn from it', () => {
+    const PHOTO_ID = '0b6f6c1e-3c7a-4a52-9d0b-7a1c2e4f5a61';
+    const ANSWER = 'Move the lamp to the left table and turn the chair to face the window.';
+    async function run(opts: { note?: string; failImage?: boolean } = {}) {
+      const prisma = makePrisma(OWNER.id);
+      const made = makeService(prisma);
+      const { service, attachments, images, gateway } = made;
+      attachments.findOwned.mockResolvedValue(new Map([[PHOTO_ID, { id: PHOTO_ID, kind: 'image', name: 'room.jpg', storagePath: `${OWNER.id}/room.jpg` }]]));
+      attachments.imageDataUrls.mockResolvedValue(['data:image/jpeg;base64,ROOM']);
+      images.intent.mockResolvedValue('edit');
+      images.solveFirst.mockResolvedValue(true);
+      if (opts.note) {
+        (service as any).imageCheck = {
+          unavailable: () => undefined,
+          check: vi.fn().mockResolvedValue({ evaluated: true, passed: false, problems: [{ issue: 'chair still faces the wall', severity: 'critical' }], note: opts.note, latencyMs: 1 }),
+        };
+      }
+      if (opts.failImage) images.generate.mockRejectedValueOnce(new Error('provider down'));
+      gateway.stream.mockImplementation(async function* () {
+        yield { type: 'model', candidate: fakeDecision.selected };
+        yield { type: 'delta', content: ANSWER };
+        yield { type: 'done', result: { content: ANSWER, candidate: fakeDecision.selected, usage: {}, aborted: false } };
+      });
+      const prepared: any = await service.prepare(
+        { conversationId: CONV_ID, messages: [{ role: 'user', content: 'correct this layout and give image', attachmentIds: [PHOTO_ID] }] },
+        OWNER as any,
+      );
+      const events: any[] = [];
+      if (!('image' in prepared) && !('video' in prepared)) for await (const ev of service.streamChat(prepared)) events.push(ev);
+      const text = events.filter((e) => e.type === 'chunk').map((e) => e.content).join('');
+      return { ...made, prisma, prepared, events, text };
+    }
+
+    it('answers in text first (told the picture follows), then draws that answer from the user\'s photo, in the same reply', async () => {
+      const { prepared, events, text, images, attachments, prisma, quota } = await run();
+      expect('image' in prepared).toBe(false);
+      expect(JSON.stringify(prepared.messages)).toContain('the app itself makes the picture from it');
+      expect(text).toBe(ANSWER);
+      // The picture is planned from the user's photo, with the answer as Leo's latest reply
+      const [userText, refs, , , , context] = images.plan.mock.calls[0];
+      expect(userText).toBe('correct this layout and give image');
+      expect(refs).toBe(1);
+      expect(context).toContain(`Leo: ${ANSWER}`);
+      expect(events.find((e) => e.type === 'images').images[0].id).toBe('img-1');
+      // Saved: the answer, with the picture linked to it (no second message, no "Here's your image!")
+      expect(attachments.linkToMessage).toHaveBeenCalledWith(OWNER.id, ['img-1'], prepared.replyId);
+      expect(prisma.message.create).toHaveBeenLastCalledWith({ data: expect.objectContaining({ id: prepared.replyId, role: 'assistant', content: ANSWER }) });
+      expect(quota.reserveMedia).toHaveBeenCalledWith(expect.anything(), 'image');
+    });
+
+    it('a picture that is still wrong after its check adds that line under the answer', async () => {
+      const { text, prisma, prepared } = await run({ note: 'The chair still faces the wall.' });
+      expect(text).toBe(`${ANSWER}\n\nThe chair still faces the wall.`);
+      expect(prisma.message.update).toHaveBeenCalledWith({ where: { id: prepared.replyId }, data: { content: `${ANSWER}\n\nThe chair still faces the wall.` } });
+    });
+
+    it('a failed picture keeps the answer, says the picture failed and gives back the image allowance', async () => {
+      const { text, quota } = await run({ failImage: true });
+      expect(text.startsWith(`${ANSWER}\n\n`)).toBe(true);
+      expect(text.length).toBeGreaterThan(ANSWER.length + 10);
+      expect(quota.releaseMedia).toHaveBeenCalledWith('image:key');
+    });
+
+    it('without "solve first" the picture is made directly, as before', async () => {
+      const { service, images, attachments } = makeService();
+      attachments.findOwned.mockResolvedValue(new Map([[PHOTO_ID, { id: PHOTO_ID, kind: 'image', name: 'room.jpg' }]]));
+      images.intent.mockResolvedValue('edit');
+      const prepared = await service.prepare({ conversationId: CONV_ID, messages: [{ role: 'user', content: 'make it darker', attachmentIds: [PHOTO_ID] }] }, OWNER as any);
+      expect('image' in prepared).toBe(true);
+    });
+  });
+
+  describe('each picture is checked before it is shown', () => {
+    const FIRST = { data: Buffer.from('first'), mediaType: 'image/png', model: { id: 'm1', name: 'M1' }, costUsd: 0.04, latencyMs: 1, fallbackCount: 0 };
+    const SECOND = { ...FIRST, data: Buffer.from('second'), costUsd: 0.05 };
+    const ok = { evaluated: true, passed: true, problems: [], costUsd: 0.03, latencyMs: 1 };
+    const wrong = (note: string, fixPrompt = 'a cat with exactly one tail') => ({
+      evaluated: true,
+      passed: false,
+      problems: [{ issue: 'two tails', severity: 'critical' }],
+      fixPrompt,
+      note,
+      costUsd: 0.03,
+      latencyMs: 1,
+    });
+    async function run(...reports: any[]) {
+      const prisma = makePrisma(OWNER.id);
+      prisma.message.create.mockResolvedValue({ id: 'msg-1' });
+      const made = makeService(prisma);
+      const check = vi.fn();
+      for (const r of reports) check.mockResolvedValueOnce(r);
+      (made.service as any).imageCheck = { unavailable: () => undefined, check };
+      made.images.generate.mockResolvedValueOnce(FIRST).mockResolvedValueOnce(SECOND);
+      const prepared = await made.service.prepare(ask('create an image of a cat'), OWNER as any);
+      const events = await collect(made.service.streamImage(prepared as any));
+      return { ...made, check, events, reply: events.find((e) => e.type === 'chunk').content };
+    }
+
+    it('a right picture is shown as made, once checked', async () => {
+      const { images, check, events, reply, attachments, tracker } = await run(ok);
+      expect(check).toHaveBeenCalledTimes(1);
+      expect(check.mock.calls[0][0]).toBe(FIRST);
+      expect(check.mock.calls[0][1]).toMatchObject({ userText: 'create an image of a cat', prompt: 'a cat', originals: [] });
+      expect(images.generate).toHaveBeenCalledTimes(1);
+      expect(events.some((e) => e.label === 'Checking the picture…')).toBe(true);
+      expect(reply).toBe("Here's your image!");
+      expect(attachments.createGenerated.mock.calls[0][1]).toBe(FIRST.data);
+      // Picture plus check in the cost log
+      expect(tracker.recordImage.mock.calls[0][1].costUsd).toBeCloseTo(0.07, 6);
+      expect(tracker.recordImage.mock.calls[0][1].reason).toContain('check passed');
+    });
+
+    it('a wrong picture is made again from the corrected instruction; the fixed one is shown', async () => {
+      const { images, events, reply, attachments } = await run(wrong('Still two tails.'), ok);
+      expect(images.generate).toHaveBeenCalledTimes(2);
+      expect(images.generate.mock.calls[1][0]).toMatchObject({ prompt: 'a cat with exactly one tail' });
+      expect(events.some((e) => e.label === 'Fixing the picture…')).toBe(true);
+      expect(attachments.createGenerated.mock.calls[0][1]).toBe(SECOND.data);
+      // The corrected instruction is what the picture is saved with (follow-ups build on it)
+      expect(attachments.createGenerated.mock.calls[0][4]).toBe('a cat with exactly one tail');
+      expect(reply).toBe("Here's your image!");
+    });
+
+    it('still wrong after the retry: the reply says what is off instead of claiming it is done', async () => {
+      const { reply, tracker } = await run(wrong('The cat still has two tails.'), wrong('The cat still has two tails.'));
+      expect(reply).toBe('The cat still has two tails.');
+      expect(tracker.recordImage.mock.calls[0][1].reason).toContain('still failing: two tails');
+    });
+
+    it('an unchecked picture (the checker failed) is shown as made', async () => {
+      const { images, reply } = await run({ evaluated: false, skipped: 'check failed: timeout', passed: true, problems: [], latencyMs: 1 });
+      expect(images.generate).toHaveBeenCalledTimes(1);
+      expect(reply).toBe("Here's your image!");
+    });
   });
 
   it('the "Create image" mode creates a picture whatever the wording', async () => {
