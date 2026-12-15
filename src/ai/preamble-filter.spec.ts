@@ -11,13 +11,13 @@ function stream(text: string, size = 7) {
 describe('PreambleFilter', () => {
   it('drops a note the model wrote to itself before the answer', () => {
     const reply =
-      "The user writes in Hinglish, so I'll reply in Hinglish. The user's name in memory is Prem.\n\nHere's your Excel sheet with 5 students' marks:\n\n```xlsx\n# Marks\nName,Maths\nAarav,88\n```";
+      "The user writes in Hinglish, so I'll reply in Hinglish. The user's name in memory is Asha.\n\nHere's your Excel sheet with 5 students' marks:\n\n```xlsx\n# Marks\nName,Maths\nAarav,88\n```";
     expect(stream(reply)).toBe("Here's your Excel sheet with 5 students' marks:\n\n```xlsx\n# Marks\nName,Maths\nAarav,88\n```");
     expect(stripPreamble(reply)).toMatch(/^Here's your Excel sheet/);
   });
 
   it.each([
-    'Prem, yeh rahi aapki Excel sheet:\n\n```xlsx\n# Marks\n```',
+    'Asha, yeh rahi aapki Excel sheet:\n\n```xlsx\n# Marks\n```',
     "Here's the answer: 42.",
     'The user interface in React is built from components.\n\nEach component…',
     'Short',
