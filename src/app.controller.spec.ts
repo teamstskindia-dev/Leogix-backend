@@ -37,5 +37,18 @@ describe('AppController', () => {
     it('should report the process alive without touching the database', () => {
       expect(appController.getLive().status).toBe('ok');
     });
+
+    it('reports the commit the image was built from (short), or "unknown" outside CI images', () => {
+      const before = process.env.GIT_SHA;
+      try {
+        process.env.GIT_SHA = '214c614cfd52c3334a6244028d8cf1ba979856be';
+        expect(appController.getLive().revision).toBe('214c614');
+        delete process.env.GIT_SHA;
+        expect(appController.getLive().revision).toBe('unknown');
+      } finally {
+        if (before === undefined) delete process.env.GIT_SHA;
+        else process.env.GIT_SHA = before;
+      }
+    });
   });
 });

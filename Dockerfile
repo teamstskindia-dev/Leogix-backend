@@ -25,8 +25,11 @@ RUN npm run build
 
 # ---- runtime ----
 FROM base AS runtime
+# The commit this image is built from (CI passes it); /live reports it so a deploy can be followed
+ARG GIT_SHA=unknown
 ENV NODE_ENV=production \
-    PORT=8080
+    PORT=8080 \
+    GIT_SHA=${GIT_SHA}
 COPY --from=deps --chown=node:node /app/node_modules ./node_modules
 COPY --from=build --chown=node:node /app/dist ./dist
 # package.json carries "type": "module"; prisma files are used by `prisma migrate deploy`
