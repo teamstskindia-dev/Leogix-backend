@@ -118,7 +118,8 @@ const PLANNER_GUIDE = `You plan a picture for an AI image generator. Read the us
 - blocked: true only for sexual content or nudity, anything sexual involving someone who may be a minor, realistic pictures meant to deceive about a real person, graphic gore, or hate symbols. Then "prompt" is "" and "reply" politely says you can't create that, in the user's language.
 - model: the id of the image model below that will make the best picture for THIS request: match its "best for" to what the picture needs most (readable words → a text model; a real-looking photo or person → a photo model; art, anime, painting → an illustration model; a logo → a logo model; editing the user's photo → an editing model). Words to show in Hindi (Devanagari) or another non-Latin script → a qwen model when one is listed. A model marked "photos only" may be chosen only when "style" is "photo". When two fit equally, prefer the faster one.
 - Write "prompt" the way the chosen model's "prompt tip" says.
-- transparent: true only for a logo, icon or sticker the user wants on a transparent / no background, or a cut-out of a product.`;
+- transparent: true only for a logo, icon or sticker the user wants on a transparent / no background, or a cut-out of a product.
+- Always answer with the JSON object above and nothing else, even when you won't make the picture (then "blocked": true). You are not Leo: never answer or continue the conversation, never give instructions or steps, and never say you can't create or edit images (the app creates the picture from your JSON).`;
 
 // How each family of image models reads a prompt best, so the planner writes for the model it picked
 const PROMPT_TIPS: [prefix: string, tip: string][] = [
@@ -156,7 +157,10 @@ const OPTIONS_NOTE = (o: ImageOptions) =>
 
 const EDIT_NOTE = (n: number) =>
   `\n\nThe user attached ${n} picture(s) to change. Write "prompt" as an instruction for the change only (for example "Remove the background and replace it with a clean white studio background; keep the person, pose and lighting exactly the same."). Use "style": "photo".` +
-  ' When the pictures are shown to you, look at them carefully and name what must stay (objects, text, colours, layout). If a picture is a floor plan, drawing or sketch, the result must follow it exactly: the same room shape, walls, doors, windows, furniture positions and labelled dimensions, turned into a realistic design.';
+  ' When the pictures are shown to you, look at them carefully and name what must stay (objects, text, colours, layout). If a picture is a floor plan, drawing or sketch, the result must follow it exactly: the same room shape, walls, doors, windows, furniture positions and labelled dimensions, turned into a realistic design.' +
+  // "correct the buzzer connection" + a photo, Leo explains the fix, then "give edit image" (15 Dec 2026)
+  ' When the user asks for an edited picture of something Leo just explained in the conversation (a fix, a correction, a rewiring, a suggested change), the change is exactly what Leo\'s latest reply says: write it as concrete edits to this picture (what moves where, what is added, removed or reconnected) and keep everything else as it is. Never write a generic retouch (lighting, colour correction) instead.' +
+  ' Keep the picture\'s medium and look: a diagram, circuit simulator, screenshot, chart, drawing or render stays exactly that (same flat style, colours, labels and layout), never turned into a photograph or "realistic" unless the user asks for it; the photo rules above are for photographs only.';
 
 // The conversation, plus what Leo's latest picture shows: "another one", "same but at night" and
 // "iska gif bana do" keep the same subject instead of inventing a new one
@@ -192,6 +196,13 @@ export type ImageIntent = 'create' | 'edit' | 'video' | 'animate' | 'gif' | 'ani
 
 const HINGLISH = /\b(?:banao|bana do|banade|bana de|bnao|bna de|mujhe|mera|meri|ek|ki|ka|ke|hai|karo|chahiye|chiye|aur|wala|wali|iski|iska|isko|isme|yeh|yee|bhai|nahi|nhi|mein)\b/i;
 const defaultReply = (text: string) => (/[ऀ-ॿ]/.test(text) ? 'यह रही आपकी इमेज!' : HINGLISH.test(text) ? 'Ye rahi aapki image!' : "Here's your image!");
+// The language of "reply", fixed from the user's message: after "Hello Prem" in the chat, an English
+// "give edit image." got a Hinglish reply, which was then dropped for "Here's your image!" (15 Dec 2026)
+const replyLanguage = (text: string) => (/[ऀ-ॿ]/.test(text) ? 'Hindi (Devanagari script)' : HINGLISH.test(text) ? 'Hinglish (Hindi in Latin letters)' : 'English');
+const REPLY_LANGUAGE_NOTE = (text: string) =>
+  `\n\nThe user's LAST message is in ${replyLanguage(text)}: write "reply" in that language, whatever language the conversation used before.`;
+// Also next to the request itself: the system note alone was ignored 2 times in 3
+const withReplyLanguage = (text: string) => `${text.slice(0, 2000)}\n\n(Write "reply" in ${replyLanguage(text)}.)`;
 
 // An image takes 5-90 seconds depending on the model
 const GENERATION_TIMEOUT_MS = 120_000;
@@ -315,12 +326,22 @@ export class ImageGenerationService {
     const offerBudget = imageBudgetUsd(tier, process.env, editing ? 'edit' : (options.style ?? 'photo'));
     const choices = affordableImageModels(tier, editing, offerBudget);
     const shown = referenceUrls.slice(0, 2);
+    const primary = mediaPlannerModel(this.routingConfig);
+    // A second, different model when the first gives no usable plan (an answer in prose, an outage):
+    // without a plan the bare request ("give edit image.") goes to the image model (as for videos)
+    const backup =
+      process.env.IMAGE_PLANNER_FALLBACK_MODEL || (primary === this.routingConfig.classifier.llmModel ? 'anthropic/claude-haiku-5.5' : this.routingConfig.classifier.llmModel);
     try {
-      const askPlanner = (withPictures: boolean) =>
-        this.client.complete({
+      const askPlanner = async (withPictures: boolean, model: string) => {
+        const res = await this.client.complete({
         requestId: `${requestId}:image-plan`,
-        model: mediaPlannerModel(this.routingConfig),
+        model,
         maxTokens: 600,
+        // Claude Haiku 5.5 thinks at "medium" effort unless told otherwise: the thinking used most of
+        // the 600 tokens, so the answer came back empty ("Unexpected end of JSON input": word rules)
+        // or cut and patched into valid JSON without its reply ("Here's your image!", or a reply cut
+        // mid-sentence). Seen on 25 of 29 image replies since 1 Dec 2026. Filling in this JSON needs no thinking.
+        reasoningEffort: 'none',
         temperature: 0.3,
         jsonMode: true,
         timeoutMs: withPictures ? 25_000 : 15_000,
@@ -339,25 +360,45 @@ export class ImageGenerationService {
                 : modelList(choices, editing ? Infinity : generalBudget)) +
               (references ? EDIT_NOTE(references) : '') +
               (options.style || options.aspectRatio ? OPTIONS_NOTE(options) : '') +
-              (context ? CONTEXT_NOTE(context) : ''),
+              (context ? CONTEXT_NOTE(context) : '') +
+              REPLY_LANGUAGE_NOTE(text),
           },
           {
             role: 'user',
             content:
               withPictures && shown.length
-                ? [{ type: 'text', text: text.slice(0, 2000) }, ...shown.map((url) => ({ type: 'image_url' as const, image_url: { url } }))]
-                : text.slice(0, 2000),
+                ? [{ type: 'text', text: withReplyLanguage(text) }, ...shown.map((url) => ({ type: 'image_url' as const, image_url: { url } }))]
+                : withReplyLanguage(text),
           },
         ],
-      });
-      // Seeing the pictures is best; if that call fails, plan from the words alone
-      const res = shown.length
-        ? await askPlanner(true).catch((err: Error) => {
-            this.logger.warn(`[${requestId}] Image planner could not look at the picture (${err.message}); planning from the words`);
-            return askPlanner(false);
-          })
-        : await askPlanner(false);
-      const json = JSON.parse(res.content.slice(res.content.indexOf('{'), res.content.lastIndexOf('}') + 1));
+        });
+        const content = res.content ?? '';
+        try {
+          return JSON.parse(content.slice(content.indexOf('{'), content.lastIndexOf('}') + 1));
+        } catch {
+          // Keep what it said instead, so the log shows why. After Leo's long text answer it once
+          // played Leo and replied in prose ("I can't generate or edit images in this chat…", 15 Dec 2026)
+          throw new Error(`${model} did not answer with JSON (finish: ${res.finishReason ?? 'unknown'}): "${content.replace(/\s+/g, ' ').slice(0, 160)}"`);
+        }
+      };
+      // Seeing the pictures is best; then the words alone; then the backup model
+      const attempts: [boolean, string][] = [
+        ...(shown.length ? ([[true, primary]] as [boolean, string][]) : []),
+        [false, primary],
+        ...(backup && backup !== primary ? ([[shown.length > 0, backup]] as [boolean, string][]) : []),
+      ];
+      let json: any;
+      const reasons: string[] = [];
+      for (const [withPictures, model] of attempts) {
+        try {
+          json = await askPlanner(withPictures, model);
+          break;
+        } catch (err) {
+          reasons.push(`${model}${withPictures ? ' (with picture)' : ''}: ${(err as Error).message}`);
+          this.logger.warn(`[${requestId}] Image planner failed (${reasons.at(-1)})`);
+        }
+      }
+      if (!json) throw new Error(reasons.join(' | '));
       // A matched kind of picture fixes the style (its models were ranked within that budget)
       const plannerStyle = IMAGE_STYLES.find((s) => s === json.style && s !== 'edit');
       const normalizedPlannerStyle = plannerStyle === 'illustration' && !allowIllustration ? 'photo' : plannerStyle;
