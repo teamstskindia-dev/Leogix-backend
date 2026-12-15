@@ -151,18 +151,37 @@ export function recentContext(messages: { role: string; content: string }[], tur
  * recentContext (4 turns, for the quick intent check): a brand name or colours said ten messages
  * earlier still reach the planner. Older messages reach it through the chat's summary.
  */
-export function conversationContext(messages: { role: string; content: string }[], maxMessages = 12, perMessage = 400, totalChars = 3600): string {
+export function conversationContext(
+  messages: { role: string; content: string }[],
+  maxMessages = 12,
+  perMessage = 400,
+  totalChars = 3600,
+  latestReply = 2000,
+): string {
   const lines: string[] = [];
   let used = 0;
-  for (const m of messages.slice(0, -1).slice(-maxMessages).reverse()) {
+  for (const [i, m] of messages.slice(0, -1).slice(-maxMessages).reverse().entries()) {
     const text = m.content?.trim().replace(/\s+/g, ' ');
     if (!text) continue;
-    const line = `${m.role === 'user' ? 'User' : 'Leo'}: ${text.slice(0, perMessage)}`;
-    if (used + line.length > totalChars) break;
+    // Leo's reply right before the request keeps more: "give edit image" after an explanation draws
+    // what it said, and the fix was past the first 400 characters (buzzer circuit, 15 Dec 2026).
+    // Its extra length doesn't take room from older messages.
+    const latest = i === 0 && m.role === 'assistant';
+    const line = `${m.role === 'user' ? 'User' : 'Leo'}: ${text.slice(0, latest ? latestReply : perMessage)}`;
+    const counted = latest ? Math.min(line.length, perMessage + 5) : line.length;
+    if (used + counted > totalChars) break;
     lines.unshift(line);
-    used += line.length + 1;
+    used += counted + 1;
   }
   return lines.join('\n');
+}
+
+/** The newer of two sets of pictures (Leo's latest, the user's latest upload); either may be empty. */
+export function newestPictures<T extends { createdAt?: Date | string | null }>(leo: T[], user: T[]): T[] {
+  const time = (set: T[]) => Math.max(0, ...set.map((p) => (p.createdAt ? new Date(p.createdAt).getTime() : 0)));
+  if (!user.length) return leo;
+  if (!leo.length) return user;
+  return time(user) > time(leo) ? user : leo;
 }
 
 /**
@@ -1017,14 +1036,15 @@ export class AiService implements BeforeApplicationShutdown {
     // Each of these is a round trip to the database and none needs another, so they run at once
     // (one after another they added about a second before every answer)
     const inChat = !!user && !!dto.conversationId;
-    const [withMedia, recent, recentVideo, memories] = await Promise.all([
+    const [withMedia, recent, uploads, recentVideo, memories] = await Promise.all([
       this.withGeneratedMedia(dto, user),
       inChat ? this.attachments.latestGeneratedImages(user!.id, dto.conversationId!, RECENT_IMAGE_REPLIES) : Promise.resolve([]),
+      inChat ? this.attachments.latestUserImages(user!.id, dto.conversationId!, RECENT_IMAGE_REPLIES) : Promise.resolve([]),
       inChat ? this.attachments.latestGeneratedVideo(user!.id, dto.conversationId!, RECENT_IMAGE_REPLIES) : Promise.resolve(undefined),
       user ? this.userMemory.list(user.id).catch(() => undefined) : Promise.resolve(undefined),
     ]);
     dto = withMedia;
-    const media = await this.mediaRequest(dto, user, { recent, recentVideo, memories });
+    const media = await this.mediaRequest(dto, user, { recent, uploads, recentVideo, memories });
     if (media) {
       // Short follow-ups are matched with what they continue; the user's saved preferences reach the planner
       media.subject = followUpSubject(dto.messages ?? [], recent);
@@ -1056,7 +1076,7 @@ export class AiService implements BeforeApplicationShutdown {
   private async mediaRequest(
     dto: ChatRequestDto,
     user: AuthUser | undefined,
-    loaded: { recent: Attachment[]; recentVideo?: Attachment; memories?: MemoryItem[] },
+    loaded: { recent: Attachment[]; uploads?: Attachment[]; recentVideo?: Attachment; memories?: MemoryItem[] },
   ): Promise<ImageRequest | null> {
     const last = dto.messages?.at(-1) ?? (dto.prompt ? { role: 'user' as const, content: dto.prompt } : undefined);
     if (!last || last.role !== 'user') return null;
@@ -1065,11 +1085,17 @@ export class AiService implements BeforeApplicationShutdown {
     // Leo's pictures in its last few replies (to change, animate or turn into a GIF), and Leo's
     // video when it is the newest thing Leo made (a follow-up to it is about a video)
     const { recent, recentVideo } = loaded;
+    // A picture the user attached to an earlier message counts only when this one is about a
+    // picture or a video: after a screenshot of code, "change it to Python" stays a text answer
+    const uploads = loaded.uploads?.length && (mentionsPictures(text) || mentionsVideo(text)) ? loaded.uploads : [];
+    // The picture a change / animation starts from: one attached now, else the newest in the chat,
+    // Leo's or the user's ("correct the buzzer connection" with a photo, then "give edit image":
+    // only Leo's pictures were looked at, so it drew a stranger in a café instead, 15 Dec 2026)
+    const pictures = newestPictures(recent, uploads);
     // The quick intent check reads the last few turns; the planners read more of the chat
     const intentContext = withVideoNote(withPictureNote(recentContext(dto.messages ?? []), recent), recentVideo);
     const context = withVideoNote(withPictureNote(conversationContext(dto.messages ?? []), recent), recentVideo);
-    // The picture a change / animation starts from: one attached now, else Leo's latest
-    const fromPicture = (pick: boolean) => (pick && !attached.length ? recent : []);
+    const fromPicture = (pick: boolean) => (pick && !attached.length ? pictures : []);
 
     // The composer's "Create image" / "Create video" / "Create GIF" modes are explicit
     if (dto.mode === 'video' || dto.mode === 'gif') {
@@ -1082,7 +1108,7 @@ export class AiService implements BeforeApplicationShutdown {
       if (isVideoRequest(text)) return { kind: 'video', gif: wantsGif(text), attached, previous: fromPicture(REFERS_TO_PICTURE.test(text)), context };
       if (isImageRequest(text)) return { kind: 'image', attached, previous: [], context };
       if (attached.length && isImageEditRequest(text)) return { kind: 'image', attached, previous: [], context };
-      if (!attached.length && recent.length && isImageEditRequest(text)) return { kind: 'image', attached: [], previous: recent, context };
+      if (!attached.length && pictures.length && isImageEditRequest(text)) return { kind: 'image', attached: [], previous: pictures, context };
       return null;
     };
     // "can u generate gif, yes or no" asks about Leo: answered in text, never left to a model's call
@@ -1107,7 +1133,7 @@ export class AiService implements BeforeApplicationShutdown {
     if (!rules && !recent.length && !recentVideo && !mentionsPictures(text) && !mentionsVideo(text) && !clipLength) return null;
     // What the user told Leo before ("discuss image ideas before creating") steers the decision
     const memories = (loaded.memories ?? []).map((m) => m.content);
-    let intent = await this.images.intent(text, intentContext, recent.length > 0 || attached.length > 0, randomUUID(), !!recentVideo, memories);
+    let intent = await this.images.intent(text, intentContext, pictures.length > 0 || attached.length > 0, randomUUID(), !!recentVideo, memories);
     if (intent === null) return rules;
     // Right after Leo's video, "Hindi audio chahiye" / "real drone shot hona chahiye" is a change to it
     if (intent === 'none' && recentVideo && !attached.length && asksVideoChange(text)) intent = recentVideo.mimeType === 'image/gif' ? 'gif' : 'video';

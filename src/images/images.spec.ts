@@ -155,6 +155,40 @@ describe('ImageGenerationService', () => {
     expect(plan).toMatchObject({ style: 'text', aspectRatio: '16:9', reply: 'Ye raha aapka thumbnail!', blocked: false, method: 'llm' });
   });
 
+  it('a planner answer in prose is not a plan: asked again (words only, then the backup model) before the word rules', async () => {
+    const { service, client } = make();
+    const prose = { content: "I can't generate or edit images in this chat. Here are the exact changes to make…", finishReason: 'stop', servedModel: 'x', usage: {} };
+    const plan = { content: JSON.stringify({ style: 'photo', prompt: 'Move the buzzer legs to columns 21 and 26', reply: 'Here is your corrected circuit!' }), finishReason: 'stop', servedModel: 'x', usage: {} };
+    client.complete.mockResolvedValueOnce(prose).mockResolvedValueOnce(plan);
+    const result = await service.plan('give edit image.', 1, 'r', 'pro', {}, 'Leo: The fix: …', ['data:image/jpeg;base64,AAA']);
+    expect(result).toMatchObject({ method: 'llm', prompt: 'Move the buzzer legs to columns 21 and 26', reply: 'Here is your corrected circuit!' });
+    // First with the picture, then from the words alone
+    expect(client.complete.mock.calls.map((c: any) => Array.isArray(c[0].messages[1].content))).toEqual([true, false]);
+    // Prose every time: the backup model is asked too, then the word rules
+    const prosy = make();
+    prosy.client.complete.mockResolvedValue(prose);
+    expect((await prosy.service.plan('give edit image.', 1, 'r', 'pro', {}, '', ['data:image/jpeg;base64,AAA'])).method).toBe('rules');
+    expect(new Set(prosy.client.complete.mock.calls.map((c: any) => c[0].model)).size).toBe(2);
+  });
+
+  it('tells the planner the language of the reply from the last message, not from the chat before', async () => {
+    const { service, client } = make(JSON.stringify({ style: 'photo', prompt: 'p', reply: 'r' }));
+    await service.plan('give edit image.', 0, 'r', 'pro', {}, 'Leo: Hello Prem, …');
+    await service.plan('ek logo bana do', 0, 'r', 'pro');
+    await service.plan('एक बिल्ली की तस्वीर बनाओ', 0, 'r', 'pro');
+    const systems = client.complete.mock.calls.map((c: any) => c[0].messages[0].content as string);
+    expect(systems[0]).toContain('LAST message is in English');
+    expect(systems[1]).toContain('LAST message is in Hinglish');
+    expect(systems[2]).toContain('LAST message is in Hindi');
+  });
+
+  it('asks the planner not to think, with or without a picture (thinking used up its tokens and cut the reply)', async () => {
+    const { service, client } = make(JSON.stringify({ style: 'photo', prompt: 'p', reply: 'r' }));
+    await service.plan('a cat on a sofa', 0, 'r', 'free');
+    await service.plan('remove the background', 1, 'r', 'free', {}, '', ['data:image/png;base64,AAA']);
+    expect(client.complete.mock.calls.map((c: any) => c[0].reasoningEffort)).toEqual(['none', 'none']);
+  });
+
   it('uses the model the planner picked for the prompt, with the ranked backups after it', async () => {
     const { service, client } = make(JSON.stringify({ style: 'illustration', aspect_ratio: '16:9', model: 'krea/krea-2-medium-turbo', prompt: 'p', reply: 'r', blocked: false }));
     const plan = await service.plan('anime style city at night', 0, 'r', 'free');

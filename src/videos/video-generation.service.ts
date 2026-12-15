@@ -18,7 +18,7 @@ import {
 } from './video-models.js';
 import { inUserLanguage } from '../images/image-intent.js';
 import { mediaPlannerModel } from '../images/image-generation.service.js';
-import { guessVideoAspect, guessVideoSeconds, lacksVideoSubject, secondsFromContext, spokenLanguage, wantsNoSound } from './video-intent.js';
+import { guessVideoAspect, guessVideoSeconds, lacksVideoSubject, replyWithoutLength, secondsFromContext, spokenLanguage, wantsNoSound } from './video-intent.js';
 import { parseRequirements, requirementsFromText, routeVideo, type RouteDecision, type VideoRequirements } from './video-router.js';
 import { adaptVideoRequest, smartCinematicEnhancer } from './video-prompt-adapter.js';
 import { loadVideoIntelligenceConfig, VIDEO_INTELLIGENCE_CONFIG, type VideoIntelligenceConfig } from './video-intelligence.config.js';
@@ -259,7 +259,7 @@ const PLANNER_GUIDE = `You plan a short video clip for an AI video generator. Re
 - Acting: whenever people, animals or characters are in the clip, direct them like actors in a real moment, not figures standing and talking. Think how people really behave in that situation and write it: body language and posture, facial expressions, where they look, gestures, and how the others react while one acts or speaks (nod, smirk, gasp, roll their eyes). Tell it as 2 or 3 beats with rough times across the clip: the setup, the moment it builds, and the natural turn or payoff such a situation has in real life. Example, gossiping about someone: the group huddles close and whispers, glancing left, right and over their shoulders to check nobody is listening; one leans in with a sly grin while the others smirk and nod; then one notices the person they are talking about walking up behind them, eyes go wide, a sharp whisper "Shh! He's right behind you!", everyone freezes, falls silent and straightens up with an innocent look. Keep the user's characters and setting; the turn comes from the situation, it is not a new scene.
 - requirements: what the finished clip must get right, used to choose the model and to check the clip afterwards. subject: the main subject in a few words; action: what it does; camera: the camera move; setting: where; style: "realistic", "cinematic" (ads, product, travel, drone, film look), "animation" (anime, cartoon, 3D animation) or "stylised" (painting, sketch, pixel art); must_show: up to 5 short, visible things the user explicitly asked for that someone could check in the frames ("a red umbrella", "the girl waves"), never moods or sounds; avoid: the things the user said NOT to show, in a few words each; complexity: "simple" for an everyday clip, "detailed" for an ad, invitation, product or travel shot or a request with many details; priorities: up to 3 of realism, motion, cinematic, animation, detail, adherence, audio, most important first.
 - use_picture: only matters when a picture is attached: true when the clip should start from that picture (bring it to life, a drone shot of that building); false when the picture is a storyboard, collage, comic strip, floor plan, sketch or reference sheet and the user wants a video of what it describes. Otherwise true.
-- reply: one short friendly sentence to the user, in the same language and script they wrote in (Hinglish stays Hinglish in Latin letters; a Hinglish request never gets an English reply), naming only the subject, e.g. "Here's your video of the kitten playing!" or "Ye raha aapka Diwali video!". The clip doesn't exist yet: never claim text on screen, a song or music, several angles or scenes, a famous style or anything else you can't be sure it will show. No questions.
+- reply: one short friendly sentence to the user, in the same language and script they wrote in (Hinglish stays Hinglish in Latin letters; a Hinglish request never gets an English reply), naming only the subject, never the length (the app adds it when needed), e.g. "Here's your video of the kitten playing!" or "Ye raha aapka Diwali video!". The clip doesn't exist yet: never claim text on screen, a song or music, several angles or scenes, a famous style or anything else you can't be sure it will show. No questions.
 - note: usually "". When the user asks for something a single clip can't do, one or two short sentences in their language saying what you did instead: several scenes, cuts, transitions or editing (one continuous shot with a moving camera instead); a specific real song, singer or film music (real songs can't be used; generic music or sound instead, or none); part two or continuing the exact previous clip (a new clip of the same scene, the exact clip can't be continued); exact text or a logo on screen (it may not come out accurate); the attached picture being drawn, sketched or built up piece by piece (the clip starts from the finished picture, so it brings that picture to life with motion instead). Never mention the length; the app handles that.
 - "reply" and "note" are shown to the user word for word: talk to them, never about "the user", the request or the prompt.
 - ask: true when neither the message nor the conversation says what the video should show (e.g. just "video banao", "make a video", or asking general video capability). Then "prompt" is "" and "reply" asks, in the user's language, what the video should show, with one or two short example ideas.
@@ -495,13 +495,16 @@ export class VideoGenerationService {
       const ask = json.ask === true && !fromImage && typeof json.reply === 'string' && !!json.reply.trim();
       // Shown to the user as is: the same language and no-meta checks as the reply
       const note = typeof json.note === 'string' ? inUserLanguage(text, json.note.trim().slice(0, 400), '') : '';
+      const plannerReply = inUserLanguage(text, typeof json.reply === 'string' ? json.reply.trim().slice(0, 300) : '', fallback.reply);
+      // A clip's reply never states a length: it may come out shorter, and the length note says so
+      const reply = ask || json.blocked === true ? plannerReply : replyWithoutLength(plannerReply, fallback.reply);
       const plan: VideoPlan = {
         aspectRatio: options.aspectRatio ?? VIDEO_ASPECT_RATIOS.find((r) => r === json.aspect_ratio) ?? fallback.aspectRatio,
         seconds: wanted ? Math.min(wanted, gif ? MAX_GIF_SECONDS : Infinity, maxVideoSeconds(tier)) : seconds,
         // Sound unless the user asked for none (the planner also catches phrasings the word rules miss)
         audio: audio && json.audio !== false,
         prompt: typeof json.prompt === 'string' && json.prompt.trim() ? json.prompt.trim().slice(0, 3000) : fallback.prompt,
-        reply: inUserLanguage(text, typeof json.reply === 'string' ? json.reply.trim().slice(0, 300) : '', fallback.reply),
+        reply,
         blocked: json.blocked === true,
         ...(ask ? { ask: true } : {}),
         ...(fromImage && json.use_picture === false ? { usePicture: false } : {}),
