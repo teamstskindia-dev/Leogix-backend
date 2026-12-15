@@ -412,6 +412,23 @@ export class AiService implements BeforeApplicationShutdown {
   private readonly logger = new Logger(AiService.name);
   // Video clips being made in this process (they outlive the request that started them)
   private readonly videoJobs = new Set<Promise<unknown>>();
+  // The stream answering each chat right now, in this process (see claimChat)
+  private readonly chatStreams = new Map<string, AbortController>();
+
+  /**
+   * A new message in a chat stops what is still being made for its previous one (an answer or a
+   * picture). The page stops it too, but that stop can be lost on the way when a proxy keeps the
+   * connection to this server open. A video is not affected: its clip is made in a job of its
+   * own and still saved to the chat. Returns the function that lets go of the chat when done.
+   */
+  claimChat(conversationId: string | undefined, controller: AbortController): () => void {
+    if (!conversationId) return () => undefined;
+    this.chatStreams.get(conversationId)?.abort();
+    this.chatStreams.set(conversationId, controller);
+    return () => {
+      if (this.chatStreams.get(conversationId) === controller) this.chatStreams.delete(conversationId);
+    };
+  }
   private shuttingDown = false;
 
   /**
@@ -1392,6 +1409,14 @@ export class AiService implements BeforeApplicationShutdown {
       ...(plan.promptType ? { promptType: plan.promptType.name, promptTypeSimilarity: plan.promptType.similarity, promptTypeRouted: true } : {}),
     };
     const typeNote = plan.promptType ? `type #${plan.promptType.id} ${plan.promptType.name} (${plan.promptType.similarity.toFixed(2)}, score ${plan.promptType.score ?? '?'}); ` : '';
+    // Stopped (the stop button, or a newer message in this chat): nothing is drawn, saved or shown,
+    // and the picture is not counted against today's allowance (made.kept stays false)
+    const stopped = (when: string, costUsd?: number) =>
+      this.tracker.recordImage(track, { ...usage, reason: `stopped by the user ${when}`, costUsd, latencyMs: Date.now() - startedAt, status: 'aborted', errorKind: 'aborted', fallbackCount: 0 });
+    if (signal?.aborted) {
+      stopped('before drawing');
+      return;
+    }
     // Tell the user what is being made ("Creating a wide illustration…"), never which model
     if (!plan.blocked) yield { type: 'status', status: 'generating_image', label: imageProgressLabel(plan) };
 
@@ -1405,6 +1430,10 @@ export class AiService implements BeforeApplicationShutdown {
         const first = await this.images.generate(plan, track.userTier, references, signal);
         // Checked against the request before it is shown; one corrected retry when it is wrong
         const checked = yield* this.checkImage(prepared, plan, first, signal);
+        if (signal?.aborted) {
+          stopped('while drawing', (checked.costUsd || first.costUsd) ?? undefined);
+          return;
+        }
         const image = checked.image;
         if (checked.note) reply = checked.note;
         created = await this.attachments.createGenerated(userId, image.data, image.mediaType, `leo-${plan.style}-${new Date().toISOString().slice(0, 10)}`, checked.prompt);
@@ -1420,6 +1449,10 @@ export class AiService implements BeforeApplicationShutdown {
           fallbackCount: image.fallbackCount,
         });
       } catch (err) {
+        if (signal?.aborted) {
+          stopped('while drawing');
+          return;
+        }
         const blocked = err instanceof ImageBlockedError;
         // The admin log keeps what the provider said ("Seedream blocked this request through content moderation")
         const reason = (blocked && err.detail) || (err as Error).message;

@@ -24,7 +24,8 @@ export interface ImageUsage {
   estCostUsd: number;
   costUsd?: number;
   latencyMs: number;
-  status: 'success' | 'failed' | 'rejected';
+  // aborted: stopped by the user (still counted in the month's spend when it was paid for)
+  status: 'success' | 'failed' | 'rejected' | 'aborted';
   errorKind?: string;
   fallbackCount: number;
   // Videos: automatic retries after the quality check, and its verdict ("quality pass 82")

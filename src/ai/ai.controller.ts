@@ -157,6 +157,8 @@ export class AiController {
     res.on('close', () => {
       if (!res.writableFinished) abortController.abort();
     });
+    // ...and once a newer message in the same chat comes in, even if the close never arrives
+    const releaseChat = this.aiService.claimChat(prepared.conversationId, abortController);
 
     res.setHeader('Content-Type', 'text/event-stream');
     res.setHeader('Cache-Control', 'no-cache, no-transform');
@@ -186,7 +188,7 @@ export class AiController {
         } else if (event.type === 'reasoning') {
           send({ reasoning: event.content });
         } else if (event.type === 'status') {
-          send({ status: event.status, ...(event.label ? { label: event.label } : {}) });
+          send({ status: event.status, ...(event.label ? { label: event.label } : {}), ...(event.gif ? { gif: true } : {}) });
         } else if (event.type === 'sources') {
           send({ sources: event.sources });
         } else if (event.type === 'images') {
@@ -205,6 +207,7 @@ export class AiController {
         error instanceof HttpException ? error.message : 'Something went wrong. Please try again.';
       send({ error: message });
     } finally {
+      releaseChat();
       res.end();
     }
   }
