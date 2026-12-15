@@ -220,10 +220,15 @@ export function followUpSubject(messages: { role: string; content: string }[], p
   return messages.slice(0, -1).filter((m) => m.role === 'user' && m.content?.trim()).at(-1)?.content.trim().slice(-800);
 }
 
+/** What the user sees before the clip is planned: a GIF is never called a video. */
+export function videoStartLabel(fromImage = false, gif = false): string {
+  if (gif) return fromImage ? 'Turning your picture into a GIF…' : 'Creating your GIF…';
+  return fromImage ? 'Bringing your picture to life…' : 'Creating your video…';
+}
+
 /** "Creating a 5-second wide video…": what the user sees while the clip is made. */
 export function videoProgressLabel(plan: Pick<VideoPlan, 'aspectRatio' | 'seconds'>, fromImage = false, gif = false): string {
-  if (gif) return fromImage ? 'Turning your picture into a GIF…' : 'Creating your GIF…';
-  if (fromImage) return 'Bringing your picture to life…';
+  if (gif || fromImage) return videoStartLabel(fromImage, gif);
   const shape = { '16:9': 'wide', '9:16': 'vertical', '1:1': 'square' }[plan.aspectRatio];
   return `Creating a ${plan.seconds}-second ${shape} video…`;
 }
@@ -383,7 +388,8 @@ export type StreamEvent =
   | { type: 'reasoning'; content: string }
   | { type: 'title'; title: string }
   // Live web search / image creation: shown while it runs; then the pages used, or the pictures
-  | { type: 'status'; status: 'searching' | 'generating_image' | 'generating_video' | 'thinking' | 'working'; label?: string }
+  // gif: the clip being made is delivered as a GIF (the page then never calls it a video)
+  | { type: 'status'; status: 'searching' | 'generating_image' | 'generating_video' | 'thinking' | 'working'; label?: string; gif?: true }
   | { type: 'sources'; sources: WebSource[] }
   | { type: 'images'; images: PublicAttachment[] }
   | { type: 'videos'; videos: PublicAttachment[] }
@@ -1580,9 +1586,11 @@ export class AiService implements BeforeApplicationShutdown {
     const { track, mediaKey } = prepared;
     const { userId } = prepared.video;
     const startedAt = Date.now();
-    yield { type: 'status', status: 'generating_video' };
-
     const picture = prepared.video.image;
+    // Labelled from the start: without a label the page shows its default "Creating your video…",
+    // which is wrong for a GIF
+    const asGif = prepared.video.options?.gif ? ({ gif: true } as const) : {};
+    yield { type: 'status', status: 'generating_video', label: videoStartLabel(!!picture, !!asGif.gif), ...asGif };
     const plan = await this.videos.plan(prepared.userText, !!picture, track.requestId, track.userTier, prepared.video.options, prepared.video.context, picture);
     // A storyboard / collage / floor plan is read for its scenes, not used as the first frame
     const image = plan.usePicture === false ? undefined : picture;
@@ -1607,7 +1615,7 @@ export class AiService implements BeforeApplicationShutdown {
 
     const gif = !!prepared.video.options?.gif;
     let label = videoProgressLabel(plan, !!image, gif);
-    yield { type: 'status', status: 'generating_video', label };
+    yield { type: 'status', status: 'generating_video', label, ...asGif };
     // From here the job owns the counted clip: it gives it back if the clip fails
     started.kept = true;
     // Saved first, so a chat reopened before the clip is ready says it is being made
@@ -1734,7 +1742,7 @@ export class AiService implements BeforeApplicationShutdown {
     while (!result) {
       result = await Promise.race([job, new Promise<undefined>((r) => setTimeout(r, VIDEO_HEARTBEAT_MS))]);
       if (signal?.aborted) return;
-      if (!result) yield { type: 'status', status: 'generating_video', label };
+      if (!result) yield { type: 'status', status: 'generating_video', label, ...asGif };
     }
 
     // A GIF is shown like a picture; a clip in the video player
