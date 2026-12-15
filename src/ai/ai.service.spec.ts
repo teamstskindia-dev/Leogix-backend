@@ -679,6 +679,82 @@ describe('AiService image creation', () => {
     expect(prisma.message.create).toHaveBeenLastCalledWith({ data: expect.objectContaining({ id: (prepared as any).replyId }) });
   });
 
+  // A picture asked for with "image testing" was still drawn, saved and shown after the user had
+  // sent the next message (which stops it): a stopped picture is now dropped
+  describe('a stopped picture is not drawn, saved, shown or counted', () => {
+    const PICTURE = { data: Buffer.from('pic'), mediaType: 'image/png', model: { id: 'm1', name: 'M1' }, costUsd: 0.04, latencyMs: 1, fallbackCount: 0 };
+    async function run(stop: (made: ReturnType<typeof makeService>, controller: AbortController) => void) {
+      const prisma = makePrisma(OWNER.id);
+      prisma.message.create.mockResolvedValue({ id: 'msg-1' });
+      const made = makeService(prisma);
+      const prepared = await made.service.prepare(ask('create an image of a cat'), OWNER as any);
+      const controller = new AbortController();
+      stop(made, controller);
+      const events = await collect(made.service.streamImage(prepared as any, controller.signal));
+      const savedReply = prisma.message.create.mock.calls.some(([arg]: any[]) => arg.data.role === 'assistant');
+      return { ...made, events, savedReply };
+    }
+    const expectDropped = ({ events, savedReply, attachments, quota }: Awaited<ReturnType<typeof run>>) => {
+      expect(events.some((e) => e.type === 'images' || e.type === 'chunk')).toBe(false);
+      expect(savedReply).toBe(false);
+      expect(attachments.createGenerated).not.toHaveBeenCalled();
+      expect(quota.releaseMedia).toHaveBeenCalled();
+    };
+
+    it('stopped while it is planned: nothing is drawn', async () => {
+      const result = await run((_, c) => c.abort());
+      expectDropped(result);
+      expect(result.images.generate).not.toHaveBeenCalled();
+      expect(result.tracker.recordImage.mock.calls[0][1]).toMatchObject({ status: 'aborted', reason: 'stopped by the user before drawing' });
+    });
+
+    it('stopped while it is drawn: the finished picture is dropped, its cost still logged', async () => {
+      const result = await run((made, c) =>
+        made.images.generate.mockImplementationOnce(async () => {
+          c.abort();
+          return PICTURE;
+        }),
+      );
+      expectDropped(result);
+      expect(result.tracker.recordImage.mock.calls[0][1]).toMatchObject({ status: 'aborted', reason: 'stopped by the user while drawing', costUsd: 0.04 });
+    });
+
+    it('the image model call cut off by the stop is not reported as a failed picture', async () => {
+      const result = await run((made, c) =>
+        made.images.generate.mockImplementationOnce(async () => {
+          c.abort();
+          throw new Error('This operation was aborted');
+        }),
+      );
+      expectDropped(result);
+      expect(result.tracker.recordImage.mock.calls[0][1]).toMatchObject({ status: 'aborted' });
+    });
+  });
+
+  it('a new message in a chat stops the stream still answering its previous one', () => {
+    const { service } = makeService(makePrisma(OWNER.id));
+    const first = new AbortController();
+    const second = new AbortController();
+    const releaseFirst = service.claimChat(CONV_ID, first);
+    const releaseSecond = service.claimChat(CONV_ID, second);
+    expect(first.signal.aborted).toBe(true);
+    expect(second.signal.aborted).toBe(false);
+    // The first one finishing does not let go of the chat the second one now holds
+    releaseFirst();
+    const third = new AbortController();
+    service.claimChat(CONV_ID, third);
+    expect(second.signal.aborted).toBe(true);
+    // Nor does the second one finishing let go of the third's
+    releaseSecond();
+    service.claimChat(CONV_ID, new AbortController());
+    expect(third.signal.aborted).toBe(true);
+    // Another chat, or none (a guest), is not affected
+    const other = new AbortController();
+    service.claimChat('other-chat', other);
+    service.claimChat(undefined, new AbortController());
+    expect(other.signal.aborted).toBe(false);
+  });
+
   // "correct this and give image" went straight to the image model, which only tidied the user's own
   // mistakes: Leo now works out the answer first, then draws it in the same reply (15 Dec 2026)
   describe('a picture of a solution: answer first, then the picture drawn from it', () => {
