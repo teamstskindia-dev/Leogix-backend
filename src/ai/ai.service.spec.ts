@@ -1058,8 +1058,8 @@ describe('AiService video creation', () => {
     const prepared = await service.prepare(ask('ek reel bana do jisme baarish mein chai ka cup ho'), OWNER as any);
     expect('video' in prepared).toBe(true);
     const events = await collect(service.streamVideo(prepared as any));
-    expect(events[0]).toEqual({ type: 'status', status: 'generating_video' });
-    expect(events.find((e) => e.type === 'status' && e.label)?.label).toBe('Creating a 5-second wide video…');
+    expect(events[0]).toEqual({ type: 'status', status: 'generating_video', label: 'Creating your video…' });
+    expect(events[1]).toMatchObject({ type: 'status', status: 'generating_video', label: 'Creating a 5-second wide video…' });
     expect(events.find((e) => e.type === 'videos').videos[0].id).toBe('vid-1');
     expect(events.find((e) => e.type === 'chunk').content).toBe("Here's your video!");
     expect(quota.reserveMedia).toHaveBeenCalledWith(expect.anything(), 'video');
@@ -1197,6 +1197,8 @@ describe('AiService video creation', () => {
 
     const events = await collect(service.streamVideo(prepared));
     expect(events.find((e) => e.type === 'status' && e.label)?.label).toBe('Turning your picture into a GIF…');
+    // A GIF is never called a video while it is made
+    expect(events.filter((e) => e.type === 'status').every((e) => e.gif && e.label && !/video/i.test(e.label))).toBe(true);
     expect(videos.generate.mock.calls[0][2]).toBe('data:image/png;base64,KARWA');
     expect(gifMock.videoToGif).toHaveBeenCalled();
     expect(attachments.createGenerated.mock.calls[0][2]).toBe('image/gif');

@@ -237,6 +237,24 @@ describe('ChatService feedback', () => {
     expect(prisma.messageFeedback.upsert).not.toHaveBeenCalled();
   });
 
+  it('marks a GIF still being made as a GIF, and a video as a video', async () => {
+    const { prisma, service } = make();
+    const createdAt = new Date();
+    prisma.conversation.findFirst.mockResolvedValue({
+      id: CONV_ID,
+      messages: [
+        { id: 'gif', role: 'assistant', content: 'Your GIF is being created.', createdAt, model: 'video', videoJob: { gif: true }, attachments: [] },
+        { id: 'clip', role: 'assistant', content: 'Your video is being created.', createdAt, model: 'video', videoJob: { gif: false }, attachments: [] },
+      ],
+    });
+    prisma.messageFeedback.findMany.mockResolvedValue([]);
+    const chat = await service.getConversation(CONV_ID, OWNER);
+    expect(chat.messages[0]).toMatchObject({ id: 'clip', videoPending: true });
+    expect(chat.messages[0]).not.toHaveProperty('videoGif');
+    expect(chat.messages[1]).toMatchObject({ id: 'gif', videoPending: true, videoGif: true });
+    expect(chat.messages[1]).not.toHaveProperty('videoJob');
+  });
+
   it('shows saved ratings when a chat opens, and still opens it if they cannot be read', async () => {
     const { prisma, service } = make();
     const createdAt = new Date();
