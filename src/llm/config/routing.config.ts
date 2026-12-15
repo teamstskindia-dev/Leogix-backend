@@ -243,7 +243,8 @@ export function loadRoutingConfig(env: Record<string, string | undefined> = proc
       minTaskQuality: num(env.ROUTER_PROMPT_TYPES_MIN_TASK_QUALITY, 6),
       imagesEnabled: bool(env.ROUTER_IMAGE_PROMPT_TYPES, true),
       bestModel: bool(env.ROUTER_PROMPT_TYPES_BEST_MODEL, true),
-      maxCostUsd: num(env.ROUTER_PROMPT_TYPES_MAX_COST_USD, 0.25),
+      // High thinking for every answer: the cost estimate counts it (3x), so the caps are 3x too
+      maxCostUsd: num(env.ROUTER_PROMPT_TYPES_MAX_COST_USD, 0.75),
       imageMaxCostUsd: num(env.ROUTER_IMAGE_PROMPT_TYPES_MAX_COST_USD, 0.1),
     },
     // Free families (gemma, nemotron, cohere) only appear in paid mode when freeModels is on
@@ -290,9 +291,11 @@ export function loadRoutingConfig(env: Record<string, string | undefined> = proc
     userTiers: {
       // Testing phase: guests and logged-in users get good models with a cost cap (balanced);
       // revisit when the paid plan launches
+      // Signed-in plans: 3x the earlier caps, as every answer now thinks at "high" (the estimate
+      // counts it as 3x output). Guests stay on economy models.
       guest: { maxRequestCostUsd: num(env.ROUTER_BUDGET_GUEST_USD, 0.01), maxModelTier: 'standard', strategy: strategy(env.ROUTER_STRATEGY_GUEST, 'balanced') },
-      free: { maxRequestCostUsd: num(env.ROUTER_BUDGET_FREE_USD, 0.02), maxModelTier: 'standard', strategy: strategy(env.ROUTER_STRATEGY_FREE, 'balanced') },
-      pro: { maxRequestCostUsd: num(env.ROUTER_BUDGET_PRO_USD, 0.25), maxModelTier: 'premium', strategy: strategy(env.ROUTER_STRATEGY_PRO, 'best') },
+      free: { maxRequestCostUsd: num(env.ROUTER_BUDGET_FREE_USD, 0.06), maxModelTier: 'standard', strategy: strategy(env.ROUTER_STRATEGY_FREE, 'balanced') },
+      pro: { maxRequestCostUsd: num(env.ROUTER_BUDGET_PRO_USD, 0.75), maxModelTier: 'premium', strategy: strategy(env.ROUTER_STRATEGY_PRO, 'best') },
     },
     cheapestForSimple: (env.ROUTER_CHEAPEST_SIMPLE_TASKS === undefined ? ['casual', 'general'] : list(env.ROUTER_CHEAPEST_SIMPLE_TASKS)).filter(
       (t): t is TaskType => (TASK_TYPES as readonly string[]).includes(t),

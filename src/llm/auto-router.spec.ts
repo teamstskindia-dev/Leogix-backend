@@ -32,12 +32,12 @@ describe('Hybrid routing: Leo’s layers for simple requests, Auto Router for ha
     expect(loadRoutingConfig({ ROUTER_FREE_MODE: 'true' }).autoRouter.enabled).toBe(false);
   });
 
-  it('simple requests and greetings use Leo’s cheapest good model, without thinking', async () => {
+  it('simple requests and greetings use Leo’s cheapest good model; only greetings skip thinking', async () => {
     for (const prompt of ['hello', 'hi bhai', 'thanks', SIMPLE]) {
       const { decision } = await route(prompt);
       expect(decision.classification.complexity).toBe('low');
       expect(decision.selected.model.id).not.toBe('openrouter/auto');
-      expect(decision.reasoningEffort).toBe('none');
+      expect(decision.reasoningEffort).toBe(decision.classification.taskType === 'casual' ? 'none' : 'high');
     }
   });
 
@@ -179,11 +179,12 @@ describe('When the "Thinking" block is shown', () => {
   const decide = async (prompt: string) =>
     (await makeRoutingStack().router.route({ requestId: 'r', messages: [userMsg(prompt)], systemPromptTokens: SYSTEM_TOKENS, userTier: 'free' }));
 
-  it('simple questions, even small maths or logic, only show the typing indicator', async () => {
-    for (const prompt of ['hello', 'what is 25 * 4', 'what is a mutual fund']) {
+  it('greetings only show the typing indicator; every question, even a simple one, shows its thinking', async () => {
+    expect((await decide('hello')).showThinking).toBe(false);
+    for (const prompt of ['what is 25 * 4', 'what is a mutual fund']) {
       const d = await decide(prompt);
       expect(d.classification.complexity).toBe('low');
-      expect(d.showThinking).toBe(false);
+      expect(d.showThinking).toBe(true);
     }
   });
 

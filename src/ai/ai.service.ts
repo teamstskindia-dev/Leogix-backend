@@ -31,7 +31,8 @@ import { AttachmentsService, type ModelInput, type PublicAttachment, type TurnWi
 import { ProjectsService } from '../projects/projects.service.js';
 import { blockedImageReply, failedImageReply, ImageBlockedError, ImageGenerationService } from '../images/image-generation.service.js';
 import { asksForCode, asksYesOrNo, isHindiOrHinglish, isImageEditRequest, isImageRequest, mentionsPictures, refusesMedia } from '../images/image-intent.js';
-import type { ImageOptions, ImagePlan } from '../images/image-generation.service.js';
+import type { GeneratedImage, ImageOptions, ImagePlan } from '../images/image-generation.service.js';
+import { criticalCount, ImageCheckService, type ImageCheckReport } from '../images/image-check.service.js';
 import {
   blockedVideoReply,
   failedVideoReply,
@@ -181,6 +182,17 @@ export function isLeoPicture(userId: string, pictures: { storagePath?: string | 
   return pictures.length > 0 && pictures.every((p) => !!p.storagePath?.startsWith(`${userId}/generated/`));
 }
 
+/** The user's latest message text. */
+function lastUserText(dto: ChatRequestDto): string {
+  const last = dto.messages?.at(-1);
+  return (last?.role === 'user' ? last.content : dto.prompt) ?? '';
+}
+
+// For "correct this and give the image": the answer is drawn as a picture right after it
+export const SOLVE_THEN_DRAW_NOTE =
+  'The user also asked for a picture of the result. First work out the correct solution carefully and give it completely and concretely (exactly what goes where, what is added, removed, moved or reconnected), so it can be drawn exactly. ' +
+  'Right after your answer the app itself makes the picture from it and shows it under your answer: do not say you cannot create or edit images, do not describe the picture, and do not ask whether to make it.';
+
 /** The newer of two sets of pictures (Leo's latest, the user's latest upload); either may be empty. */
 export function newestPictures<T extends { createdAt?: Date | string | null }>(leo: T[], user: T[]): T[] {
   const time = (set: T[]) => Math.max(0, ...set.map((p) => (p.createdAt ? new Date(p.createdAt).getTime() : 0)));
@@ -305,6 +317,8 @@ export interface PreparedChat {
   quotaSubject: QuotaSubject;
   // What the page shows while Leo works on it ("Solving your Sudoku", "Writing the code")
   progressLabel?: string;
+  // "Correct this and give the image": after the answer, the picture is drawn from it (same reply)
+  thenImage?: { request: ImageRequest; userId: string };
 }
 
 /** A request to create (or change) a picture instead of answering in text. */
@@ -333,6 +347,9 @@ export interface PreparedImage {
   quotaSubject: QuotaSubject;
   // Today's image counter this picture was taken from (given back if none is made)
   mediaKey: string;
+  // Drawn from Leo's text answer just given (saved under replyId): the picture joins that reply,
+  // and only a problem (still wrong, blocked, failed) is added to its text
+  afterAnswer?: string;
 }
 
 /** Either a text answer or a picture. */
@@ -428,6 +445,8 @@ export class AiService implements BeforeApplicationShutdown {
     private readonly projects: ProjectsService,
     // Quality check + cost-limited retry around the video models; without it, clips are made directly
     @Optional() private readonly videoIntelligence?: VideoIntelligenceService,
+    // Checks each picture against the request before it is shown, with one corrected retry
+    @Optional() private readonly imageCheck?: ImageCheckService,
   ) { }
 
   getAvailableModels() {
@@ -586,7 +605,7 @@ export class AiService implements BeforeApplicationShutdown {
    * Validates the request, runs the 4-layer router (before anything is generated), and —
    * for logged-in users — verifies conversation ownership and stores the user message.
    */
-  async prepareChat(dto: ChatRequestDto, user?: AuthUser, clientIp?: string, loadedMemories?: MemoryItem[]): Promise<PreparedChat> {
+  async prepareChat(dto: ChatRequestDto, user?: AuthUser, clientIp?: string, loadedMemories?: MemoryItem[], extraNotes: string[] = []): Promise<PreparedChat> {
     if (!this.gateway.isConfigured()) {
       throw new ServiceUnavailableException('AI service is not configured');
     }
@@ -683,7 +702,7 @@ export class AiService implements BeforeApplicationShutdown {
     // Besides the chat, the model gets context that lasts (memory, project) and notes for this
     // message only. Today's date and time, so "what's the time / date / day" never needs a guess
     const context: ChatMessage[] = [];
-    const notes: string[] = [currentDateLine(dto.timeZone)];
+    const notes: string[] = [currentDateLine(dto.timeZone), ...extraNotes];
 
     // Long-term memory (all chats): what Leo knows about this user, e.g. the name they want to be called
     if (user) {
@@ -1058,6 +1077,14 @@ export class AiService implements BeforeApplicationShutdown {
       media.memories = (memories ?? []).map((m) => m.content);
     }
     if (media?.kind === 'video') return await this.prepareVideo(dto, user, clientIp, media);
+    // "Correct this and give the image": Leo works out the answer first (text, careful thinking),
+    // then the picture is drawn from it. Straight to the image model, the user's own mistakes were
+    // only tidied up and nobody worked out the right answer (15 Dec 2026)
+    if (media && user && (await this.images.solveFirst(lastUserText(dto), recentContext(dto.messages ?? []), randomUUID()))) {
+      const chat = await this.prepareChat(dto, user, clientIp, memories, [SOLVE_THEN_DRAW_NOTE]);
+      chat.thenImage = { request: media, userId: user.id };
+      return chat;
+    }
     if (media) return await this.prepareImage(dto, user, clientIp, media);
     return await this.prepareChat(dto, user, clientIp, memories);
   }
@@ -1369,16 +1396,20 @@ export class AiService implements BeforeApplicationShutdown {
       this.tracker.recordImage(track, { ...usage, reason: 'blocked by the planner', latencyMs: Date.now() - startedAt, status: 'rejected', errorKind: 'blocked', fallbackCount: 0 });
     } else {
       try {
-        const image = await this.images.generate(plan, track.userTier, references, signal);
-        created = await this.attachments.createGenerated(userId, image.data, image.mediaType, `leo-${plan.style}-${new Date().toISOString().slice(0, 10)}`, plan.prompt);
+        const first = await this.images.generate(plan, track.userTier, references, signal);
+        // Checked against the request before it is shown; one corrected retry when it is wrong
+        const checked = yield* this.checkImage(prepared, plan, first, signal);
+        const image = checked.image;
+        if (checked.note) reply = checked.note;
+        created = await this.attachments.createGenerated(userId, image.data, image.mediaType, `leo-${plan.style}-${new Date().toISOString().slice(0, 10)}`, checked.prompt);
         model = image.model.id;
         made.kept = true;
         this.tracker.recordImage(track, {
           ...usage,
           finalModel: image.model.id,
-          reason: `${typeNote}${plan.style} ${plan.aspectRatio} (${plan.method}): ${image.model.name}${image.failures?.length ? ` | failed first: ${image.failures.join('; ')}` : ''}`,
-          costUsd: image.costUsd,
-          latencyMs: image.latencyMs,
+          reason: `${typeNote}${plan.style} ${plan.aspectRatio} (${plan.method}): ${image.model.name}${image.failures?.length ? ` | failed first: ${image.failures.join('; ')}` : ''}${checked.summary ? ` | ${checked.summary}` : ''}`,
+          costUsd: (checked.costUsd || image.costUsd) ?? undefined,
+          latencyMs: Date.now() - startedAt,
           status: 'success',
           fallbackCount: image.fallbackCount,
         });
@@ -1388,6 +1419,11 @@ export class AiService implements BeforeApplicationShutdown {
         const reason = (blocked && err.detail) || (err as Error).message;
         this.tracker.recordImage(track, { ...usage, reason: reason.slice(0, 300), latencyMs: Date.now() - startedAt, status: blocked ? 'rejected' : 'failed', errorKind: blocked ? 'blocked' : 'image_failed', fallbackCount: 0 });
         if (!blocked) {
+          // After a text answer: the answer stays, with a line that the picture failed
+          if (prepared.afterAnswer !== undefined) {
+            yield* this.addToAnswer(prepared, failedImageReply(prepared.userText));
+            return;
+          }
           if (prepared.conversationId) await this.saveAssistantMessage(prepared.conversationId, prepared.replyId, failedImageReply(prepared.userText)).catch(() => undefined);
           throw err;
         }
@@ -1397,6 +1433,13 @@ export class AiService implements BeforeApplicationShutdown {
     }
 
     if (created) yield { type: 'images', images: [created] };
+    // After a text answer: the picture joins that reply; its text only gets a line when something
+    // is off (the check's note, a blocked picture), not "Here's your picture!"
+    if (prepared.afterAnswer !== undefined) {
+      if (created && prepared.conversationId) await this.attachments.linkToMessage(userId, [created.id], prepared.replyId).catch((e) => this.logger.warn(`Could not link the picture to the answer: ${e.message}`));
+      if (reply !== plan.reply || !created) yield* this.addToAnswer(prepared, reply);
+      return;
+    }
     yield { type: 'chunk', content: reply };
 
     if (prepared.conversationId) {
@@ -1413,6 +1456,107 @@ export class AiService implements BeforeApplicationShutdown {
     }
     const title = await prepared.titlePromise;
     if (title && !signal?.aborted) yield { type: 'title', title };
+  }
+
+  /**
+   * The picture for a "correct this and give the image" request, drawn from the answer just given:
+   * the answer goes to the planner and the picture check as Leo's latest reply, so the picture
+   * shows that solution. It joins the same reply; today's image allowance is counted as usual.
+   */
+  private async *drawAfterAnswer(prepared: PreparedChat, answer: string, signal?: AbortSignal): AsyncGenerator<StreamEvent> {
+    const { request, userId } = prepared.thenImage!;
+    const base = {
+      track: { ...prepared.track, requestId: randomUUID() },
+      userText: prepared.userText,
+      conversationId: prepared.conversationId,
+      replyId: prepared.replyId,
+      quotaSubject: prepared.quotaSubject,
+      afterAnswer: answer,
+    };
+    let mediaKey: string;
+    try {
+      if (!this.images.isConfigured()) throw new ServiceUnavailableException('Image creation is not available right now.');
+      mediaKey = await this.quota.reserveMedia(prepared.quotaSubject, 'image');
+    } catch (err) {
+      // e.g. today's pictures are used up: the answer stands, with the reason
+      yield* this.addToAnswer({ ...base, image: { userId, references: [] }, mediaKey: '' } as PreparedImage, (err as Error).message);
+      return;
+    }
+    const files = request.attached.length ? await this.attachments.findOwned(userId, request.attached) : new Map<string, Attachment>();
+    const toEdit = request.previous.length ? request.previous : [...files.values()].filter((f) => f.kind === 'image');
+    const references = toEdit.length ? await this.attachments.imageDataUrls(toEdit as Attachment[]) : [];
+    const context = `${request.context ? `${request.context}\n` : ''}User: ${prepared.userText.slice(0, 1000)}\nLeo: ${answer.replace(/\s+/g, ' ').slice(0, 4000)}`;
+    yield* this.streamImage(
+      {
+        ...base,
+        image: {
+          userId,
+          references,
+          context: withEarlierContext(context, undefined, request.memories),
+          subject: request.subject,
+          leoPicture: isLeoPicture(userId, toEdit as { storagePath?: string | null }[]),
+        },
+        mediaKey,
+      },
+      signal,
+    );
+  }
+
+  /** Adds a line under a text answer already shown and saved (a picture that is still wrong, failed or was blocked). */
+  private async *addToAnswer(prepared: PreparedImage, line: string): AsyncGenerator<StreamEvent> {
+    const text = `\n\n${line.trim()}`;
+    yield { type: 'chunk', content: text };
+    if (!prepared.conversationId) return;
+    await this.prisma.message
+      .update({ where: { id: prepared.replyId }, data: { content: `${prepared.afterAnswer ?? ''}${text}` } })
+      .catch((e: Error) => this.logger.warn(`Could not add to the answer: ${e.message}`));
+  }
+
+  /**
+   * Checks a finished picture against the request (ImageCheckService). On a critical problem it
+   * makes the picture once more from the checker's corrected instruction and checks that too; the
+   * better of the two is kept. When the kept picture is still wrong, `note` tells the user what is
+   * off instead of a reply that claims it is done. Without the checker the picture is used as is.
+   */
+  private async *checkImage(
+    prepared: PreparedImage,
+    plan: ImagePlan,
+    first: GeneratedImage,
+    signal?: AbortSignal,
+  ): AsyncGenerator<StreamEvent, { image: GeneratedImage; prompt: string; note?: string; costUsd?: number; summary?: string }> {
+    const plain = { image: first, prompt: plan.prompt };
+    if (!this.imageCheck || this.imageCheck.unavailable()) return plain;
+    const input = {
+      requestId: prepared.track.requestId,
+      userText: prepared.userText,
+      prompt: plan.prompt,
+      context: prepared.image.context,
+      originals: prepared.image.references,
+    };
+    yield { type: 'status', status: 'generating_image', label: 'Checking the picture…' };
+    const report = await this.imageCheck.check(first, input);
+    const spent = (...xs: (number | undefined)[]) => xs.reduce<number>((sum, x) => sum + (x ?? 0), 0);
+    const problems = (r: ImageCheckReport) => r.problems.filter((p) => p.severity === 'critical').map((p) => p.issue).join('; ');
+    if (!report.evaluated) return { ...plain, costUsd: first.costUsd, summary: `check skipped: ${report.skipped}` };
+    if (report.passed) return { ...plain, costUsd: spent(first.costUsd, report.costUsd), summary: 'check passed' };
+    let kept = { image: first, prompt: plan.prompt, report };
+    let costUsd = spent(first.costUsd, report.costUsd);
+    let summary = `check failed: ${problems(report)}`;
+    if (report.fixPrompt && !signal?.aborted) {
+      yield { type: 'status', status: 'generating_image', label: 'Fixing the picture…' };
+      try {
+        const second = await this.images.generate({ ...plan, prompt: report.fixPrompt }, prepared.track.userTier, prepared.image.references, signal);
+        const recheck = await this.imageCheck.check(second, { ...input, prompt: report.fixPrompt });
+        costUsd += spent(second.costUsd, recheck.costUsd);
+        // The retry wins unless it is checked and has more critical problems than the first
+        if (!recheck.evaluated || criticalCount(recheck) <= criticalCount(report)) kept = { image: second, prompt: report.fixPrompt, report: recheck };
+        summary += ` | retried: ${recheck.evaluated ? (recheck.passed ? 'passed' : `still failing: ${problems(recheck)}`) : `unchecked (${recheck.skipped})`}${kept.image === second ? '' : ', kept the first'}`;
+      } catch (err) {
+        summary += ` | retry failed: ${(err as Error).message}`.slice(0, 200);
+      }
+    }
+    const stillWrong = kept.report.evaluated && !kept.report.passed;
+    return { image: kept.image, prompt: kept.prompt, costUsd, summary: summary.slice(0, 600), ...(stillWrong && kept.report.note ? { note: kept.report.note } : {}) };
   }
 
   /**
@@ -1850,6 +1994,10 @@ export class AiService implements BeforeApplicationShutdown {
         await this.saveAssistantMessage(prepared.conversationId, prepared.replyId, shown.replace(/【[^】]*】/g, ''), result, sources);
       }
       if (result.finishReason === 'length' && !result.aborted && !leaked) yield { type: 'truncated' };
+      // "Correct this and give the image": now the picture, drawn from the answer just given
+      if (prepared.thenImage && !result.aborted && !leaked && shown.trim() && !signal?.aborted) {
+        yield* this.drawAfterAnswer(prepared, shown.replace(/【[^】]*】/g, ''), signal);
+      }
     }
 
     if (!titleSent && !signal?.aborted) {

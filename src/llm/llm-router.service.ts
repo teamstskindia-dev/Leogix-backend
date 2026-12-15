@@ -152,9 +152,9 @@ export class LlmRouterService {
       notice: visionRanked.length > 0 ? undefined : cost?.notice,
       maxOutputTokens: this.costOptimizer.maxOutputTokens(selected, classification),
       reasoningEffort: this.versionSelector.reasoningEffort(classification),
-      // Like Claude / ChatGPT: simple questions (even small logic or maths ones) show a typing
-      // indicator; the "Thinking" block only appears for medium and hard ones
-      showThinking: classification.complexity !== 'low',
+      // Every answer but small talk thinks at "high": the "Thinking" block shows that progress
+      // instead of a long blank wait
+      showThinking: this.versionSelector.reasoningEffort(classification) !== 'none',
       sessionId: req.sessionId,
       ...(typeMatch ? { matchedPromptTypes: typeMatch } : {}),
     };
@@ -197,7 +197,7 @@ export class LlmRouterService {
       withinPolicy: cost.withinPolicy,
       maxOutputTokens: this.costOptimizer.maxOutputTokens(cost.selected, c),
       reasoningEffort: this.versionSelector.reasoningEffort(c),
-      showThinking: c.complexity !== 'low',
+      showThinking: this.versionSelector.reasoningEffort(c) !== 'none',
       sessionId: req.sessionId,
       promptTypes: match,
       matchedPromptTypes: match,
