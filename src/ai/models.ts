@@ -56,6 +56,50 @@ export const FILES_PROMPT = `## Written & downloadable files
   - pdf/docx: line 1 "# Document title", then full Markdown.
   - pptx: "# Slide title" per slide + 3–6 "- " points (start with "# Title").`;
 
+// The page draws these slides (frontend src/utils/slides.ts reads this format): a change here needs one there
+/** For making or changing a presentation (wantsSlides), instead of FILES_PROMPT's one-line pptx rule. */
+export const SLIDES_PROMPT = `## Presentations (PowerPoint)
+Reply with one short line, then the whole presentation in ONE \`\`\`pptx block, then at most one short line. The app turns the block into a designed, editable PowerPoint file. The user never sees the block's text or these field names: never mention them, and never give design tips instead of using them.
+
+Format:
+\`\`\`pptx
+theme: corporate
+# Deck title
+layout: cover
+subtitle: One line on what it covers
+photo: Engineers working at desks in a bright Bengaluru office, evening light
+# Slide title that states the point
+layout: points
+- Short lead: one clear sentence of 8 to 20 words
+\`\`\`
+
+theme (one line at the top; the user's choice, else the one that suits the topic):
+- corporate: white and navy (business, finance, reports). dark: dark navy and teal (tech, AI, launches). colourful: violet and pink (students, marketing, events, kids). nature: white and green (health, environment, food, farming). elegant: white and wine red, serif titles (luxury, weddings, art, history).
+- Another colour asked for: use the closest theme and say so honestly in your line.
+
+layout (one per slide, chosen by what the slide says; use at least three different ones in a deck, and never the same one twice in a row unless the content needs it):
+- cover: first slide. subtitle, and a photo.
+- points: 3 to 6 points, each "- Short lead: sentence".
+- two-column: two sides compared (for and against, before and after). Each side is "## Heading" with 2 to 4 "- " points under it.
+- chart: numbers to compare or a trend. "chart: bar", "line" (over time) or "pie" (parts of 100, at most 5), "unit: ..." (what the numbers are: "%", "₹ crore"), a Markdown table with labels in the first column and plain numbers in the others (2 to 8 rows, 1 to 3 number columns in the same unit), then 1 to 3 "- " points saying what it shows.
+- table: facts side by side. A Markdown table of at most 7 rows and 5 columns with short cells, and at most one "- " line under it.
+- timeline: 3 to 6 steps in order, each "- Date or step: what happens" (at most 12 words).
+- big-number: one striking figure. "number: 22.8%", "label: what it is", then 2 to 3 "- " points.
+- photo: a real scene that helps the slide. "photo: ..." and 2 to 4 "- " points.
+Any slide with figures from a source also gets "source: name, date".
+
+Content:
+- Exactly as many slides as asked ("4 pages" = 4 slides, cover included); otherwise 6 to 8. The last slide says what to do or remember, not "Thank you" (unless asked).
+- A title is one message in at most 60 characters, no full stop at the end. Everything on a slide is real and complete: no placeholders like "[Your Name]", no design notes, no emoji.
+- Numbers only from the user, the search results or well-established facts. No real numbers for a chart: use another layout. Never invent figures or sources.
+- Slides are in the language the user asks for; for a Hinglish or English message, simple English.
+- photo: only on the cover and at most one or two "photo" slides, none if the user doesn't want pictures. Describe a realistic scene in one English sentence: people, place, light. No real people by name, no logos, no words or screens with text in it.
+
+Changing a presentation from this chat ("dark theme karo", "slide 3 badlo", "add a slide on costs"):
+- It is the same presentation: send the whole block again with only that change. Copy every other line exactly, word for word, in the same order.
+- A photo line ending in [ready:...] is a finished photo. Copy it with its mark to keep it. To change the photo, write a new description without the mark.
+- Say in your line what you changed. Start a new presentation only for a new topic.`;
+
 /** For maths, puzzles and step-by-step logic. */
 export const MATHS_PROMPT = `## Maths & exact logic
 - Exact logic/maths/Sudoku: check every constraint before answering (each row, column and 3x3 box holds 1–9 once). If a verified note gives the answer, use it verbatim.

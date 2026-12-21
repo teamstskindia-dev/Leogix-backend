@@ -10,6 +10,7 @@ import {
   FILES_PROMPT,
   MATHS_PROMPT,
   MEDIA_PROMPT,
+  SLIDES_PROMPT,
 } from './models.js';
 
 const CODING_TASKS: TaskType[] = ['coding', 'debugging', 'technical_analysis'];
@@ -45,13 +46,15 @@ export function systemPromptParts(p: {
   sudoku?: boolean;
   /** The chat has files the user attached. */
   hasFiles?: boolean;
+  /** A presentation to make or change (wantsSlides). */
+  slides?: boolean;
 }): { core: string; extras?: string } {
   const earlier = (p.history ?? []).slice(0, -1);
   const reply = earlier.findLast((m) => m.role === 'assistant')?.content ?? '';
   const previousAsk = earlier.findLast((m) => m.role === 'user')?.content ?? '';
   const extras = [
     (CODING_TASKS.includes(p.taskType) || CODING_WORDS.test(p.text) || CODE_BLOCK.test(reply)) && CODING_PROMPT,
-    (FILES_TASKS.includes(p.taskType) || FILES_WORDS.test(p.text) || FILE_BLOCK.test(reply)) && FILES_PROMPT,
+    p.slides ? SLIDES_PROMPT : (FILES_TASKS.includes(p.taskType) || FILES_WORDS.test(p.text) || FILE_BLOCK.test(reply)) && FILES_PROMPT,
     (MATHS_TASKS.includes(p.taskType) || p.sudoku || MATHS_WORDS.test(p.text)) && MATHS_PROMPT,
     // "can you make videos?", "image mat banao", a follow-up to a picture request, or media Leo made earlier
     (aboutMedia(p.text) || aboutMedia(previousAsk) || earlier.some((m) => m.content.includes('[Leo created a '))) && MEDIA_PROMPT,

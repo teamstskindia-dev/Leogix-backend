@@ -4,6 +4,13 @@ import { AiService, conversationContext, followUpSubject, isLeoPicture, newestPi
 // GIFs are made from the clip with ffmpeg; the tests decide what the conversion returns
 const gifMock = vi.hoisted(() => ({ videoToGif: vi.fn(async () => Buffer.from('GIF89a')) }));
 vi.mock('../videos/gif.js', () => gifMock);
+// The first frame of Leo's clip (ffmpeg on the real file): a fixed picture in these tests
+vi.mock('../videos/video-frames.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../videos/video-frames.js')>()),
+  firstFrame: vi.fn(async () => 'data:image/jpeg;base64,FIRST'),
+}));
+import { firstFrame } from '../videos/video-frames.js';
+import { IMAGE_MODELS_BY_STYLE } from '../images/image-models.js';
 import { CORE_SYSTEM_PROMPT, GREETING_SYSTEM_PROMPT, SYSTEM_PROMPT } from './models.js';
 import { RoutingError } from '../llm/layers/cost-optimizer.service.js';
 import { loadRoutingConfig } from '../llm/config/routing.config.js';
@@ -81,6 +88,7 @@ function makeService(prisma = makePrisma(), routeImpl?: () => Promise<any>) {
     latestGeneratedImages: vi.fn().mockResolvedValue([]),
     latestUserImages: vi.fn().mockResolvedValue([]),
     latestGeneratedVideo: vi.fn().mockResolvedValue(undefined),
+    previousVideo: vi.fn().mockResolvedValue(undefined),
     generatedReplies: vi.fn().mockResolvedValue([]),
     imageDataUrls: vi.fn().mockResolvedValue([]),
     createGenerated: vi.fn().mockResolvedValue({ id: 'img-1', name: 'leo-photo.png', kind: 'image', mimeType: 'image/png', size: 10 }),
@@ -1054,6 +1062,167 @@ describe('AiService image creation', () => {
     expect(images.intent.mock.calls[0][4]).toBe(true);
   });
 
+  describe('changing or continuing Leo\'s latest clip', () => {
+    const CLIP = { id: 'vid-0', kind: 'video', mimeType: 'video/mp4', userId: OWNER.id, storagePath: 'u/generated/vid-0.mp4', extractedText: 'A man in a blue shirt walks', createdAt: new Date('2026-12-16T10:00:00Z') };
+    const PREVIOUS = { url: 'https://files.test/vid-0.mp4', seconds: 4, hasAudio: true, aspectRatio: '16:9', lastFrame: 'data:image/jpeg;base64,LAST', shows: 'A man in a blue shirt walks' };
+    const withClip = () => {
+      const made = makeService();
+      (made.prisma.message as any).update = vi.fn().mockResolvedValue({});
+      made.attachments.latestGeneratedVideo.mockResolvedValue(CLIP);
+      made.attachments.previousVideo.mockResolvedValue(PREVIOUS);
+      made.images.intent.mockResolvedValue('edit');
+      return made;
+    };
+    const planned = (over: object) => ({ aspectRatio: '16:9', seconds: 4, audio: true, prompt: 'Change the shirt to red.', reply: 'Ye raha!', blocked: false, method: 'llm', ...over });
+
+    it('"shirt red kar do": the clip reaches the planner, and the saved prompt keeps what the clip shows', async () => {
+      const { service, attachments, videos } = withClip();
+      videos.plan.mockResolvedValue(planned({ previous: 'edit', sourceUrl: PREVIOUS.url }));
+      const prepared = await service.prepare(bannerChat('shirt red kar do'), OWNER as any);
+      const events = await collect(service.streamVideo(prepared as any));
+      expect(attachments.previousVideo).toHaveBeenCalledWith(CLIP);
+      expect(videos.plan.mock.calls[0][7]).toEqual(PREVIOUS);
+      expect(videos.generate.mock.calls[0][0].previous).toBe('edit');
+      expect(videos.generate.mock.calls[0][2]).toBeUndefined();
+      expect(attachments.createGenerated.mock.calls[0][4]).toBe('A man in a blue shirt walks Changed afterwards: Change the shirt to red.');
+      expect(events.some((e: any) => e.label === 'Editing your video…')).toBe(true);
+    });
+
+    it('"part 2": the new clip starts from the last frame of the one before', async () => {
+      const { service, videos } = withClip();
+      videos.plan.mockResolvedValue(planned({ previous: 'continue', prompt: 'The man sits down.' }));
+      const prepared = await service.prepare(bannerChat('iska part 2 banao'), OWNER as any);
+      await collect(service.streamVideo(prepared as any));
+      expect(videos.generate.mock.calls[0][2]).toBe('data:image/jpeg;base64,LAST');
+    });
+
+    it('"isko" in video mode means the clip, not an older picture; a newer picture or a GIF wins', async () => {
+      const { service, attachments } = withClip();
+      const ask = (mode: string) => service.prepare({ ...bannerChat('isko red karo'), mode } as any, OWNER as any);
+      attachments.imageDataUrls.mockResolvedValue(['data:image/png;base64,PIC']);
+      attachments.latestGeneratedImages.mockResolvedValue([{ id: 'p', kind: 'image', userId: OWNER.id, createdAt: new Date('2026-12-16T09:00:00Z') }]);
+      expect(((await ask('video')) as any).video).toMatchObject({ previousVideo: PREVIOUS, image: undefined });
+      expect(((await ask('gif')) as any).video).toMatchObject({ previousVideo: undefined, image: 'data:image/png;base64,PIC' });
+      attachments.latestGeneratedImages.mockResolvedValue([{ id: 'p', kind: 'image', userId: OWNER.id, createdAt: new Date('2026-12-16T11:00:00Z') }]);
+      expect(((await ask('video')) as any).video).toMatchObject({ previousVideo: undefined, image: 'data:image/png;base64,PIC' });
+    });
+
+    it('an unreadable clip falls back to a new one, and the intent model being down does not lose the edit', async () => {
+      const { service, attachments, images } = withClip();
+      images.intent.mockResolvedValue(null);
+      expect(((await service.prepare(bannerChat('shirt ka colour red karo'), OWNER as any)) as any).video.previousVideo).toEqual(PREVIOUS);
+      attachments.previousVideo.mockResolvedValue(undefined);
+      expect(((await service.prepare(bannerChat('shirt ka colour red karo'), OWNER as any)) as any).video.previousVideo).toBeUndefined();
+    });
+
+    it('a clip that should have sound but has none says so and is not counted', async () => {
+      const { service, videos, quota } = withClip();
+      videos.generate.mockResolvedValue({ data: Buffer.from('v'), mediaType: 'video/mp4', model: { id: 'm', name: 'M' }, seconds: 4, latencyMs: 1, fallbackCount: 0, missingSound: true });
+      videos.plan.mockResolvedValue(planned({}));
+      const prepared = await service.prepare(bannerChat('ek aur video banao'), OWNER as any);
+      const events = await collect(service.streamVideo(prepared as any));
+      expect(events.find((e: any) => e.type === 'chunk')).toMatchObject({ content: expect.stringContaining('awaaz nahi aa paayi') });
+      expect(quota.releaseMedia).toHaveBeenCalled();
+    });
+
+    describe('a photo sent right after the clip: the face from it put into the clip', () => {
+      const PHOTO = '0b6f6c1e-3c7a-4a52-9d0b-7a1c2e4f5a61';
+      const STORED = { ...PREVIOUS, data: Buffer.from('clip') };
+      const INSTRUCTION = 'Replace the face of the man in the first image with the face of the person in the second image.';
+      const withPhoto = (content: string) => {
+        const made = withClip();
+        made.attachments.previousVideo.mockResolvedValue(STORED);
+        made.attachments.findOwned.mockResolvedValue(new Map([[PHOTO, { id: PHOTO, kind: 'image', name: 'me.jpg' }]]));
+        made.attachments.imageDataUrls.mockResolvedValue(['data:image/jpeg;base64,FACE']);
+        const ask = () => made.service.prepare({ conversationId: CONV_ID, messages: [{ role: 'user', content, attachmentIds: [PHOTO] }] } as any, OWNER as any);
+        return { ...made, ask };
+      };
+
+      it('"is face ko video wale aadmi ki jagah laga do": the clip goes to the planner with the photo, not dropped', async () => {
+        const { service, attachments, videos, ask } = withPhoto('is face ko video wale aadmi ki jagah laga do');
+        videos.plan.mockResolvedValue(planned({ prompt: 'A man in a blue shirt walks', faceSwap: { instruction: INSTRUCTION }, usePicture: true }));
+        const prepared = await ask();
+        expect('video' in prepared).toBe(true);
+        expect(attachments.previousVideo).toHaveBeenCalledWith(CLIP);
+        expect((prepared as any).video).toMatchObject({ image: 'data:image/jpeg;base64,FACE', previousVideo: STORED });
+        await collect(service.streamVideo(prepared as any));
+        expect(videos.plan.mock.calls[0][1]).toBe(true);
+        expect(videos.plan.mock.calls[0][7]).toEqual(STORED);
+      });
+
+      it('the clip’s first frame gets the face (Nano Banana), and the new clip starts from that frame', async () => {
+        const { service, images, videos, tracker, attachments, ask } = withPhoto('is face ko video wale aadmi ki jagah laga do');
+        videos.plan.mockResolvedValue(planned({ prompt: 'A man in a blue shirt walks', faceSwap: { instruction: INSTRUCTION }, usePicture: true }));
+        const events = await collect(service.streamVideo((await ask()) as any));
+        expect(firstFrame).toHaveBeenCalledWith(STORED.data);
+        expect(images.generate.mock.calls[0][0]).toMatchObject({ style: 'edit', prompt: INSTRUCTION, modelId: IMAGE_MODELS_BY_STYLE.edit[0].id, aspectRatio: '16:9' });
+        expect(images.generate.mock.calls[0][2]).toEqual(['data:image/jpeg;base64,FIRST', 'data:image/jpeg;base64,FACE']);
+        expect(videos.generate.mock.calls[0][2]).toBe(`data:image/png;base64,${Buffer.from('x').toString('base64')}`);
+        expect(tracker.recordImage.mock.calls[0][0].requestId).toMatch(/:face-frame$/);
+        expect(tracker.recordImage.mock.calls[0][1]).toMatchObject({ status: 'success', costUsd: 0.039 });
+        expect(tracker.recordVideo.mock.calls[0][1].reason).toContain('with the face from the photo');
+        expect(events.some((e: any) => e.label === 'Putting the face into your video…')).toBe(true);
+        // A new clip of the scene, not a change of the old one: saved with its own description
+        expect(attachments.createGenerated.mock.calls[0][4]).toBe('A man in a blue shirt walks');
+      });
+
+      it('the face can’t be put in: no clip is made, the allowance is given back and the user is told', async () => {
+        const { service, images, videos, tracker, quota, ask } = withPhoto('is face ko video wale aadmi ki jagah laga do');
+        videos.plan.mockResolvedValue(planned({ faceSwap: { instruction: INSTRUCTION }, usePicture: true }));
+        images.generate.mockRejectedValue(new Error('image model down'));
+        const events = await collect(service.streamVideo((await ask()) as any));
+        expect(videos.generate).not.toHaveBeenCalled();
+        expect(tracker.recordImage.mock.calls[0][1]).toMatchObject({ status: 'failed', errorKind: 'image_failed' });
+        expect(tracker.recordVideo.mock.calls[0][1]).toMatchObject({ status: 'failed', reason: expect.stringContaining('face frame') });
+        expect(quota.releaseMedia).toHaveBeenCalled();
+        expect(events.some((e: any) => e.type === 'videos')).toBe(false);
+      });
+
+      it('the planner says it is a new video of the person: the photo starts it, nothing else changes', async () => {
+        const { service, images, videos, ask } = withPhoto('is photo wale ka video banao');
+        images.intent.mockResolvedValue('animate');
+        videos.plan.mockResolvedValue(planned({ prompt: 'The person waves.' }));
+        await collect(service.streamVideo((await ask()) as any));
+        expect(images.generate).not.toHaveBeenCalled();
+        expect(videos.generate.mock.calls[0][2]).toBe('data:image/jpeg;base64,FACE');
+      });
+
+      it('a photo with a picture change ("isko black and white karo") is still a picture edit', async () => {
+        const { ask } = withPhoto('isko black and white karo');
+        expect('image' in (await ask())).toBe(true);
+      });
+    });
+
+    describe('a change made with ffmpeg on the clip (words, no sound, shorter, another shape)', () => {
+      const STORED = { ...PREVIOUS, data: Buffer.from('clip') };
+      const LOCAL = { kind: 'text', text: 'AK Khushboo', position: 'bottom' };
+      const edited = { data: Buffer.from('edited'), mediaType: 'video/mp4', model: { id: 'local/ffmpeg', name: 'ffmpeg (no AI model)' }, seconds: 4, costUsd: 0, latencyMs: 300, fallbackCount: 0 };
+
+      it('"AK Khushboo likh do": the file is changed, no video model is called, nothing paid', async () => {
+        const { service, attachments, videos, tracker } = withClip();
+        attachments.previousVideo.mockResolvedValue(STORED);
+        (videos as any).editLocally = vi.fn().mockResolvedValue(edited);
+        videos.plan.mockResolvedValue(planned({ localEdit: LOCAL, modelId: 'local/ffmpeg', prompt: 'Written on the clip (bottom): "AK Khushboo".' }));
+        const events = await collect(service.streamVideo((await service.prepare(bannerChat('neeche AK Khushboo likh do'), OWNER as any)) as any));
+        expect((videos as any).editLocally).toHaveBeenCalledWith(expect.objectContaining({ localEdit: LOCAL }), STORED.data);
+        expect(videos.generate).not.toHaveBeenCalled();
+        expect(tracker.recordVideo.mock.calls[0][1]).toMatchObject({ status: 'success', costUsd: 0, candidates: ['local/ffmpeg'], finalModel: 'local/ffmpeg', reason: expect.stringContaining('changed with ffmpeg') });
+        expect(attachments.createGenerated.mock.calls[0][4]).toBe('A man in a blue shirt walks Changed afterwards: Written on the clip (bottom): "AK Khushboo".');
+        expect(events.some((e: any) => e.label === 'Editing your video…')).toBe(true);
+      });
+
+      it('the clip’s file could not be read: nothing is made, the allowance is given back', async () => {
+        const { service, videos, quota } = withClip();
+        (videos as any).editLocally = vi.fn().mockResolvedValue(edited);
+        videos.plan.mockResolvedValue(planned({ localEdit: LOCAL, modelId: 'local/ffmpeg' }));
+        await collect(service.streamVideo((await service.prepare(bannerChat('neeche AK Khushboo likh do'), OWNER as any)) as any));
+        expect((videos as any).editLocally).not.toHaveBeenCalled();
+        expect(videos.generate).not.toHaveBeenCalled();
+        expect(quota.releaseMedia).toHaveBeenCalled();
+      });
+    });
+  });
+
   it('a pasted "… Diwali video banao" stays a video even if the intent model says picture', async () => {
     const { service, images } = makeService();
     images.intent.mockResolvedValue('create');
@@ -1918,5 +2087,181 @@ describe('context for picture requests (follow-ups and earlier messages)', () =>
     await collect(service.streamImage(prepared as any));
     expect(tracker.recordImage.mock.calls[0][1]).toMatchObject({ promptType: 'Logo', promptTypeSimilarity: 0.52, promptTypeRouted: true });
     expect(tracker.recordImage.mock.calls[0][1].reason).toContain('type #16 Logo');
+  });
+});
+
+describe('presentations (PowerPoint)', () => {
+  const SONNET = { id: 'anthropic/claude-sonnet-5.5', name: 'Claude Sonnet 5.5', available: true, contextWindow: 1_000_000, quality: { writing: 9.5 }, pricing: { source: 'live' } };
+  const route = async () => ({ ...fakeDecision, classification: { taskType: 'writing', complexity: 'medium', estimatedInputTokens: 900 } });
+  const withSonnet = (prisma = makePrisma()) => {
+    const made = makeService(prisma, route);
+    (made.service as any).registry = { getModels: () => [SONNET], computeCost: () => 0.05 };
+    return made;
+  };
+  const ask = (messages: { role: 'user' | 'assistant'; content: string }[], extra: Record<string, unknown> = {}) => ({ conversationId: CONV_ID, messages, ...extra });
+  const DECK = '```pptx\ntheme: corporate\n# AI in India\nlayout: cover\nphoto: Engineers in a bright office\n# Growth\nlayout: points\n- Jobs: more roles\n```';
+  const streamOf = (chunks: string[]) =>
+    async function* () {
+      yield { type: 'model', candidate: fakeDecision.selected };
+      for (const c of chunks) yield { type: 'delta', content: c };
+      yield { type: 'done', result: { content: chunks.join(''), candidate: fakeDecision.selected, usage: {}, aborted: false } };
+    };
+
+  it('a presentation is written by Sonnet with the slides rules; the router\'s pick is the backup', async () => {
+    const { service } = withSonnet();
+    const prepared = await service.prepareChat(ask([{ role: 'user', content: 'AI pe 5 slide ki ppt bana do' }]), OWNER as any);
+    expect(prepared.decision.selected.model.id).toBe('anthropic/claude-sonnet-5.5');
+    expect(prepared.decision.fallbacks.map((f: any) => f.model.id)).toEqual(['openai/gpt-oss-20b']);
+    expect(prepared.decision.maxOutputTokens).toBe(16_000);
+    expect(prepared.progressLabel).toBe('Making your slides');
+    expect(systemOf(prepared)).toContain('## Presentations (PowerPoint)');
+    expect(systemOf(prepared)).not.toContain('## Written & downloadable files');
+    expect(prepared.slides).toEqual({ userId: OWNER.id, photos: new Set() });
+  });
+
+  it('other messages, and a model the user picked, keep the router\'s choice', async () => {
+    const { service } = withSonnet();
+    const poem = await service.prepareChat(ask([{ role: 'user', content: 'help me write a poem' }]), OWNER as any);
+    expect(poem.decision.selected.model.id).toBe('openai/gpt-oss-20b');
+    expect(poem.slides).toBeUndefined();
+    const pinned = await service.prepareChat(ask([{ role: 'user', content: 'AI pe 5 slide ki ppt bana do' }], { model: 'openai/gpt-oss-120b' }), OWNER as any);
+    expect(pinned.decision.selected.model.id).toBe('openai/gpt-oss-20b');
+  });
+
+  it('"ppt with images bana do" is a presentation, not a picture', async () => {
+    const { service, images } = withSonnet();
+    const prepared = await service.prepare(ask([{ role: 'user', content: 'AI pe ek ppt with images bana do' }]) as any, OWNER as any);
+    expect('image' in prepared).toBe(false);
+    expect((prepared as any).slides).toBeDefined();
+    expect(images.plan).not.toHaveBeenCalled();
+  });
+
+  it('"dark theme karo" right after a deck changes that deck, with Sonnet, keeping its photos', async () => {
+    const { service } = withSonnet();
+    const id = '0b6f2c1e-4a3d-4f0e-9a51-6d2b8c7e1f00';
+    const deck = DECK.replace('bright office', `bright office [ready:${id}]`);
+    const prepared = await service.prepareChat(
+      ask([{ role: 'user', content: 'AI pe ppt bana do' }, { role: 'assistant', content: `Ye rahi PPT.\n\n${deck}` }, { role: 'user', content: 'dark theme karo' }]),
+      OWNER as any,
+    );
+    expect(prepared.decision.selected.model.id).toBe('anthropic/claude-sonnet-5.5');
+    expect(prepared.slides?.photos).toEqual(new Set([id]));
+  });
+
+  it('a photo line starts the photo while the deck is written; it is saved under the id in the deck and joins the reply', async () => {
+    const prisma = makePrisma();
+    const { service, gateway, images, attachments, quota, tracker } = withSonnet(prisma);
+    gateway.stream.mockImplementation(streamOf(['Ye rahi aapki PPT.\n\n', DECK.slice(0, 70), DECK.slice(70)]));
+    const prepared = await service.prepareChat(ask([{ role: 'user', content: 'AI pe 2 slide ki ppt bana do' }]), OWNER as any);
+    const events: any[] = [];
+    for await (const ev of service.streamChat(prepared)) events.push(ev);
+
+    const shown = events.filter((e) => e.type === 'chunk').map((e) => e.content).join('');
+    const id = /photo: Engineers in a bright office \[ready:([0-9a-f-]{36})\]\n/.exec(shown)?.[1];
+    expect(id).toBeDefined();
+    expect(images.generate).toHaveBeenCalledWith(expect.objectContaining({ aspectRatio: '3:4', rankedModelIds: ['google/gemini-nano-banana-2.1'] }), 'free', [], expect.anything());
+    expect(quota.reserveMedia).toHaveBeenCalledWith(expect.anything(), 'image');
+    expect(attachments.createGenerated).toHaveBeenCalledWith(OWNER.id, expect.any(Buffer), 'image/png', expect.stringMatching(/^leo-slide-/), 'Engineers in a bright office', { id, kind: 'slide' });
+    expect(attachments.linkToMessage).toHaveBeenLastCalledWith(OWNER.id, [id], prepared.replyId);
+    expect(tracker.recordImage.mock.calls[0][1]).toMatchObject({ status: 'success', finalModel: 'google/gemini-nano-banana-2.1' });
+    expect(events).toContainEqual({ type: 'status', status: 'generating_image', label: 'Adding photos to your slides…' });
+    expect(prisma.message.create).toHaveBeenLastCalledWith({ data: expect.objectContaining({ role: 'assistant', content: shown }) });
+    expect(prisma.message.update).not.toHaveBeenCalled();
+  });
+
+  it('a photo that could not be made: its mark comes off the saved deck and the picture is not counted', async () => {
+    const prisma = makePrisma();
+    const { service, gateway, images, attachments, quota } = withSonnet(prisma);
+    images.generate.mockRejectedValue(new Error('provider down'));
+    gateway.stream.mockImplementation(streamOf(['Ye rahi aapki PPT.\n\n', DECK]));
+    const prepared = await service.prepareChat(ask([{ role: 'user', content: 'AI pe 2 slide ki ppt bana do' }]), OWNER as any);
+    for await (const _ of service.streamChat(prepared)) void _;
+
+    expect(attachments.createGenerated).not.toHaveBeenCalled();
+    expect(quota.releaseMedia).toHaveBeenCalledWith('image:key');
+    const saved = prisma.message.update.mock.calls.at(-1)?.[0];
+    expect(saved?.where).toEqual({ id: prepared.replyId });
+    expect(saved?.data.content).toContain('photo: Engineers in a bright office\n');
+    expect(saved?.data.content).not.toContain('[ready:');
+  });
+
+  it('no photos outside a saved chat: the slides are drawn without', async () => {
+    const { service, gateway, images } = withSonnet();
+    gateway.stream.mockImplementation(streamOf([DECK]));
+    const prepared = await service.prepareChat({ messages: [{ role: 'user', content: 'AI pe 2 slide ki ppt bana do' }] }, OWNER as any);
+    let shown = '';
+    for await (const ev of service.streamChat(prepared)) if (ev.type === 'chunk') shown += ev.content;
+    expect(images.generate).not.toHaveBeenCalled();
+    expect(shown).toContain('photo: Engineers in a bright office\n');
+    expect(shown).not.toContain('[ready:');
+  });
+});
+
+describe('a scene with no picture or video named ("create a man standing on truck roof")', () => {
+  const QUESTION = 'Would you like an image or a video of this? Just reply "image" or "video" and I\'ll make it.';
+  const scene = "create a cat on car's hood...";
+  const collect = async (gen: AsyncGenerator<any>) => {
+    const out: any[] = [];
+    for await (const e of gen) out.push(e);
+    return out;
+  };
+
+  it('Leo asks whether it should be an image or a video, without calling a model for the answer', async () => {
+    const { service, images, gateway } = makeService();
+    images.intent.mockResolvedValue('create');
+    const prepared = await service.prepare({ conversationId: CONV_ID, messages: [{ role: 'user', content: scene }] } as any, OWNER as any);
+    expect('image' in prepared || 'video' in prepared).toBe(false);
+    const events = await collect(service.streamChat(prepared as any));
+    expect(events.filter((e) => e.type === 'chunk').map((e) => e.content).join('')).toBe(QUESTION);
+    expect(gateway.stream).not.toHaveBeenCalled();
+    expect(images.generate).not.toHaveBeenCalled();
+  });
+
+  it('asks in Hinglish for a Hinglish message, and also when the intent model reads a clip', async () => {
+    const { service, images } = makeService();
+    images.intent.mockResolvedValue('video');
+    const prepared = await service.prepare({ conversationId: CONV_ID, messages: [{ role: 'user', content: 'ek ladka bike chalate hue bana do' }] } as any, OWNER as any);
+    expect((prepared as any).fixedReply).toMatch(/^Aap iski image chahte ho ya video\?/);
+  });
+
+  it('something that is not a scene ("create a plan for my trip") is answered as before', async () => {
+    const { service, images } = makeService();
+    images.intent.mockResolvedValue('none');
+    const prepared = await service.prepare({ conversationId: CONV_ID, messages: [{ role: 'user', content: 'create a plan for my Goa trip' }] } as any, OWNER as any);
+    expect((prepared as any).fixedReply).toBeUndefined();
+  });
+
+  it('a guest is not asked (guests cannot make pictures)', async () => {
+    const { service, images } = makeService();
+    images.intent.mockResolvedValue('create');
+    const prepared = await service.prepare({ messages: [{ role: 'user', content: scene }] } as any);
+    expect((prepared as any).fixedReply).toBeUndefined();
+    expect(images.intent).not.toHaveBeenCalled();
+  });
+
+  const answered = (answer: string) => ({
+    conversationId: CONV_ID,
+    messages: [
+      { role: 'user', content: scene },
+      { role: 'assistant', content: QUESTION },
+      { role: 'user', content: answer },
+    ],
+  });
+
+  it('"image": the picture of the scene asked for before is made', async () => {
+    const { service, images } = makeService();
+    const prepared = await service.prepare(answered('image') as any, OWNER as any);
+    expect('image' in prepared).toBe(true);
+    expect(images.intent).not.toHaveBeenCalled();
+    await collect(service.streamImage(prepared as any));
+    const [, , , , , context] = images.plan.mock.calls[0];
+    expect(context).toContain(`Make what the user asked for just before: "${scene}"`);
+  });
+
+  it('"video": a clip of that scene is made', async () => {
+    const { service } = makeService();
+    const prepared = await service.prepare(answered('video') as any, OWNER as any);
+    expect('video' in prepared).toBe(true);
+    expect((prepared as any).video.context).toContain(`Make what the user asked for just before: "${scene}"`);
   });
 });

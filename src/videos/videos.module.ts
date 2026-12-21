@@ -5,10 +5,12 @@ import { VideoAnalyticsService } from './video-analytics.service.js';
 import { VideoIntelligenceService } from './video-intelligence.service.js';
 import { loadVideoIntelligenceConfig, VIDEO_INTELLIGENCE_CONFIG } from './video-intelligence.config.js';
 import { VIDEO_MODEL_OVERRIDE_WARNINGS } from './video-models.js';
+import { VideoPromptTypeService } from './prompt-types/video-prompt-type.service.js';
 
 /**
  * Video creation in chat (OpenRouter Video API), with model routing, a quality check of each clip,
- * one cost-limited retry and analytics. LlmModule and PrismaModule are global.
+ * one cost-limited retry and analytics. Video prompt types (pgvector, next to the text and image ones)
+ * rank the models for each kind of clip. LlmModule and PrismaModule are global.
  */
 @Module({
   providers: [
@@ -20,10 +22,11 @@ import { VIDEO_MODEL_OVERRIDE_WARNINGS } from './video-models.js';
       },
     },
     VideoAnalyticsService,
+    VideoPromptTypeService,
     VideoQualityService,
     VideoGenerationService,
     VideoIntelligenceService,
   ],
-  exports: [VideoGenerationService, VideoIntelligenceService, VideoAnalyticsService],
+  exports: [VideoGenerationService, VideoIntelligenceService, VideoAnalyticsService, VideoPromptTypeService],
 })
 export class VideosModule {}
