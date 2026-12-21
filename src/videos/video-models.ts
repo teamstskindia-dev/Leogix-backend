@@ -31,7 +31,7 @@ export interface VideoModel {
   name: string;
   // What the planner reads when it picks a model for a request
   bestFor: string;
-  resolution: '480p' | '720p';
+  resolution: '360p' | '480p' | '720p';
   // Price per second of SILENT video at that resolution
   usdPerSecond: number;
   // Price per second with sound, when the model makes sound and it costs more
@@ -50,6 +50,9 @@ export interface VideoModel {
   negativePromptProvider?: string;
   // Can start from a picture ("animate this photo")
   acceptsImage: boolean;
+  // Also takes a picture as the LAST frame (frame_type "last_frame", OpenRouter /videos/models).
+  // A face put into Leo's clip is sent as the first and the last frame, so the face can't drift away
+  lastFrame?: boolean;
   // false: refuses a starting picture that shows a real person (most user photos do)
   realPeopleInPicture?: boolean;
   ratings: VideoRatings;
@@ -61,6 +64,9 @@ const range = (from: number, to: number) => Array.from({ length: to - from + 1 }
  * Text-to-video models on OpenRouter's Video API. Prices and times were measured on the same
  * 5-second prompt (October 2026): Grok Lite $0.15 / 33s, Veo Lite $0.20 / 61s (4s, with sound),
  * Seedance Mini $0.38 / 94s, Seedance Fast $0.21 / 101s, Wan 3.0 $0.21 / 109s.
+ * Sound: OpenRouter's catalog (16 Dec 2026) lists generate_audio for all five, at the same price as
+ * silent for Seedance and Wan. Their audio ratings are starting values, not yet tested side by side:
+ * Seedance stays below the 4 a clip with sound needs, so it is a backup and never replaces Veo there.
  * Defaults only: VIDEO_MODEL_OVERRIDES changes prices, ratings and on/off without a deploy, and the
  * actual cost OpenRouter reports (usage.cost) is what the logs record.
  */
@@ -99,56 +105,84 @@ export const VIDEO_MODELS = {
     audioParam: true,
     negativePromptProvider: 'google-vertex',
     acceptsImage: true,
+    lastFrame: true,
     ratings: { realism: 5, motion: 5, cinematic: 4, animation: 3, detail: 4, adherence: 4, audio: 5 },
   },
   seedanceMini: {
     id: 'bytedance/seedance-2.0-mini',
     name: 'Seedance 2.0 Mini',
-    bestFor: 'smooth cinematic camera moves and fine detail at 720p; product shots, ads, travel',
+    bestFor: 'smooth cinematic camera moves and fine detail at 720p, with sound; product shots, ads, travel',
     resolution: '720p',
     usdPerSecond: 0.076,
     durations: range(4, 15),
     aspectRatios: ['16:9', '9:16', '1:1'],
     seconds: 95,
-    audio: false,
+    audio: true,
     audioParam: true,
     acceptsImage: true,
+    lastFrame: true,
     // Seen 27 Nov 2026: HTTP 400 "the input image may contain real person" for a user's photo
     realPeopleInPicture: false,
-    ratings: { realism: 4, motion: 4, cinematic: 5, animation: 3, detail: 5, adherence: 4, audio: 0 },
+    ratings: { realism: 4, motion: 4, cinematic: 5, animation: 3, detail: 5, adherence: 4, audio: 3 },
   },
   seedanceFast: {
     id: 'bytedance/seedance-2.0-fast',
     name: 'Seedance 2.0 Fast',
-    bestFor: 'cinematic motion at a lower 480p resolution',
+    bestFor: 'cinematic motion with sound at a lower 480p resolution',
     resolution: '480p',
     usdPerSecond: 0.042,
     durations: range(4, 15),
     aspectRatios: ['16:9', '9:16', '1:1'],
     seconds: 100,
-    audio: false,
+    audio: true,
     audioParam: true,
     acceptsImage: true,
+    lastFrame: true,
     // Same ByteDance input filter as Seedance Mini
     realPeopleInPicture: false,
-    ratings: { realism: 4, motion: 4, cinematic: 4, animation: 3, detail: 3, adherence: 4, audio: 0 },
+    ratings: { realism: 4, motion: 4, cinematic: 4, animation: 3, detail: 3, adherence: 4, audio: 3 },
   },
   wan3: {
     id: 'alibaba/wan-3.0',
     name: 'Wan 3.0',
-    bestFor: 'animation, anime, cartoon and stylised art in motion (480p)',
+    bestFor: 'animation, anime, cartoon and stylised art in motion, with sound (480p)',
     resolution: '480p',
     usdPerSecond: 0.05,
     durations: range(2, 30),
     aspectRatios: ['16:9', '9:16', '1:1'],
     seconds: 110,
-    audio: false,
-    // Not confirmed in OpenRouter's catalog: never sent
-    audioParam: false,
+    audio: true,
+    audioParam: true,
     acceptsImage: true,
-    ratings: { realism: 2, motion: 3, cinematic: 3, animation: 5, detail: 3, adherence: 3, audio: 0 },
+    lastFrame: true,
+    ratings: { realism: 2, motion: 3, cinematic: 3, animation: 5, detail: 3, adherence: 3, audio: 4 },
   },
 } satisfies Record<string, VideoModel>;
+
+/**
+ * Changes a clip Leo already made ("make the shirt red", "Hindi audio"): the clip itself goes to the
+ * model, so everything the user did not mention stays. Kept out of VIDEO_MODELS: new clips are never
+ * routed to it. Prices from OpenRouter /videos/models (16 Dec 2026); always with sound (the API
+ * rejects generate_audio: false), so a silent clip gets its sound track removed afterwards.
+ * VIDEO_MODEL_OVERRIDES='{"google/gemini-omni-1.2-flash":{"enabled":false}}' turns editing off
+ * (a change is then a new clip of the same scene, as before).
+ */
+export const VIDEO_EDIT_MODEL: VideoModel & { lowRes: Pick<VideoModel, 'resolution' | 'usdPerSecond'> } = {
+  id: 'google/gemini-omni-1.2-flash',
+  name: 'Gemini Omni 1.2 Flash',
+  bestFor: 'changing an existing clip',
+  resolution: '720p',
+  usdPerSecond: 0.0695,
+  // Used when 720p is over the plan's budget (Free: a 4 s edit is $0.28 at 720p, $0.09 at 360p)
+  lowRes: { resolution: '360p', usdPerSecond: 0.0232 },
+  durations: range(3, 15),
+  aspectRatios: ['16:9', '9:16'],
+  seconds: 90,
+  audio: true,
+  audioParam: false,
+  acceptsImage: true,
+  ratings: { realism: 4, motion: 4, cinematic: 4, animation: 4, detail: 4, adherence: 4, audio: 4 },
+};
 
 /** One model's settings from VIDEO_MODEL_OVERRIDES; `enabled: false` takes it out of use. */
 export type VideoModelOverride = Partial<Pick<VideoModel, 'usdPerSecond' | 'usdPerSecondAudio' | 'seconds' | 'audio' | 'bestFor'>> & {
@@ -205,14 +239,18 @@ export function applyVideoModelOverrides(models: VideoModel[], raw: string | und
   return { models: out, warnings };
 }
 
-const overridden = applyVideoModelOverrides(Object.values(VIDEO_MODELS), process.env.VIDEO_MODEL_OVERRIDES);
+const overridden = applyVideoModelOverrides([...Object.values(VIDEO_MODELS), VIDEO_EDIT_MODEL], process.env.VIDEO_MODEL_OVERRIDES);
 export const VIDEO_MODEL_OVERRIDE_WARNINGS = overridden.warnings;
 // VIDEO_MODELS.x and the list share the same (overridden) objects
 for (const m of overridden.models) {
-  const target = Object.values(VIDEO_MODELS).find((v) => v.id === m.id);
+  const target = [...Object.values(VIDEO_MODELS), VIDEO_EDIT_MODEL].find((v) => v.id === m.id);
   if (target) Object.assign(target, m);
 }
-export const VIDEO_MODEL_LIST: VideoModel[] = overridden.models.map((m) => Object.values(VIDEO_MODELS).find((v) => v.id === m.id) ?? m);
+// false when VIDEO_MODEL_OVERRIDES turns the edit model off
+export const VIDEO_EDITING_ENABLED = overridden.models.some((m) => m.id === VIDEO_EDIT_MODEL.id);
+export const VIDEO_MODEL_LIST: VideoModel[] = overridden.models
+  .filter((m) => m.id !== VIDEO_EDIT_MODEL.id)
+  .map((m) => Object.values(VIDEO_MODELS).find((v) => v.id === m.id) ?? m);
 
 /** Most money one video may cost per plan (env VIDEO_MAX_COST_FREE_USD / VIDEO_MAX_COST_PRO_USD); guests get none. */
 export function videoBudgetUsd(tier: UserTier, env: Record<string, string | undefined> = process.env): number {
@@ -240,9 +278,14 @@ export function closestDuration(model: VideoModel, wanted: number, max: number, 
   });
 }
 
-/** How long this model makes the clip for this plan: a length the user wrote rounds up on a tie. */
-export const clipSeconds = (model: VideoModel, plan: { seconds: number; askedSeconds?: number }, tier: UserTier) =>
-  closestDuration(model, plan.seconds, maxVideoSeconds(tier), plan.askedSeconds !== undefined);
+/**
+ * How long this model makes the clip for this plan: a length the user wrote rounds up on a tie.
+ * An edit keeps the length of the clip it changes, whatever the plan's limit for new clips.
+ */
+export const clipSeconds = (model: VideoModel, plan: { seconds: number; askedSeconds?: number; previous?: 'edit' | 'continue' }, tier: UserTier) =>
+  plan.previous === 'edit'
+    ? closestDuration(model, plan.seconds, Infinity)
+    : closestDuration(model, plan.seconds, maxVideoSeconds(tier), plan.askedSeconds !== undefined);
 
 /**
  * Estimated price of a clip. `audio` undefined = the most the clip could cost (budget checks made
@@ -263,6 +306,18 @@ export function affordableVideoModels(tier: UserTier, seconds: number, fromImage
   const budget = videoBudgetUsd(tier);
   const max = maxVideoSeconds(tier);
   return VIDEO_MODEL_LIST.filter((m) => (!fromImage || m.acceptsImage) && videoCostUsd(m, closestDuration(m, seconds, max, longerOnTie), audio) <= budget + 1e-9);
+}
+
+/**
+ * The model that changes a clip of `seconds` for this plan: 720p when the budget allows, else 360p.
+ * Undefined when neither fits or editing is turned off.
+ */
+export function editVideoModel(tier: UserTier, seconds: number): VideoModel | undefined {
+  if (!VIDEO_EDITING_ENABLED) return undefined;
+  const budget = videoBudgetUsd(tier);
+  const { lowRes, ...model } = VIDEO_EDIT_MODEL;
+  const length = closestDuration(model, seconds, Infinity);
+  return [model, { ...model, ...lowRes, usdPerSecondAudio: undefined }].find((m) => videoCostUsd(m, length) <= budget + 1e-9);
 }
 
 export const findVideoModel = (id: string) => VIDEO_MODEL_LIST.find((m) => m.id === id);

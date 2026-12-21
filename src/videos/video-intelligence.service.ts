@@ -79,8 +79,9 @@ export class VideoIntelligenceService {
 
     const canCheck = this.config.evalMode !== 'off' && !this.quality.unavailable();
     // Only make the user wait for a check when its result could pay for itself (a retry is possible)
+    // An edited clip is never made again by itself: a retry would be planned as a new clip
     const retryPossible =
-      canCheck && this.config.evalMode === 'retry' && this.config.maxAutoRetries > 0 && this.cheapestRetryCost(plan, tier, !!image, first.model) <= limit - firstSpend + 1e-9;
+      canCheck && plan.previous !== 'edit' && this.config.evalMode === 'retry' && this.config.maxAutoRetries > 0 && this.cheapestRetryCost(plan, tier, !!image, first.model) <= limit - firstSpend + 1e-9;
 
     if (!retryPossible) {
       const done: IntelligentVideo = { ...first, totalCostUsd: first.costUsd, retryCount: 0, prompt: plan.prompt };
@@ -216,7 +217,7 @@ export class VideoIntelligenceService {
       modelId,
       routingMode: plan.routingMode ?? 'legacy',
       routeReason:
-        [plan.routeReason, r.video?.failures?.length ? `failed first: ${r.video.failures.join('; ')}` : '', plan.plannerError ? `planner failed: ${plan.plannerError}` : '']
+        [plan.routeReason, r.video?.failures?.length ? `failed first: ${r.video.failures.join('; ')}` : '', r.video?.missingSound ? 'no sound track in the clip' : '', plan.plannerError ? `planner failed: ${plan.plannerError}` : '']
           .filter(Boolean)
           .join(' | ') || 'planner / default order',
       plannerModelId: plan.plannerModelId,

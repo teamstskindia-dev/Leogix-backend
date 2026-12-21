@@ -30,6 +30,11 @@ ARG GIT_SHA=unknown
 ENV NODE_ENV=production \
     PORT=8080 \
     GIT_SHA=${GIT_SHA}
+# A font for words written on a video with ffmpeg ("AK Khushboo likh do"); without one that change
+# goes to the edit model instead (see canDrawText in src/videos/video-frames.ts)
+RUN apt-get update \
+  && apt-get install -y --no-install-recommends fonts-dejavu-core \
+  && rm -rf /var/lib/apt/lists/*
 COPY --from=deps --chown=node:node /app/node_modules ./node_modules
 COPY --from=build --chown=node:node /app/dist ./dist
 # package.json carries "type": "module"; prisma files are used by `prisma migrate deploy`

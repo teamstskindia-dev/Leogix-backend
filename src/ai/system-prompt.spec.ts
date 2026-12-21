@@ -7,6 +7,7 @@ import {
   FILES_PROMPT,
   MATHS_PROMPT,
   MEDIA_PROMPT,
+  SLIDES_PROMPT,
   SYSTEM_PROMPT,
 } from './models.js';
 import { systemPromptParts } from './system-prompt.js';
@@ -31,6 +32,12 @@ describe('systemPromptParts', () => {
     expect(extrasFor({ taskType: 'writing', text: 'leave ke liye likh do' })).toContain(FILES_PROMPT);
     expect(extrasFor({ taskType: 'general', text: 'monthly budget ki excel sheet bana do' })).toContain(FILES_PROMPT);
     expect(extrasFor({ taskType: 'general', text: 'make a 5 slide presentation on AI' })).toContain(FILES_PROMPT);
+  });
+
+  it('a presentation gets the slides rules instead of the file rules', () => {
+    const slides = extrasFor({ taskType: 'writing', text: 'make a 5 slide presentation on AI', slides: true });
+    expect(slides).toContain(SLIDES_PROMPT);
+    expect(slides).not.toContain(FILES_PROMPT);
   });
 
   it('adds the maths rules for maths, logic and Sudoku', () => {

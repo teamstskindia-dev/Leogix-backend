@@ -1,5 +1,5 @@
 import type { VideoAspectRatio } from './video-models.js';
-import { asksYesOrNo, isHindiOrHinglish } from '../images/image-intent.js';
+import { asksYesOrNo, isHindiOrHinglish, isImageEditRequest } from '../images/image-intent.js';
 
 const SPOKEN_LANGUAGES: [string, RegExp][] = [
   ['English', /\benglish\b|अंग्रेज़?ी/i],
@@ -181,6 +181,16 @@ export function wantsSound(text: string): boolean {
   return /\b(sound|audio|voice|voiceover|voice-over|speak|speaking|says?|saying|talk|talking|dialogue|narrat\w*|anchor|announc\w*|music|song|sing|singing|bolta|bolti|bole|bolte|bolni|bolna|awaaz|awaz|aawaz|gaana|gana|music ke saath)\b|आवाज़|आवाज|ऑडियो/i.test(text);
 }
 
+/**
+ * What the message itself says about sound: false ("without voice"), true ("with music", "Hindi
+ * voiceover") or undefined (nothing). It wins over the panel's Audio choice. Only words that name
+ * the sound count, so "two people talking" with Silent chosen stays silent.
+ */
+export function soundInText(text: string): boolean | undefined {
+  if (wantsNoSound(text)) return false;
+  return /\b(?:sounds?|audio|voices?|voiceover|voice-over|dialogues?|narrat\w*|music|songs?|awaaz|awaz|aawaz|avaaz|aavaz|gaana|gaane|gana)\b|आवाज़|आवाज|ऑडियो|संगीत|गाना|गाने/i.test(text) ? true : undefined;
+}
+
 // A change to the clip just made: its language or sound, realism, length, camera, what to leave out
 const VIDEO_CHANGE_TOPIC =
   /\b(hindi|english|punjabi|marathi|tamil|telugu|bengali|gujarati|language|bhasha|audio|voice|awaaz|awaz|sound|music|gaana|narrat\w*|anchor|real|realistic|asli|seconds?|sec|lamba|lambi|angle|angles|zoom|slow|fast|camera|drone|shot|background|nature|colou?r|light|lights)\b|हिंदी|हिन्दी|आवाज़|आवाज/i;
@@ -192,6 +202,27 @@ export function asksVideoChange(text: string): boolean {
   const t = text.trim();
   if (!t || /\?\s*$/.test(t) || NOT_A_CREATE_REQUEST.test(t)) return false;
   return VIDEO_CHANGE_TOPIC.test(t) && VIDEO_CHANGE_ASK.test(t);
+}
+
+// What happens next, or the same clip made longer: "part 2", "aage kya hua", "continue it"
+const CONTINUE_VIDEO =
+  /\b(?:part[\s-]*(?:2|3|4|two|three|four|do|teen)|(?:next|agla|second|dusra) part|continue|extend|what happens next|aage (?:badhao|badha do|ka|ki|kya|dikhao)|(?:make it|isko|ise|thoda|aur) (?:longer|lamba|lambi))\b|आगे (?:बढ़ाओ|का|की|क्या)|भाग (?:2|दो)/i;
+// The clip already in the chat: "isme", "is video mein", "in this video"
+const THAT_VIDEO = /\b(?:isme|ismein|isko|ise|iska|iski|iske|usme|usmein|usko|is video|this video|the video|same video|it)\b|इसमें|इसको|इसका|इसकी/i;
+
+/**
+ * What a message right after Leo's video does with that clip, from the words alone (the planner
+ * decides when it is available): continue it, change it, or neither (a new video).
+ */
+export function previousVideoUse(text: string): 'edit' | 'continue' | undefined {
+  const t = text.trim();
+  if (!t || /\?\s*$/.test(t)) return undefined;
+  if (CONTINUE_VIDEO.test(t)) return 'continue';
+  // "ek billi ka video banao, background blue" is a new video; "is video mein background blue karo" is a change
+  if (isVideoRequest(t) && !THAT_VIDEO.test(t)) return undefined;
+  // Another length can't be an edit: an edited clip keeps its length
+  if (guessVideoSeconds(t) !== undefined) return undefined;
+  return asksVideoChange(t) || isImageEditRequest(t) ? 'edit' : undefined;
 }
 
 // Words that only ask for "a video" without saying of what: "video banao", "make a 10 second video"

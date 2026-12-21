@@ -27,7 +27,8 @@ describe('Library (everything Leo made)', () => {
     const { service, prisma } = makeService([row(1)]);
     const page = await service.library(USER);
     const query = prisma.attachment.findMany.mock.calls[0][0];
-    expect(query.where).toEqual({ userId: USER, message: { role: 'assistant' } });
+    // A slide's photo is part of its presentation, not a picture of its own
+    expect(query.where).toEqual({ userId: USER, message: { role: 'assistant' }, kind: { not: 'slide' } });
     expect(query.orderBy).toEqual({ createdAt: 'desc' });
     expect(page.items[0]).toMatchObject({ id: 'a-1', prompt: 'prompt 1', conversationId: 'c-1', conversationTitle: 'Logo chat' });
     expect(page.items[0]).not.toHaveProperty('extractedText');
@@ -53,6 +54,7 @@ describe('Library (everything Leo made)', () => {
     expect(prisma.attachment.findMany.mock.calls[0][0].where).toEqual({
       userId: USER,
       message: { role: 'assistant' },
+      kind: { not: 'slide' },
       createdAt: { lt: before },
       ...filter,
     });

@@ -27,7 +27,7 @@ import { ModelRegistryService } from '../llm/model-registry.service.js';
 import { RoutingError } from '../llm/layers/cost-optimizer.service.js';
 import { estimateTokens } from '../llm/layers/prompt-classifier.service.js';
 import { OpenRouterClient, type ChatMessageParam } from '../llm/openrouter.client.js';
-import { AttachmentsService, type ModelInput, type PublicAttachment, type TurnWithFiles } from '../uploads/attachments.service.js';
+import { AttachmentsService, SLIDE_PHOTO_KIND, type ModelInput, type PublicAttachment, type TurnWithFiles } from '../uploads/attachments.service.js';
 import { ProjectsService } from '../projects/projects.service.js';
 import { blockedImageReply, failedImageReply, ImageBlockedError, ImageGenerationService } from '../images/image-generation.service.js';
 import { asksForCode, asksYesOrNo, isHindiOrHinglish, isImageEditRequest, isImageRequest, mentionsPictures, refusesMedia } from '../images/image-intent.js';
@@ -38,18 +38,24 @@ import {
   failedVideoReply,
   gifFallbackReply,
   lengthNote,
+  missingSoundNote,
   notCountedNote,
+  LOCAL_EDIT_MODEL_ID,
   VideoBlockedError,
+  VideoFailedError,
   VideoGenerationService,
   videoPendingReply,
   type GeneratedVideo,
+  type PreviousVideo,
   type VideoOptions,
   type VideoPlan,
   type SubmittedVideoJob,
 } from '../videos/video-generation.service.js';
-import { asksVideoChange, guessVideoSeconds, isVideoRequest, mentionsVideo, wantsGif } from '../videos/video-intent.js';
+import { asksVideoChange, guessVideoSeconds, isVideoRequest, mentionsVideo, previousVideoUse, wantsGif } from '../videos/video-intent.js';
 import { VideoIntelligenceService, type IntelligentVideo } from '../videos/video-intelligence.service.js';
 import { videoToGif } from '../videos/gif.js';
+import { firstFrame } from '../videos/video-frames.js';
+import { IMAGE_MODELS_BY_STYLE } from '../images/image-models.js';
 import { clipSeconds, maxVideoSeconds, videoCostUsd } from '../videos/video-models.js';
 
 // Leo's pictures in this many of its latest replies can still be changed ("usmein products dikhao")
@@ -72,6 +78,8 @@ interface ImageRequest {
   context: string;
   // The video is delivered as a looping GIF
   gif?: boolean;
+  // Leo's latest clip, when this message may change or continue it (the planner decides)
+  previousVideo?: Attachment;
   // What a short follow-up continues: Leo's latest picture, else the user's request before
   subject?: string;
   // What the user told Leo before (long-term memory), e.g. their brand name or colours
@@ -227,7 +235,10 @@ export function videoStartLabel(fromImage = false, gif = false): string {
 }
 
 /** "Creating a 5-second wide video…": what the user sees while the clip is made. */
-export function videoProgressLabel(plan: Pick<VideoPlan, 'aspectRatio' | 'seconds'>, fromImage = false, gif = false): string {
+export function videoProgressLabel(plan: Pick<VideoPlan, 'aspectRatio' | 'seconds' | 'previous' | 'localEdit' | 'faceSwap'>, fromImage = false, gif = false): string {
+  if (plan.localEdit) return 'Editing your video…';
+  if (plan.faceSwap) return 'Putting the face into your video…';
+  if (plan.previous) return plan.previous === 'edit' ? 'Editing your video…' : 'Continuing your video…';
   if (gif || fromImage) return videoStartLabel(fromImage, gif);
   const shape = { '16:9': 'wide', '9:16': 'vertical', '1:1': 'square' }[plan.aspectRatio];
   return `Creating a ${plan.seconds}-second ${shape} video…`;
@@ -262,6 +273,8 @@ import {
 import { assembleChatMessages } from './message-format.js';
 import { CLIENT_HISTORY_WINDOW, trimHistory } from './history-window.js';
 import { systemPromptParts } from './system-prompt.js';
+import { currentDeckNote, DeckPhotos, latestDeck, readyPhotos, SLIDES_MAX_PHOTOS, SLIDES_MODEL, SLIDES_PHOTO_MODEL, wantsSlides, withoutPhotos } from './slides.js';
+import { askedMediaChoice, makesSomething, mediaChoice, mediaChoiceQuestion } from './media-choice.js';
 import {
   gridFromPictureReply,
   hasSudokuInText,
@@ -324,6 +337,9 @@ export interface PreparedChat {
   progressLabel?: string;
   // "Correct this and give the image": after the answer, the picture is drawn from it (same reply)
   thenImage?: { request: ImageRequest; userId: string };
+  // A presentation to make or change. Photos are made for a logged-in user's saved chat only
+  // (`userId`); `photos` are the ones its deck has already
+  slides?: { userId?: string; photos: Set<string> };
 }
 
 /** A request to create (or change) a picture instead of answering in text. */
@@ -364,6 +380,8 @@ export interface PreparedVideo {
     userId: string;
     // A picture to bring to life (first frame), as a data URL
     image?: string;
+    // Leo's latest clip, to change or continue
+    previousVideo?: PreviousVideo;
     // Shape the user picked in the "Create video" panel
     options?: VideoOptions;
     context?: string;
@@ -628,7 +646,15 @@ export class AiService implements BeforeApplicationShutdown {
    * Validates the request, runs the 4-layer router (before anything is generated), and —
    * for logged-in users — verifies conversation ownership and stores the user message.
    */
-  async prepareChat(dto: ChatRequestDto, user?: AuthUser, clientIp?: string, loadedMemories?: MemoryItem[], extraNotes: string[] = []): Promise<PreparedChat> {
+  async prepareChat(
+    dto: ChatRequestDto,
+    user?: AuthUser,
+    clientIp?: string,
+    loadedMemories?: MemoryItem[],
+    extraNotes: string[] = [],
+    // Said as it is, no model called ("image or video?")
+    fixedReply?: string,
+  ): Promise<PreparedChat> {
     if (!this.gateway.isConfigured()) {
       throw new ServiceUnavailableException('AI service is not configured');
     }
@@ -718,7 +744,7 @@ export class AiService implements BeforeApplicationShutdown {
       decision,
       track,
       userText: promptText,
-      fixedReply: isIdentityQuestion(lastMessage.content) ? identityReply(lastMessage.content) : undefined,
+      fixedReply: fixedReply ?? (isIdentityQuestion(lastMessage.content) ? identityReply(lastMessage.content) : undefined),
       replyId: randomUUID(),
       quotaSubject,
     };
@@ -726,6 +752,13 @@ export class AiService implements BeforeApplicationShutdown {
     // message only. Today's date and time, so "what's the time / date / day" never needs a guess
     const context: ChatMessage[] = [];
     const notes: string[] = [currentDateLine(dto.timeZone), ...extraNotes];
+
+    // A presentation, or a change to the one in this chat: its own format, model and photos
+    if (!greeting && !prepared.fixedReply && wantsSlides(lastMessage.content, sentHistory.slice(0, -1))) {
+      const deck = await this.deckInChat(history, sentHistory, user?.id, dto.conversationId);
+      if (deck?.note) notes.push(deck.note);
+      prepared.slides = { userId: dto.conversationId ? user?.id : undefined, photos: readyPhotos(deck ? [deck.text] : []) };
+    }
 
     // Long-term memory (all chats): what Leo knows about this user, e.g. the name they want to be called
     if (user) {
@@ -751,6 +784,7 @@ export class AiService implements BeforeApplicationShutdown {
     if (sudoku) notes.push(sudoku);
     prepared.progressLabel = progressLabel({
       sudoku: !!sudoku,
+      slides: !!prepared.slides,
       files: lastAttachmentIds.map((id) => files?.get(id)?.kind),
       taskType: decision.classification.taskType,
     });
@@ -800,6 +834,9 @@ export class AiService implements BeforeApplicationShutdown {
       }
     }
 
+    // After the search choice above, which may put another model first
+    if (prepared.slides && (!dto.model || dto.model === AUTO_MODEL)) this.useSlidesModel(decision);
+
     // The system prompt: the shared part, then the coding / files / maths rules this message needs
     const prompt = greeting
       ? { core: GREETING_SYSTEM_PROMPT }
@@ -809,6 +846,7 @@ export class AiService implements BeforeApplicationShutdown {
           history,
           sudoku: !!sudoku,
           hasFiles: !!modelInput,
+          slides: !!prepared.slides,
         });
     const assemble = (summary?: ChatMessage) =>
       assembleChatMessages({
@@ -1018,6 +1056,97 @@ export class AiService implements BeforeApplicationShutdown {
   }
 
   /**
+   * The deck a message about slides may change: from the chat the model sees, or, when that copy was
+   * shortened (an older reply), whole from the database with a note that carries it.
+   */
+  private async deckInChat(
+    history: ChatMessage[],
+    sent: ChatMessage[],
+    userId?: string,
+    conversationId?: string,
+  ): Promise<{ text: string; note?: string } | undefined> {
+    const seen = latestDeck(history);
+    if (seen?.whole) return { text: seen.deck };
+    let deck = latestDeck(sent);
+    // Shortened or no longer sent by the page. Without a deck in the chat, nothing to look up
+    if (!deck?.whole && (deck || seen) && userId && conversationId) {
+      const saved = await this.prisma.message
+        .findFirst({ where: { conversationId, conversation: { userId }, role: 'assistant', content: { contains: '```pptx' } }, orderBy: { createdAt: 'desc' }, select: { content: true } })
+        .catch(() => null);
+      deck = (saved && latestDeck([{ role: 'assistant', content: saved.content }])) ?? deck;
+    }
+    const text = (deck ?? seen)?.deck;
+    return text === undefined ? undefined : { text, note: currentDeckNote(text) };
+  }
+
+  /**
+   * Presentations are written and laid out by one strong model (SLIDES_MODEL) whatever the plan and
+   * the router's pick, which stays as the backup: the pick changed from message to message, and the
+   * cheap ones answered "design achha karo" with design tips written on the slides (21 Dec 2026).
+   */
+  private useSlidesModel(decision: RoutingDecision) {
+    if (this.routingConfig.freeMode) return;
+    const id = process.env.SLIDES_MODEL || SLIDES_MODEL;
+    const c = decision.classification;
+    const model = this.registry.getModels().find((m) => m.id === id && m.available && c.estimatedInputTokens <= m.contextWindow * 0.9);
+    if (!model) return;
+    const prev = decision.selected;
+    // About 350 tokens a slide, plus some thinking about the story
+    const outputTokens = 4500;
+    decision.selected = {
+      model,
+      taskQuality: model.quality.writing ?? 9,
+      estimatedInputTokens: prev.estimatedInputTokens,
+      estimatedOutputTokens: outputTokens,
+      estimatedCostUsd: this.registry.computeCost(model, prev.estimatedInputTokens ?? 0, outputTokens),
+      pricingSource: model.pricing.source,
+    };
+    decision.fallbacks = [prev, ...decision.fallbacks].filter((f, i, all) => f.model.id !== id && all.findIndex((x) => x.model.id === f.model.id) === i);
+    decision.maxOutputTokens = 16_000;
+    decision.reasoningEffort = 'low';
+    // The matched prompt type stays in the log, but it didn't choose the model
+    decision.promptTypes = undefined;
+    decision.reason = `slides: ${id} | ${decision.reason}`.slice(0, 2000);
+  }
+
+  /**
+   * One photo for a slide, saved under the id its slide already carries. Counts as one of today's
+   * pictures; when those are used up, or it fails, the slide is drawn without a photo.
+   */
+  private async makeSlidePhoto(prepared: PreparedChat, userId: string, id: string, description: string, signal: AbortSignal): Promise<boolean> {
+    const track = { ...prepared.track, requestId: randomUUID() };
+    const model = process.env.SLIDES_PHOTO_MODEL || SLIDES_PHOTO_MODEL;
+    const startedAt = Date.now();
+    const usage = { style: 'photo', method: 'rules' as const, candidates: [model], estCostUsd: 0.04, fallbackCount: 0 };
+    let mediaKey: string | undefined;
+    try {
+      mediaKey = await this.quota.reserveMedia(prepared.quotaSubject, 'image');
+      const plan: ImagePlan = {
+        style: 'photo',
+        // Photos fill one side of the slide, from top to bottom
+        aspectRatio: '3:4',
+        prompt: `${description}. A genuine, realistic photograph for a presentation slide: natural light, one clear subject, calm uncluttered background. No text, letters, logos or watermarks anywhere.`,
+        reply: '',
+        blocked: false,
+        method: 'rules',
+        modelId: model,
+        rankedModelIds: [model],
+      };
+      const image = await this.images.generate(plan, track.userTier, [], signal);
+      await this.attachments.createGenerated(userId, image.data, image.mediaType, `leo-slide-${new Date().toISOString().slice(0, 10)}`, description, { id, kind: SLIDE_PHOTO_KIND });
+      this.tracker.recordImage(track, { ...usage, finalModel: image.model.id, reason: `slide photo: ${image.model.name}`, costUsd: image.costUsd, latencyMs: Date.now() - startedAt, status: 'success', fallbackCount: image.fallbackCount });
+      return true;
+    } catch (err) {
+      const reason = `slide photo: ${(err as Error).message}`.slice(0, 300);
+      this.logger.warn(`[${prepared.track.requestId}] ${reason}`);
+      // Nothing was asked of an image model when today's pictures were used up
+      if (mediaKey) this.tracker.recordImage(track, { ...usage, reason, latencyMs: Date.now() - startedAt, status: signal.aborted ? 'aborted' : 'failed', errorKind: signal.aborted ? 'aborted' : 'image_failed' });
+      await this.quota.releaseMedia(mediaKey).catch(() => undefined);
+      return false;
+    }
+  }
+
+  /**
    * Stores the user's message in their chat (creating the chat the first time), counts it against
    * the daily limit, and starts the chat title in the background so the answer isn't delayed.
    */
@@ -1089,11 +1218,13 @@ export class AiService implements BeforeApplicationShutdown {
       this.withGeneratedMedia(dto, user),
       inChat ? this.attachments.latestGeneratedImages(user!.id, dto.conversationId!, RECENT_IMAGE_REPLIES) : Promise.resolve([]),
       inChat ? this.attachments.latestUserImages(user!.id, dto.conversationId!, RECENT_IMAGE_REPLIES) : Promise.resolve([]),
-      inChat ? this.attachments.latestGeneratedVideo(user!.id, dto.conversationId!, RECENT_IMAGE_REPLIES) : Promise.resolve(undefined),
+      inChat ? this.attachments.latestGeneratedVideo(user!.id, dto.conversationId!, RECENT_IMAGE_REPLIES, !!dto.regenerate) : Promise.resolve(undefined),
       user ? this.userMemory.list(user.id).catch(() => undefined) : Promise.resolve(undefined),
     ]);
     dto = withMedia;
     const media = await this.mediaRequest(dto, user, { recent, uploads, recentVideo, memories });
+    // A scene with no picture or video named: Leo asks which one, and makes it from the answer
+    if (media === 'ask') return await this.prepareChat(dto, user, clientIp, memories, [], mediaChoiceQuestion(lastUserText(dto)));
     if (media) {
       // Short follow-ups are matched with what they continue; the user's saved preferences reach the planner
       media.subject = followUpSubject(dto.messages ?? [], recent);
@@ -1134,7 +1265,7 @@ export class AiService implements BeforeApplicationShutdown {
     dto: ChatRequestDto,
     user: AuthUser | undefined,
     loaded: { recent: Attachment[]; uploads?: Attachment[]; recentVideo?: Attachment; memories?: MemoryItem[] },
-  ): Promise<ImageRequest | null> {
+  ): Promise<ImageRequest | 'ask' | null> {
     const last = dto.messages?.at(-1) ?? (dto.prompt ? { role: 'user' as const, content: dto.prompt } : undefined);
     if (!last || last.role !== 'user') return null;
     const text = last.content ?? '';
@@ -1153,16 +1284,50 @@ export class AiService implements BeforeApplicationShutdown {
     const intentContext = withVideoNote(withPictureNote(recentContext(dto.messages ?? []), recent), recentVideo);
     const context = withVideoNote(withPictureNote(conversationContext(dto.messages ?? []), recent), recentVideo);
     const fromPicture = (pick: boolean) => (pick && !attached.length ? pictures : []);
+    // Leo's clip when it is the newest thing to talk about: no file attached now, no newer picture,
+    // no picture named. "isko", "this" and a change then mean that clip, not an older picture
+    const time = (f?: { createdAt?: Date | string | null }) => (f?.createdAt ? new Date(f.createdAt).getTime() : 0);
+    const clip =
+      recentVideo?.mimeType.startsWith('video/') && !attached.length && !STILL_PICTURE.test(text) && !pictures.some((p) => time(p) > time(recentVideo))
+        ? recentVideo
+        : undefined;
+    // A photo sent right after Leo's clip may be a face to put into it ("is face ko video wali ladki ki
+    // jagah lagao"): the clip goes along, and the video planner decides with the edit types (pgvector).
+    // Until Dec 2026 the clip was dropped and the photo became the first frame of an unrelated new clip
+    const clipForPicture =
+      recentVideo?.mimeType.startsWith('video/') && attached.length > 0 && !pictures.some((p) => time(p) > time(recentVideo)) ? recentVideo : undefined;
+    const newVideo = (gif: boolean): ImageRequest => ({
+      kind: 'video',
+      gif,
+      attached,
+      previous: fromPicture(REFERS_TO_PICTURE.test(text) && (gif || !clip)),
+      context,
+      ...((clip ?? clipForPicture) && !gif ? { previousVideo: clip ?? clipForPicture } : {}),
+    });
 
     // The composer's "Create image" / "Create video" / "Create GIF" modes are explicit
     if (dto.mode === 'video' || dto.mode === 'gif') {
-      return { kind: 'video', gif: dto.mode === 'gif', attached, previous: fromPicture(REFERS_TO_PICTURE.test(text)), context };
+      return newVideo(dto.mode === 'gif');
     }
     if (dto.mode === 'image') return { kind: 'image', attached, previous: [], context };
+    // "ppt with images bana do", "cover ki photo badlo" after a deck: the presentation's own photos
+    if (wantsSlides(text, dto.messages?.slice(0, -1))) return null;
+    // The answer to Leo's "image or video?": the scene asked for just before is made (the planners
+    // read it in the chat)
+    const asked = dto.messages?.at(-2);
+    if (asked?.role === 'assistant' && askedMediaChoice(asked.content)) {
+      const choice = mediaChoice(text);
+      const scene = dto.messages?.at(-3)?.content?.trim().slice(0, 800);
+      const chosen = `${context}\n(The latest message answers Leo's question "image or video?". Make what the user asked for just before: "${scene}")`;
+      if (choice === 'image') return { kind: 'image', attached, previous: [], context: chosen };
+      if (choice) return { ...newVideo(choice === 'gif'), context: chosen };
+    }
 
     // What the word rules would say; the fallback when the intent model can't be asked
     const byRules = (): ImageRequest | null => {
-      if (isVideoRequest(text)) return { kind: 'video', gif: wantsGif(text), attached, previous: fromPicture(REFERS_TO_PICTURE.test(text)), context };
+      if (isVideoRequest(text)) return newVideo(wantsGif(text));
+      // "shirt red kar do", "part 2" right after Leo's clip
+      if (clip && previousVideoUse(text)) return newVideo(false);
       if (isImageRequest(text)) return { kind: 'image', attached, previous: [], context };
       if (attached.length && isImageEditRequest(text)) return { kind: 'image', attached, previous: [], context };
       if (!attached.length && pictures.length && isImageEditRequest(text)) return { kind: 'image', attached: [], previous: pictures, context };
@@ -1187,9 +1352,15 @@ export class AiService implements BeforeApplicationShutdown {
     // A scene with a length in seconds ("two friends arguing at a tea stall, 10 sec") is usually a
     // clip even without the word "video": the intent model decides (27 Nov 2026, it went to chat)
     const clipLength = guessVideoSeconds(text) !== undefined;
-    if (!rules && !recent.length && !recentVideo && !mentionsPictures(text) && !mentionsVideo(text) && !clipLength) return null;
     // What the user told Leo before ("discuss image ideas before creating") steers the decision
     const memories = (loaded.memories ?? []).map((m) => m.content);
+    if (!rules && !recent.length && !recentVideo && !mentionsPictures(text) && !mentionsVideo(text) && !clipLength) {
+      // "create a man standing on truck roof": when the intent model reads a scene to show, Leo asks
+      // whether it should be an image or a video (21 Dec 2026: the chat model said it couldn't draw it)
+      if (attached.length || !makesSomething(text)) return null;
+      const scene = await this.images.intent(text, intentContext, false, randomUUID(), false, memories);
+      return scene === 'create' || scene === 'video' || scene === 'gif' ? 'ask' : null;
+    }
     let intent = await this.images.intent(text, intentContext, pictures.length > 0 || attached.length > 0, randomUUID(), !!recentVideo, memories);
     if (intent === null) return rules;
     // Right after Leo's video, "Hindi audio chahiye" / "real drone shot hona chahiye" is a change to it
@@ -1200,15 +1371,17 @@ export class AiService implements BeforeApplicationShutdown {
     if (recentVideo && !attached.length && !STILL_PICTURE.test(text) && (intent === 'edit' || (intent === 'create' && mentionsVideo(text)))) {
       intent = recentVideo.mimeType === 'image/gif' ? 'gif' : 'video';
     }
+    // A photo with "… updated video do" right after Leo's clip is about the clip, not a picture edit
+    if (clipForPicture && intent === 'edit' && mentionsVideo(text) && !STILL_PICTURE.test(text)) intent = 'video';
     switch (intent) {
       case 'create':
         return { kind: 'image', attached, previous: [], context };
       case 'edit':
         return { kind: 'image', attached, previous: fromPicture(true), context };
       case 'video':
-        return { kind: 'video', attached, previous: [], context };
+        return { kind: 'video', attached, previous: [], context, ...((clip ?? clipForPicture) ? { previousVideo: clip ?? clipForPicture } : {}) };
       case 'animate':
-        return { kind: 'video', attached, previous: fromPicture(true), context };
+        return { kind: 'video', attached, previous: fromPicture(true), context, ...(clipForPicture ? { previousVideo: clipForPicture } : {}) };
       case 'gif':
         return { kind: 'video', gif: true, attached, previous: [], context };
       case 'animate_gif':
@@ -1255,11 +1428,15 @@ export class AiService implements BeforeApplicationShutdown {
     const pictures = request.previous.length ? request.previous : [...files.values()];
     const [image] = pictures.length ? await this.attachments.imageDataUrls(pictures.slice(0, 1)) : [];
     const promptText = text || 'Bring the attached picture to life';
+    // Not readable: a new clip of the same scene is made, as for a chat without one. With a picture it
+    // only goes along when the picture may be a face to put into it (see clipForPicture)
+    const previousVideo = request.previousVideo ? await this.attachments.previousVideo(request.previousVideo) : undefined;
 
     const prepared: PreparedVideo = {
       video: {
         userId: user.id,
         image,
+        previousVideo,
         options: {
           aspectRatio: dto.videoOptions?.aspectRatio,
           audio: dto.videoOptions?.audio,
@@ -1624,14 +1801,20 @@ export class AiService implements BeforeApplicationShutdown {
     // which is wrong for a GIF
     const asGif = prepared.video.options?.gif ? ({ gif: true } as const) : {};
     yield { type: 'status', status: 'generating_video', label: videoStartLabel(!!picture, !!asGif.gif), ...asGif };
-    const plan = await this.videos.plan(prepared.userText, !!picture, track.requestId, track.userTier, prepared.video.options, prepared.video.context, picture);
-    // A storyboard / collage / floor plan is read for its scenes, not used as the first frame
-    const image = plan.usePicture === false ? undefined : picture;
+    const previous = prepared.video.previousVideo;
+    const plan = await this.videos.plan(prepared.userText, !!picture, track.requestId, track.userTier, prepared.video.options, prepared.video.context, picture, previous);
+    // "Part 2" starts from the last frame of the clip before. A storyboard / collage / floor plan is
+    // read for its scenes, not used as the first frame
+    // A face from the photo: replaced in the job by the clip's first frame with that face put in
+    let image = plan.previous === 'continue' ? previous?.lastFrame : plan.usePicture === false ? undefined : picture;
+    // What the clip shows, kept with it for the next follow-up: an edit's prompt is only the change
+    const changed = plan.previous === 'edit' || !!plan.localEdit;
+    const shows = changed && previous?.shows ? `${previous.shows.slice(0, 2300)} Changed afterwards: ${plan.prompt}` : plan.prompt;
     const toTry = this.videos.modelsToTry(plan, track.userTier, !!image);
     const usage = {
       style: `${plan.aspectRatio} ${plan.seconds}s`,
       method: plan.method,
-      candidates: toTry.map((m) => m.id),
+      candidates: plan.localEdit ? [LOCAL_EDIT_MODEL_ID] : toTry.map((m) => m.id),
       // At the length the model will actually make, with or without sound
       estCostUsd: toTry[0] ? videoCostUsd(toTry[0], toTry[0].durations ? clipSeconds(toTry[0], plan, track.userTier) : plan.seconds, plan.audio) : 0,
     };
@@ -1666,7 +1849,7 @@ export class AiService implements BeforeApplicationShutdown {
             userId,
             conversationId: prepared.conversationId!,
             gif,
-            prompt: plan.prompt,
+            prompt: shows,
             reply: [plan.reply, plan.note ?? ''].filter(Boolean).join(' '),
           },
         })
@@ -1688,7 +1871,13 @@ export class AiService implements BeforeApplicationShutdown {
 
     const job = (async (): Promise<{ created?: PublicAttachment; reply: string }> => {
       try {
-        const video: Partial<IntelligentVideo> & GeneratedVideo = this.videoIntelligence
+        // Words on the clip, no sound, shorter, another shape: made on the file itself, no model
+        if (plan.localEdit && !previous?.data) throw new VideoFailedError('Could not change the video right now. Please try again.', 'the previous clip could not be read');
+        // The face from the photo goes into the clip's first frame first; the new clip starts from it
+        if (plan.faceSwap && previous?.data && image) image = await this.faceFrame(prepared, plan, previous.data, image);
+        const video: Partial<IntelligentVideo> & GeneratedVideo = plan.localEdit
+          ? await this.videos.editLocally(plan, previous!.data!)
+          : this.videoIntelligence
           ? await this.videoIntelligence.generate({
             plan,
             tier: track.userTier,
@@ -1707,35 +1896,35 @@ export class AiService implements BeforeApplicationShutdown {
         // Billing rule: a clip counts against the daily limit when it delivers the request. When the
         // quality check (after any retry) still finds an important miss, the allowance is given back.
         const missed = !!quality?.evaluated && quality.retryable.length > 0;
-        if (missed) await this.quota.releaseMedia(mediaKey).catch(() => undefined);
+        if (missed || video.missingSound) await this.quota.releaseMedia(mediaKey).catch(() => undefined);
         const day = new Date().toISOString().slice(0, 10);
         let created: PublicAttachment;
         let reply = [
           plan.reply,
           plan.askedSeconds && video.seconds < plan.askedSeconds ? lengthNote(prepared.userText, plan.askedSeconds, video.seconds, maxVideoSeconds(track.userTier), video.model.durations) : '',
           plan.note ?? '',
-          missed ? notCountedNote(prepared.userText) : '',
+          video.missingSound ? missingSoundNote(prepared.userText) : missed ? notCountedNote(prepared.userText) : '',
         ]
           .filter(Boolean)
           .join(' ');
         if (gif) {
           try {
-            created = await this.attachments.createGenerated(userId, await videoToGif(video.data), 'image/gif', `leo-gif-${day}`, plan.prompt);
+            created = await this.attachments.createGenerated(userId, await videoToGif(video.data), 'image/gif', `leo-gif-${day}`, shows);
           } catch (gifErr) {
             // The clip was made (and paid for): give it as a video rather than nothing
             this.logger.warn(`[${track.requestId}] GIF conversion failed (${(gifErr as Error).message}); sending the video`);
-            created = await this.attachments.createGenerated(userId, video.data, video.mediaType, `leo-video-${day}`, plan.prompt);
+            created = await this.attachments.createGenerated(userId, video.data, video.mediaType, `leo-video-${day}`, shows);
             reply = gifFallbackReply(prepared.userText);
           }
         } else {
-          created = await this.attachments.createGenerated(userId, video.data, video.mediaType, `leo-video-${day}`, plan.prompt);
+          created = await this.attachments.createGenerated(userId, video.data, video.mediaType, `leo-video-${day}`, shows);
         }
         this.tracker.recordVideo(track, {
           ...usage,
           style: `${plan.aspectRatio} ${video.seconds}s`,
           finalModel: video.model.id,
           reason:
-            `${plan.aspectRatio} ${video.seconds}s${image ? ' from a picture' : ''}${plan.audio ? ' with sound' : ''} (${plan.method}${plan.routingMode ? `, ${plan.routingMode} routing` : ''}): ${video.model.name}` +
+            `${plan.aspectRatio} ${video.seconds}s${plan.localEdit ? ' changed with ffmpeg' : plan.faceSwap ? ' with the face from the photo' : plan.previous === 'edit' ? ' edited clip' : plan.previous === 'continue' ? ' continued clip' : image ? ' from a picture' : ''}${plan.audio ? (video.missingSound ? ' SOUND MISSING' : ' with sound') : ''} (${plan.method}${plan.routingMode ? `, ${plan.routingMode} routing` : ''}): ${video.model.name}` +
             `${plan.routeReason ? ` | ${plan.routeReason}` : ''}${video.failures?.length ? ` | failed first: ${video.failures.join('; ')}` : ''}${retryCount ? ' | retried once after the quality check' : ''}`,
           // Every clip paid for in this request (a retry included)
           costUsd: video.totalCostUsd ?? video.costUsd,
@@ -1783,6 +1972,41 @@ export class AiService implements BeforeApplicationShutdown {
     yield { type: 'chunk', content: result.reply };
     const title = await prepared.titlePromise;
     if (title && !signal?.aborted) yield { type: 'title', title };
+  }
+
+  /**
+   * The first frame of Leo's clip with the face (or person) from the user's photo put in, by the best
+   * picture editor (Nano Banana; its backup when it fails): the clip that follows starts from this
+   * frame, so it opens on the scene with the new face, not on the photo. Logged as a picture of its own.
+   */
+  private async faceFrame(prepared: PreparedVideo, plan: VideoPlan, clip: Buffer, face: string): Promise<string> {
+    const { track } = prepared;
+    const startedAt = Date.now();
+    const editor = IMAGE_MODELS_BY_STYLE.edit[0];
+    const imagePlan: ImagePlan = { style: 'edit', aspectRatio: plan.aspectRatio, prompt: plan.faceSwap!.instruction, reply: '', blocked: false, method: 'llm', modelId: editor?.id };
+    // Its own row in the usage log, next to the clip's
+    const frameTrack: TrackContext = { ...track, requestId: `${track.requestId}:face-frame` };
+    const usage = { style: 'edit: face into the first frame of a video', method: 'llm' as const, candidates: editor ? [editor.id] : [], estCostUsd: editor?.estCostUsd ?? 0 };
+    try {
+      const made = await this.images.generate(imagePlan, track.userTier, [await firstFrame(clip), face]);
+      this.tracker.recordImage(frameTrack, {
+        ...usage,
+        finalModel: made.model.id,
+        reason: `face from the user's photo put into the first frame of the previous clip: ${made.model.name}`,
+        costUsd: made.costUsd,
+        latencyMs: Date.now() - startedAt,
+        status: 'success',
+        fallbackCount: made.fallbackCount,
+      });
+      return `data:${made.mediaType};base64,${made.data.toString('base64')}`;
+    } catch (err) {
+      const blocked = err instanceof ImageBlockedError;
+      const detail = ((err as { detail?: string }).detail || (err as Error).message).slice(0, 300);
+      this.tracker.recordImage(frameTrack, { ...usage, reason: detail, latencyMs: Date.now() - startedAt, status: blocked ? 'rejected' : 'failed', errorKind: blocked ? 'blocked' : 'image_failed', fallbackCount: 0 });
+      // The clip's own error path then answers the user (blocked: "can't create that"; else try again)
+      if (blocked) throw new VideoBlockedError(undefined, `face frame: ${detail}`);
+      throw new VideoFailedError('Could not put the face into the video right now. Please try again.', `face frame: ${detail}`);
+    }
   }
 
   /**
@@ -1960,6 +2184,13 @@ export class AiService implements BeforeApplicationShutdown {
 
     // A note the model sometimes writes to itself before the answer is dropped
     const preamble = new PreambleFilter();
+    // The slides' photos are made while the rest of the deck is still being written
+    const slides = prepared.slides;
+    const photos = slides
+      ? new DeckPhotos(slides.photos, slides.userId && this.images.isConfigured() ? Number(process.env.SLIDES_MAX_PHOTOS || SLIDES_MAX_PHOTOS) : 0, (id, description) =>
+          this.makeSlidePhoto(prepared, slides.userId!, id, description, streamSignal),
+        )
+      : undefined;
 
     const sources: WebSource[] = [];
     if (decision.webSearch) yield { type: 'status', status: 'searching' };
@@ -1988,7 +2219,8 @@ export class AiService implements BeforeApplicationShutdown {
           if (attempt > 1) yield { type: 'status', status: 'working', label: 'Still working on it' };
         } else if (ev.type === 'delta') {
           const text = preamble.push(ev.content);
-          const safe = text ? answerGuard.push(text) : '';
+          const guarded = text ? answerGuard.push(text) : '';
+          const safe = photos ? photos.push(guarded) : guarded;
           if (safe) yield { type: 'chunk', content: safe };
           if (answerGuard.tripped && !stopModel.signal.aborted) stopModel.abort();
         } else if (ev.type === 'reasoning') {
@@ -1999,6 +2231,8 @@ export class AiService implements BeforeApplicationShutdown {
         }
       }
     } catch (err) {
+      // Photos already started for slides that never came
+      stopModel.abort();
       this.trackFailure(prepared, err, startedAt);
       // Saved, so a reopened chat shows the question was not answered (instead of a reply that
       // looks deleted); not when the user stopped it or part of an answer was already shown
@@ -2009,11 +2243,10 @@ export class AiService implements BeforeApplicationShutdown {
     }
 
     const held = preamble.flush();
-    const heldSafe = held ? answerGuard.push(held) : '';
-    if (heldSafe) yield { type: 'chunk', content: heldSafe };
-    const rest = answerGuard.flush();
+    const tail = (held ? answerGuard.push(held) : '') + answerGuard.flush();
+    const rest = photos ? photos.push(tail) + photos.flush() : tail;
     if (rest) yield { type: 'chunk', content: rest };
-    let shown = answerGuard.text;
+    let shown = photos ? photos.text : answerGuard.text;
     if (answerGuard.tripped) {
       this.logger.warn(`[${decision.requestId}] Answer started describing the model; replaced with the fixed reply`);
       const reply = (shown.trim() ? '\n\n' : '') + identityReply(prepared.userText);
@@ -2035,6 +2268,17 @@ export class AiService implements BeforeApplicationShutdown {
         await this.saveAssistantMessage(prepared.conversationId, prepared.replyId, shown.replace(/【[^】]*】/g, ''), result, sources);
       }
       if (result.finishReason === 'length' && !result.aborted && !leaked) yield { type: 'truncated' };
+      if (photos?.making) {
+        // The text is saved above; the photos join it (or their marks come off it) when they are done
+        if (!signal?.aborted) yield { type: 'status', status: 'generating_image', label: 'Adding photos to your slides…' };
+        const { made, failed } = await photos.settle();
+        await this.attachments.linkToMessage(slides!.userId!, made, prepared.replyId).catch((e) => this.logger.warn(`Could not link the slide photos: ${e.message}`));
+        if (failed.length && prepared.conversationId) {
+          await this.prisma.message
+            .update({ where: { id: prepared.replyId }, data: { content: withoutPhotos(shown.replace(/【[^】]*】/g, ''), failed) } })
+            .catch((e: Error) => this.logger.warn(`Could not update the slides: ${e.message}`));
+        }
+      }
       // "Correct this and give the image": now the picture, drawn from the answer just given
       if (prepared.thenImage && !result.aborted && !leaked && shown.trim() && !signal?.aborted) {
         yield* this.drawAfterAnswer(prepared, shown.replace(/【[^】]*】/g, ''), signal);

@@ -26,15 +26,13 @@ function inlineExclusions(prompt: string, avoid: string[]): string {
  *   are not named in the prompt itself (naming them can make a model draw them).
  * - Grok, Seedance and Wan have no negative prompt: exclusions are written into the prompt
  *   ("no people, no text"), the form OpenRouter's own examples use.
+ * - Only what the user asked to leave out is excluded. A default "no cgi, no cartoon…" list was added
+ *   to every realistic clip until Dec 2026: naming those things can make a model draw them.
  * - generate_audio is sent explicitly (false for a silent clip) to every model that lists it, so a
  *   model whose default is "with sound" does not make, and bill, sound nobody asked for.
  */
-const DEFAULT_REALISTIC_AVOID = ['cgi', '3d render', 'cartoon', 'plastic skin', 'low resolution'];
-
 export function adaptVideoRequest(model: VideoModel, prompt: string, audio: boolean, requirements?: VideoRequirements): AdaptedVideoRequest {
-  const userAvoid = (requirements?.avoid ?? []).filter(Boolean);
-  const isRealistic = requirements?.style === 'realistic' || requirements?.style === 'cinematic';
-  const avoid = userAvoid.length > 0 ? userAvoid : (isRealistic ? DEFAULT_REALISTIC_AVOID : []);
+  const avoid = (requirements?.avoid ?? []).filter(Boolean);
   const optional: Record<string, unknown> = {};
   if (model.audioParam) optional.generate_audio = audio && model.audio;
   const inline = inlineExclusions(prompt, avoid);
@@ -56,57 +54,25 @@ export function retryPrompt(prompt: string, fixes: string[]): string {
   return `${clean.map((f) => `${f}.`).join(' ')} ${prompt}`.slice(0, 3000);
 }
 
+// What each camera choice of the "Create video" panel asks for
+const CAMERA_MOVES: Record<string, string> = {
+  dolly: 'smooth dolly push towards the subject',
+  drone: 'drone aerial tracking shot',
+  orbit: 'camera orbiting around the subject',
+  pan: 'smooth horizontal pan following the action',
+  static: 'steady locked-off camera',
+};
+
 /**
- * Automatically enriches raw user requests into single-beat dynamic climax shots.
- * Real users type short phrases ("mouse hitting six", "car racing in rain", "girl dancing").
- * Video diffusion models need direct action and cinematography framing to show explosive motion.
+ * The prompt when no planner answered: the user's own words without "make a video of", plus the
+ * camera move they picked. Nothing else is added: until Dec 2026 this put stadium floodlights into
+ * "boys playing cricket in a narrow gully", and film-look words into every clip.
  */
-export function smartCinematicEnhancer(rawPrompt: string, requirements?: VideoRequirements): string {
-  let prompt = rawPrompt
-    .replace(/^\s*(?:please\s+)?(?:create|make|generate|produce|render|animate|show(?:\s+me)?|give(?:\s+me)?)\s+(?:an?\s+)?(?:video|clip|reel|animation|short|gif)?\s*(?:of|showing|where|about)?\s*/i, '')
-    .trim();
-  if (!prompt) prompt = rawPrompt.trim();
-
-  const isRealistic = !requirements?.style || requirements.style === 'realistic' || requirements.style === 'cinematic';
-
-  // Cricket / Batting / Six
-  if (/\b(?:cricket|six|sixer|batsman|batting)\b/i.test(prompt)) {
-    if (!/\b(?:swing|impact|hit|mid-swing|soaring|exploding)\b/i.test(prompt)) {
-      prompt = `${prompt}, dynamic slow-motion sports action shot mid-swing powerfully connecting with the cricket ball, the ball soaring high into the sky over the boundary with motion blur, grand stadium floodlights`;
-    }
-  } else if (/\b(?:football|soccer|goal|kick)\b/i.test(prompt)) {
-    if (!/\b(?:kick|mid-air|strike|impact)\b/i.test(prompt)) {
-      prompt = `${prompt}, dynamic explosive kick with motion blur, the ball curving through the air towards the goal net, stadium lights`;
-    }
-  } else if (/\b(?:race|racing|drift|drifting|car chase)\b/i.test(prompt)) {
-    if (!/\b(?:motion blur|asphalt|tire smoke)\b/i.test(prompt)) {
-      prompt = `${prompt}, high speed dynamic tracking shot with motion blur, tire smoke on asphalt, dramatic cinematic lighting`;
-    }
-  } else if (/\b(?:dance|dancing|dancer)\b/i.test(prompt)) {
-    if (!/\b(?:fluid|graceful|motion|choreograph)\b/i.test(prompt)) {
-      prompt = `${prompt}, fluid energetic dance movement, beautiful body motion with natural flow, cinematic studio lighting`;
-    }
-  }
-
-  // Camera direction if selected in requirements
-  if (requirements?.camera && requirements.camera !== 'auto') {
-    const cam = requirements.camera.toLowerCase();
-    if (!new RegExp(cam, 'i').test(prompt)) {
-      const moves: Record<string, string> = {
-        dolly: 'cinematic dolly push camera motion towards the subject',
-        drone: 'FPV drone aerial tracking camera shot',
-        orbit: '360 degree rotational orbit camera movement',
-        pan: 'smooth horizontal panning camera shot tracking the action',
-        static: 'steady locked-off tripod camera shot with natural subject motion',
-      };
-      if (moves[cam]) prompt = `${prompt}, ${moves[cam]}`;
-    }
-  }
-
-  // Visual style & realism
-  if (isRealistic && !/\b(?:35mm|arri|lens|cinematic lighting|photorealistic)\b/i.test(prompt)) {
-    prompt = `${prompt}, 35mm cinematic film aesthetic, volumetric lighting, natural depth of field, crisp realistic textures`;
-  }
-
-  return prompt;
+export function fallbackVideoPrompt(rawPrompt: string, requirements?: VideoRequirements): string {
+  const prompt =
+    rawPrompt
+      .replace(/^\s*(?:please\s+)?(?:create|make|generate|produce|render|animate|show(?:\s+me)?|give(?:\s+me)?)\s+(?:an?\s+)?(?:video|clip|reel|animation|short|gif)?\s*(?:of|showing|where|about)?\s*/i, '')
+      .trim() || rawPrompt.trim();
+  const move = CAMERA_MOVES[requirements?.camera?.toLowerCase() ?? ''];
+  return move ? `${prompt}, ${move}` : prompt;
 }

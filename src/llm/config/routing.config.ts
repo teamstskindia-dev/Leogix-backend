@@ -64,6 +64,12 @@ export interface RoutingConfig {
     // Image prompt types (src/images/prompt-types): the picture's kind picks the image model.
     // Independent of `enabled`: free mode still pays for pictures, so they are still routed.
     imagesEnabled: boolean;
+    // Video prompt types (src/videos/prompt-types): the clip's kind ranks the video models.
+    // Independent of `enabled` too: videos are paid in free mode as well.
+    videosEnabled: boolean;
+    // Video edit types (src/videos/prompt-types/video-edit-type-catalog.ts): the kind of change asked
+    // for in Leo's clip picks the way it is made (edit model, face from a photo, or ffmpeg)
+    videoEditsEnabled: boolean;
     // Always the matched types' #1 model (text and image), on every plan and for every complexity:
     // the plan's model tier and budget no longer apply, only the safety caps below (and what the
     // request needs: images, context size, JSON). Off: the best model within the plan's limits.
@@ -242,6 +248,8 @@ export function loadRoutingConfig(env: Record<string, string | undefined> = proc
       syncOnStartup: bool(env.ROUTER_PROMPT_TYPES_SYNC, true),
       minTaskQuality: num(env.ROUTER_PROMPT_TYPES_MIN_TASK_QUALITY, 6),
       imagesEnabled: bool(env.ROUTER_IMAGE_PROMPT_TYPES, true),
+      videosEnabled: bool(env.ROUTER_VIDEO_PROMPT_TYPES, true),
+      videoEditsEnabled: bool(env.ROUTER_VIDEO_EDIT_TYPES, true),
       bestModel: bool(env.ROUTER_PROMPT_TYPES_BEST_MODEL, true),
       // High thinking for every answer: the cost estimate counts it (3x), so the caps are 3x too
       maxCostUsd: num(env.ROUTER_PROMPT_TYPES_MAX_COST_USD, 0.75),

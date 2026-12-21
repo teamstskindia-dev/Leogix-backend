@@ -7,6 +7,8 @@ import type { ChatMessageParam, ContentPart } from '../llm/openrouter.client.js'
 import { StorageService } from './storage.service.js';
 import { extractText, OFFICE_EXTENSIONS, TEXT_EXTENSIONS } from './extract-text.js';
 import { gifFirstFrame } from '../videos/gif.js';
+import { clipInfo, lastFrame } from '../videos/video-frames.js';
+import type { PreviousVideo } from '../videos/video-generation.service.js';
 
 export const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
 export const MAX_ATTACHMENTS_PER_MESSAGE = 5;
@@ -21,6 +23,8 @@ const OLDER_DOC_CHARS = 8_000;
 const IMAGE_TOKENS = 1_000;
 
 export type AttachmentKind = 'image' | 'pdf' | 'document';
+/** A photo Leo made for a slide: part of the presentation, not a picture shown in the chat or the library. */
+export const SLIDE_PHOTO_KIND = 'slide';
 
 /** What multer hands over for one uploaded file (memory storage). */
 export interface UploadedFileData {
@@ -189,10 +193,10 @@ export class AttachmentsService {
   /**
    * Stores a picture, video or GIF Leo created, as an attachment of the user (linked to Leo's reply
    * afterwards). `prompt` (what it was made from) is kept so "another one" or "same as a GIF" later
-   * knows what it shows.
+   * knows what it shows. `as`: the id it was promised under, or another kind (SLIDE_PHOTO_KIND).
    */
-  async createGenerated(userId: string, data: Buffer, mimeType: string, name: string, prompt?: string): Promise<PublicAttachment> {
-    const id = randomUUID();
+  async createGenerated(userId: string, data: Buffer, mimeType: string, name: string, prompt?: string, as: { id?: string; kind?: string } = {}): Promise<PublicAttachment> {
+    const id = as.id ?? randomUUID();
     const kind = mimeType.startsWith('video/') ? 'video' : 'image';
     const ext = kind === 'video' ? (VIDEO_TYPES[mimeType] ?? 'mp4') : (IMAGE_TYPES[mimeType] ?? 'png');
     const storagePath = `${userId}/generated/${id}.${ext}`;
@@ -204,7 +208,7 @@ export class AttachmentsService {
     }
     const row = await this.prisma.attachment.create({
       // For files Leo made, extractedText holds the prompt they were made from
-      data: { id, userId, kind, name: `${name}.${ext}`, mimeType, size: data.length, storagePath, extractedText: prompt?.slice(0, 3000) || null },
+      data: { id, userId, kind: as.kind ?? kind, name: `${name}.${ext}`, mimeType, size: data.length, storagePath, extractedText: prompt?.slice(0, 3000) || null },
     });
     return toPublic(row);
   }
@@ -276,10 +280,10 @@ export class AttachmentsService {
     take = 40,
   ): Promise<{ content: string; media: { kind: string; mimeType: string; prompt: string | null }[] }[]> {
     const messages = await this.prisma.message.findMany({
-      where: { conversationId, role: 'assistant', conversation: { userId }, attachments: { some: { userId } } },
+      where: { conversationId, role: 'assistant', conversation: { userId }, attachments: { some: { userId, kind: { not: SLIDE_PHOTO_KIND } } } },
       orderBy: { createdAt: 'desc' },
       take,
-      select: { content: true, attachments: { where: { userId }, select: { kind: true, mimeType: true, extractedText: true } } },
+      select: { content: true, attachments: { where: { userId, kind: { not: SLIDE_PHOTO_KIND } }, select: { kind: true, mimeType: true, extractedText: true } } },
     });
     return messages.reverse().map((m) => ({
       content: m.content,
@@ -291,9 +295,14 @@ export class AttachmentsService {
    * Leo's video (or GIF) when it is the newest thing Leo made in its last `lookback` replies, so
    * "more angles", "add a song" or "part 2" right after it is read as a new video, not a picture.
    */
-  async latestGeneratedVideo(userId: string, conversationId: string, lookback = 1): Promise<Attachment | undefined> {
+  async latestGeneratedVideo(userId: string, conversationId: string, lookback = 1, regenerate = false): Promise<Attachment | undefined> {
+    // Regenerate answers the last question again: the clip it starts from is the one before that
+    // question, not the answer being replaced ("make the shirt red" again would change the red one)
+    const question = regenerate
+      ? await this.prisma.message.findFirst({ where: { conversationId, role: 'user', conversation: { userId } }, orderBy: { createdAt: 'desc' }, select: { createdAt: true } })
+      : undefined;
     const messages = await this.prisma.message.findMany({
-      where: { conversationId, role: 'assistant', conversation: { userId } },
+      where: { conversationId, role: 'assistant', conversation: { userId }, ...(question ? { createdAt: { lt: question.createdAt } } : {}) },
       orderBy: { createdAt: 'desc' },
       take: lookback,
       select: { attachments: true },
@@ -304,6 +313,33 @@ export class AttachmentsService {
       return own.find((a) => a.mimeType.startsWith('video/') || a.mimeType === 'image/gif');
     }
     return undefined;
+  }
+
+  /**
+   * Leo's clip ready to be changed or continued: a link the video provider can download, its length,
+   * shape and sound, and its last frame. Undefined when it can't be read (a new clip is made instead).
+   */
+  async previousVideo(file: Attachment): Promise<PreviousVideo | undefined> {
+    try {
+      const data = await this.storage.get(file.storagePath);
+      const { seconds, width, height, hasAudio } = await clipInfo(data);
+      if (!seconds || !width || !height) throw new Error('not a readable clip');
+      const [url, frame] = await Promise.all([this.storage.signedUrl(file.storagePath), lastFrame(data).catch(() => undefined)]);
+      const ratio = width / height;
+      return {
+        url,
+        seconds: Math.round(seconds),
+        hasAudio: !!hasAudio,
+        aspectRatio: ratio > 1.2 ? '16:9' : ratio < 0.8 ? '9:16' : '1:1',
+        lastFrame: frame,
+        shows: file.extractedText?.trim() || undefined,
+        // Kept for a change made on the file itself (ffmpeg) or a face put into its first frame
+        data,
+      };
+    } catch (err) {
+      this.logger.warn(`Could not load ${file.storagePath} to change or continue it: ${(err as Error).message}`);
+      return undefined;
+    }
   }
 
   /** The user's own attachments, in the order asked for. Unknown or someone else's ids are rejected. */
@@ -323,6 +359,8 @@ export class AttachmentsService {
         userId,
         // Leo's files belong to Leo's replies; uploads belong to the user's messages
         message: { role: 'assistant' },
+        // A photo in a presentation is part of that file
+        kind: { not: SLIDE_PHOTO_KIND },
         ...(opts.before ? { createdAt: { lt: opts.before } } : {}),
         ...(opts.kind ? byKind[opts.kind] : {}),
       },
