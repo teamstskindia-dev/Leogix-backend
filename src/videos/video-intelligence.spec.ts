@@ -3,7 +3,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { loadRoutingConfig } from '../llm/config/routing.config.js';
 import { applyVideoModelOverrides, VIDEO_MODEL_LIST, VIDEO_MODELS, videoCostUsd, type VideoModel } from './video-models.js';
 import { parseRequirements, requirementsFromText, routeVideo, type VideoRequirements } from './video-router.js';
-import { adaptVideoRequest, retryPrompt } from './video-prompt-adapter.js';
+import { adaptVideoRequest, fallbackVideoPrompt, retryPrompt } from './video-prompt-adapter.js';
 import { loadVideoIntelligenceConfig, type VideoIntelligenceConfig } from './video-intelligence.config.js';
 import { VideoQualityService, type VideoQualityReport } from './video-quality.service.js';
 import { VideoGenerationService, type GeneratedVideo, type VideoPlan } from './video-generation.service.js';
@@ -69,10 +69,14 @@ describe('routeVideo', () => {
     expect(route({ tier: 'free', requirements: stylised }).ranked[0].id).toBe(VIDEO_MODELS.grokLite.id);
   });
 
-  it('sound: realistic on Veo, stylised on Grok (it makes sound too); models without sound only after them', () => {
+  it('sound: realistic on Veo, stylised on Grok, a cartoon on Wan when the plan can afford it', () => {
     expect(route({ tier: 'free', audio: true }).ranked[0].id).toBe(VIDEO_MODELS.veoLite.id);
     const r = route({ tier: 'free', audio: true, requirements: stylised });
     expect(r.ranked.slice(0, 2).map((m) => m.id)).toEqual([VIDEO_MODELS.grokLite.id, VIDEO_MODELS.veoLite.id]);
+    // Wan was listed as silent until Dec 2026, so a cartoon with sound never got the animation model
+    const cartoon = req({ style: 'animation', priorities: ['animation'] });
+    expect(route({ tier: 'pro', audio: true, requirements: cartoon }).ranked[0].id).toBe(VIDEO_MODELS.wan3.id);
+    for (const m of VIDEO_MODEL_LIST) expect(m.audio && m.audioParam, m.id).toBe(true);
   });
 
   it('10 seconds with sound: a stylised clip gets all 10 s on Grok; a realistic one stays on Veo (8 s at most)', () => {
@@ -135,10 +139,27 @@ describe('provider-specific requests', () => {
     expect(adaptVideoRequest(VIDEO_MODELS.grokLite, 'A quiet beach, no people.', false, avoid).prompt).toBe('A quiet beach, no people. No text.');
   });
 
-  it('generate_audio is sent as false for silent clips to the models that list it, never to Wan', () => {
+  it('generate_audio is sent as false for silent clips to every model that lists it', () => {
     expect(adaptVideoRequest(VIDEO_MODELS.seedanceFast, 'p', false).optional).toEqual({ generate_audio: false });
     expect(adaptVideoRequest(VIDEO_MODELS.veoLite, 'p', true).optional).toEqual({ generate_audio: true });
-    expect(adaptVideoRequest(VIDEO_MODELS.wan3, 'p', false).optional).toEqual({});
+    expect(adaptVideoRequest(VIDEO_MODELS.wan3, 'p', false).optional).toEqual({ generate_audio: false });
+    expect(adaptVideoRequest(VIDEO_MODELS.wan3, 'p', true).optional).toEqual({ generate_audio: true });
+  });
+
+  it('nothing is excluded that the user did not ask to leave out (no default "No cgi, no cartoon")', () => {
+    for (const m of [VIDEO_MODELS.grokLite, VIDEO_MODELS.veoLite]) {
+      expect(adaptVideoRequest(m, 'Boys play cricket in a gully.', true, req())).toEqual({
+        prompt: 'Boys play cricket in a gully.',
+        promptWithoutOptional: 'Boys play cricket in a gully.',
+        optional: { generate_audio: true },
+      });
+    }
+  });
+
+  it('without a planner the prompt is the user\'s own words plus the camera they picked, no scenery', () => {
+    expect(fallbackVideoPrompt('make a video of boys playing cricket in a narrow gully', req())).toBe('boys playing cricket in a narrow gully');
+    expect(fallbackVideoPrompt('a girl dancing on a terrace', req({ camera: 'orbit' }))).toBe('a girl dancing on a terrace, camera orbiting around the subject');
+    expect(fallbackVideoPrompt('make a video', req())).toBe('make a video');
   });
 
   it('a retry restates only what was missed, in front of the same prompt', () => {
@@ -361,11 +382,13 @@ describe('sound by default (27 Nov 2026 test: a clip came back silent)', () => {
     const { svc, complete } = planner([{ prompt: 'p', reply: 'ok' }]);
     await svc.plan('ek video banao billi ka', false, 'r', 'pro');
     const system = (complete.mock.calls[0] as any)[0].messages[0].content as string;
-    expect(system).toContain('40 to 100 words');
-    // Real acting, not figures standing and talking (27 Nov 2026 feedback on the forest gossip clip)
-    expect(system).toContain('direct them like actors in a real moment');
-    expect(system).toContain('glancing left, right and over their shoulders');
-    expect(system).toContain('2 or 3 beats');
+    // Dec 2026: clips showed things nobody asked for. Short prompts, only what the user wrote
+    expect(system).toContain('40 to 60 words');
+    expect(system).toContain('Write ONLY what the user asked for');
+    expect(system).toContain('Never invent a story, a twist');
+    expect(system).not.toMatch(/small turn of events|CLIMAX|He's right behind you|lively/);
+    // Still not stiff figures standing and talking (27 Nov 2026 feedback on the forest gossip clip)
+    expect(system).toContain('not stiff figures');
     expect(system).toContain('Hindi, Hinglish, broken English, typos');
     expect(system).toContain('is NOT deceptive');
     expect(system).toContain('Never answer in sentences');

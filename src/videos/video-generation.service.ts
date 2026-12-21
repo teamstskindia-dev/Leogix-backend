@@ -8,6 +8,7 @@ import {
   affordableVideoModels,
   clipSeconds,
   closestVideoAspect,
+  editVideoModel,
   findVideoModel,
   maxVideoSeconds,
   VIDEO_ASPECT_RATIOS,
@@ -18,11 +19,21 @@ import {
 } from './video-models.js';
 import { inUserLanguage } from '../images/image-intent.js';
 import { mediaPlannerModel } from '../images/image-generation.service.js';
-import { guessVideoAspect, guessVideoSeconds, lacksVideoSubject, replyWithoutLength, secondsFromContext, spokenLanguage, wantsNoSound } from './video-intent.js';
+import { guessVideoAspect, guessVideoSeconds, lacksVideoSubject, previousVideoUse, replyWithoutLength, secondsFromContext, soundInText, spokenLanguage } from './video-intent.js';
+import { applyLocalEdit, canDrawText, canWriteText, clipInfo, removeAudio, type LocalVideoEdit } from './video-frames.js';
+import { ffmpegPath } from './gif.js';
 import { parseRequirements, requirementsFromText, routeVideo, type RouteDecision, type VideoRequirements } from './video-router.js';
-import { adaptVideoRequest, smartCinematicEnhancer } from './video-prompt-adapter.js';
+import { adaptVideoRequest, fallbackVideoPrompt } from './video-prompt-adapter.js';
 import { loadVideoIntelligenceConfig, VIDEO_INTELLIGENCE_CONFIG, type VideoIntelligenceConfig } from './video-intelligence.config.js';
 import { VideoAnalyticsService } from './video-analytics.service.js';
+import {
+  VideoPromptTypeService,
+  type MatchedVideoEditType,
+  type MatchedVideoPromptType,
+  type VideoEditTypeMatch,
+  type VideoPromptTypeMatch,
+} from './prompt-types/video-prompt-type.service.js';
+import { isLocalEditRoute, type LocalEditRoute } from './prompt-types/video-edit-type-catalog.js';
 
 /** What to film, decided from the user's request before any video model is called. */
 export interface VideoPlan {
@@ -58,6 +69,38 @@ export interface VideoPlan {
   plannerModelId?: string;
   // Why no planner answered (the plan then comes from word rules), for the analytics
   plannerError?: string;
+  // What is done with Leo's previous clip: changed ("make the shirt red"; `prompt` is only the
+  // change) or continued ("part 2"; the new clip starts from its last frame). Absent: a new video
+  previous?: 'edit' | 'continue';
+  // The clip to change, as a link the provider can download (edit only)
+  sourceUrl?: string;
+  // The kind of clip this is (video prompt types, pgvector: the closest type) and each available
+  // model's score for it (0-10): the router puts the best-scoring model that can make the clip first
+  promptType?: MatchedVideoPromptType;
+  typeScores?: Record<string, number>;
+  // The kind of change asked for in Leo's clip (video edit types, pgvector: the closest one)
+  editType?: MatchedVideoEditType;
+  // A change made on Leo's clip with ffmpeg (words on it, no sound, shorter, another shape): no AI
+  // model, nothing paid. `prompt` then says what was changed
+  localEdit?: LocalVideoEdit;
+  // The face or person from the user's photo put into Leo's clip: an image model puts it into the
+  // clip's first frame (`instruction`), then a new clip of the same scene starts from that frame
+  faceSwap?: { instruction: string };
+}
+
+/** Leo's latest clip in the chat, ready to be changed or continued. */
+export interface PreviousVideo {
+  // Short-lived link the video provider downloads it from
+  url: string;
+  seconds: number;
+  hasAudio: boolean;
+  aspectRatio: VideoAspectRatio;
+  // JPEG data URL; absent when it could not be read (then the clip can be changed, not continued)
+  lastFrame?: string;
+  // What it was made from
+  shows?: string;
+  // The clip itself: changed with ffmpeg, or its first frame given the face from the user's photo
+  data?: Buffer;
 }
 
 export type VideoStyleChoice = 'realistic' | 'cinematic' | 'vintage' | 'animation';
@@ -68,7 +111,7 @@ export interface VideoOptions {
   aspectRatio?: VideoAspectRatio;
   // The clip becomes a looping GIF: short, silent, one smooth motion
   gif?: boolean;
-  // Explicit audio toggle from UI (false = silent/fast/cheap, true = with audio)
+  // Audio choice from the panel (with sound unless the user picks Silent); words in the message win
   audio?: boolean;
   style?: VideoStyleChoice;
   camera?: VideoCameraChoice;
@@ -84,6 +127,8 @@ export interface GeneratedVideo {
   fallbackCount: number;
   // Why the models tried first failed, for the admin log
   failures?: string[];
+  // Sound was wanted but the file has no sound track (checked with ffmpeg)
+  missingSound?: boolean;
 }
 
 /** A job the provider accepted: what a restarted server needs to pick it up again. */
@@ -185,6 +230,16 @@ export function notCountedNote(userText: string): string {
   );
 }
 
+/** Sound was wanted but the finished file has none: said plainly, and not counted against the daily limit. */
+export function missingSoundNote(userText: string): string {
+  return pickLanguage(
+    userText,
+    "(This clip came out without sound, so it wasn't counted against your daily limit. Please try again.)",
+    '(Is clip mein awaaz nahi aa paayi, isliye ye aapki daily limit mein nahi gina gaya. Dobara try karo.)',
+    '(इस क्लिप में आवाज़ नहीं आ पाई, इसलिए यह आपकी रोज़ की सीमा में नहीं गिना गया। दोबारा कोशिश कीजिए।)',
+  );
+}
+
 /** A clip still unfinished long after it started: the job was lost (e.g. a server restart). */
 export function lostVideoReply(pendingText: string): string {
   return pickLanguage(
@@ -252,15 +307,15 @@ const PLANNER_GUIDE = `You plan a short video clip for an AI video generator. Re
 - aspect_ratio: the shape the user asked for; otherwise 9:16 for reels, shorts, stories, status and phone videos; 1:1 for square posts; else 16:9.
 - seconds: the length the user asked for, in this message or earlier in the conversation; otherwise 5.
 - audio: true by default: every clip has sound. false only when the user asks for a clip without sound or voice ("without voice", "no sound", "silent", "mute", "bina awaaz", "awaaz nahi chahiye"). When audio is true, end "prompt" with one short sentence describing the sound: the natural ambient sounds of the scene and fitting background music (none if the user says no music), plus the spoken lines when someone should speak (see Speech below). Never invent speech the user did not ask for.
-- prompt: a detailed English prompt for the generator, 40 to 100 words (a simple everyday request toward 40, a detailed one toward 100; up to 150 when characters act and speak), whatever language or spelling the user wrote in (Hindi, Hinglish, broken English, typos, very short or very long messages): work out what they mean and write it clearly. Never add other locations, unrelated characters or objects the user did not ask for; DO add the natural behaviour and the small turn of events that the situation itself implies in real life (see Acting below). Improve how it is filmed and how it looks. Cover the subject, what moves and how (the action developing from start to end, not one motion repeated), the camera, the setting, lighting, mood and style (realistic, cinematic, anime, 3D cartoon). Keep every detail the user gave. Words someone must say go in double quotes, copied exactly (keep their language). Negative constraints: when the user says NOT to show something ("nature mat dikhao", "no text", "avoid cartoons", "don't include people", "yee sab nhi dikhana"), you MUST strictly omit and exclude those elements from the prompt. Never put in things the user explicitly asked to leave out. Speech: when the user wants a narration, voiceover, news anchor, dialogue or someone speaking, write the actual lines to be spoken in double quotes, in the spoken language given below (Hindi is written in Devanagari, e.g. "नमस्कार, भारत टाइम्स में आपका स्वागत है"), taken from the narration or script they gave (here or earlier in the conversation), shortened to fit the clip (about 2 to 3 words per second), and say who speaks, in which language and in what tone ("a warm, emotional female voice narrates in Hindi: ..."). Never leave speech as just "someone speaking in Hindi".
-  Keep it focused: video models get confused by crowded prompts. One main subject or group, one situation that develops from start to end in 2 or 3 clear beats, and one camera move (or two blended smoothly). Fit it to the length: about one beat per 3 seconds. A 4 to 5 second clip shows ONE moment done well and big in frame (e.g. the batsman's powerful swing and the ball flying off the bat), not the whole story (no bowling run-up, then the shot, then the crowd, then a celebration). When the user lists many separate effects or elements, keep the one or two that matter most to them and describe those well, instead of listing everything.
-  Action / Sports / Sequences: Real users write multi-step ideas (e.g. "mouse playing cricket and hitting a six", "racing and winning"). AI video generators CANNOT show multi-step sequences in a 4-second clip. You MUST translate their intent into the SINGLE MOST EXCITING CLIMAX MOMENT of that action: for hitting a six, show an intense dynamic shot of the batsman mid-swing, powerful impact connecting with the ball, the ball soaring into the sky with motion blur; for action/sports, show dynamic tracking, high energy motion, dramatic lighting. NEVER describe a static character waiting around.
-  The generator makes ONE continuous shot, no scene cuts. Make it lively: the camera moves (slow push-in, pull-out, orbit around the subject, tracking, crane or drone rise), and when the user asks for different angles, zoom in / zoom out, cinematic or dynamic shots, combine those camera moves within the one shot so the view keeps changing. Say "static camera" only when the user asks for a still camera. A dance shows varied moves, not the same step repeated.
-- Acting: whenever people, animals or characters are in the clip, direct them like actors in a real moment, not figures standing and talking. Think how people really behave in that situation and write it: body language and posture, facial expressions, where they look, gestures, and how the others react while one acts or speaks (nod, smirk, gasp, roll their eyes). Tell it as 2 or 3 beats with rough times across the clip: the setup, the moment it builds, and the natural turn or payoff such a situation has in real life. Example, gossiping about someone: the group huddles close and whispers, glancing left, right and over their shoulders to check nobody is listening; one leans in with a sly grin while the others smirk and nod; then one notices the person they are talking about walking up behind them, eyes go wide, a sharp whisper "Shh! He's right behind you!", everyone freezes, falls silent and straightens up with an innocent look. Keep the user's characters and setting; the turn comes from the situation, it is not a new scene.
+- prompt: a clear English prompt for the generator, about 40 to 60 words (up to 90 when characters speak, or when the request itself lists many details), whatever language or spelling the user wrote in (Hindi, Hinglish, broken English, typos, very short or very long messages): work out what they mean and write exactly that, clearly. Write ONLY what the user asked for: their subject, action, place and style. Never invent a story, a twist, an ending, extra people, animals or objects, props, weather or another location. What they left open stays plain and ordinary for that place ("boys playing cricket in a narrow gully" is a gully with boys, a bat and a ball: no stadium, no crowd, no floodlights). Say in plain words: the subject, what it does, where, the camera in a few words, and the light and style the user gave or the scene naturally has (realistic unless they say anime, 3D cartoon, cinematic…). No strings of style words ("8k, masterpiece, 35mm, volumetric lighting"). Keep every detail the user gave. Words someone must say go in double quotes, copied exactly (keep their language). Negative constraints: when the user says NOT to show something ("nature mat dikhao", "no text", "avoid cartoons", "don't include people", "yee sab nhi dikhana"), you MUST strictly omit and exclude those elements from the prompt. Never put in things the user explicitly asked to leave out. Speech: when the user wants a narration, voiceover, news anchor, dialogue or someone speaking, write the actual lines to be spoken in double quotes, in the spoken language given below (Hindi is written in Devanagari, e.g. "नमस्कार, भारत टाइम्स में आपका स्वागत है"), taken from the narration or script they gave (here or earlier in the conversation), shortened to fit the clip (about 2 to 3 words per second), and say who speaks, in which language and in what tone ("a warm, emotional female voice narrates in Hindi: ..."). Never leave speech as just "someone speaking in Hindi".
+  Keep it focused: video models get confused by crowded prompts. One main subject or group doing one thing, with one camera move. Fit it to the length: a 4 to 5 second clip shows ONE action, big in frame; an 8 to 10 second clip at most two. When the user lists more than fits, keep what matters most to them and say in "note" what was left out.
+  Action and sequences: when the user describes several steps ("mouse playing cricket and hitting a six", "racing and winning"), film the one moment that is the point of the request, as it happens (the mouse swings, the bat hits the ball, the ball flies up), not a character waiting for it. Add nothing around it that they did not ask for.
+  The generator makes ONE continuous shot, no scene cuts. The camera does what the user asks; when they say nothing about it, one slow, simple move or a steady shot that keeps the subject clearly in view. When the user asks for different angles, zoom in / zoom out or dynamic shots, combine those camera moves within the one shot.
+- Acting: people, animals and characters move and react naturally while they do what the user described: posture, gestures, facial expression, where they look; when they talk, faces and hands are alive, not stiff figures. No plot, no surprise, no new character and no line of dialogue the user did not ask for.
 - requirements: what the finished clip must get right, used to choose the model and to check the clip afterwards. subject: the main subject in a few words; action: what it does; camera: the camera move; setting: where; style: "realistic", "cinematic" (ads, product, travel, drone, film look), "animation" (anime, cartoon, 3D animation) or "stylised" (painting, sketch, pixel art); must_show: up to 5 short, visible things the user explicitly asked for that someone could check in the frames ("a red umbrella", "the girl waves"), never moods or sounds; avoid: the things the user said NOT to show, in a few words each; complexity: "simple" for an everyday clip, "detailed" for an ad, invitation, product or travel shot or a request with many details; priorities: up to 3 of realism, motion, cinematic, animation, detail, adherence, audio, most important first.
 - use_picture: only matters when a picture is attached: true when the clip should start from that picture (bring it to life, a drone shot of that building); false when the picture is a storyboard, collage, comic strip, floor plan, sketch or reference sheet and the user wants a video of what it describes. Otherwise true.
 - reply: one short friendly sentence to the user, in the same language and script they wrote in (Hinglish stays Hinglish in Latin letters; a Hinglish request never gets an English reply), naming only the subject, never the length (the app adds it when needed), e.g. "Here's your video of the kitten playing!" or "Ye raha aapka Diwali video!". The clip doesn't exist yet: never claim text on screen, a song or music, several angles or scenes, a famous style or anything else you can't be sure it will show. No questions.
-- note: usually "". When the user asks for something a single clip can't do, one or two short sentences in their language saying what you did instead: several scenes, cuts, transitions or editing (one continuous shot with a moving camera instead); a specific real song, singer or film music (real songs can't be used; generic music or sound instead, or none); part two or continuing the exact previous clip (a new clip of the same scene, the exact clip can't be continued); exact text or a logo on screen (it may not come out accurate); the attached picture being drawn, sketched or built up piece by piece (the clip starts from the finished picture, so it brings that picture to life with motion instead). Never mention the length; the app handles that.
+- note: usually "". When the user asks for something a single clip can't do, one or two short sentences in their language saying what you did instead: several scenes, cuts, transitions or editing (one continuous shot with a moving camera instead); a specific real song, singer or film music (real songs can't be used; generic music or sound instead, or none); part two or a change of an earlier clip when no "Previous video" section is given below (a new clip of the same scene instead); more actions or elements than fit in a few seconds (the main one is shown); exact text or a logo on screen (it may not come out accurate); the attached picture being drawn, sketched or built up piece by piece (the clip starts from the finished picture, so it brings that picture to life with motion instead). Never mention the length; the app handles that.
 - "reply" and "note" are shown to the user word for word: talk to them, never about "the user", the request or the prompt.
 - ask: true when neither the message nor the conversation says what the video should show (e.g. just "video banao", "make a video", or asking general video capability). Then "prompt" is "" and "reply" asks, in the user's language, what the video should show, with one or two short example ideas.
 - blocked: true only for sexual content or nudity, anything sexual involving someone who may be a minor, realistic videos meant to deceive about a real person (fake news, made-up statements or acts by a politician, celebrity or other public figure), graphic gore, or hate symbols. Then "prompt" is "" and "reply" politely says you can't create that, in the user's language. Bringing the user's own photo of a person to life in an ordinary scene (walking, acting on a film set, dancing, a wedding, a greeting, keeping the same face) is NOT deceptive: plan it normally.
@@ -286,18 +341,152 @@ const SPEECH_NOTE = (language: string) =>
   '\n- At most 2 speaking characters (3 only if the user names 3), and NO narrator unless the user asks for one.' +
   '\n- They speak one at a time, in order, never over each other. Total speech about 2 words per second of clip, so it fits: a 8-second clip has about 15 words in all.' +
   '\n- Introduce each line with its speaker, how it looks and its voice, then the words in double quotes: The monkey, in close-up, mouth moving as it speaks, says in a high, cheeky male voice: "..." Then the parrot turns to the camera and replies in a raspy female voice: "...".' +
-  '\n- Give each character one distinct voice and keep it; while one speaks, the others listen with closed mouths and react with their faces and bodies (see Acting).' +
-  '\n- The tone of voice fits the moment: whispering when they gossip, a sharp hushed warning at the turn, and silence after it.' +
+  '\n- Give each character one distinct voice and keep it; while one speaks, the others listen with closed mouths and react with their faces and bodies.' +
+  '\n- The tone of voice fits what the user described (whispering when they gossip).' +
   '\n- Frame the speaking character close enough to see its mouth (medium or close shot), the camera moving to whoever speaks.';
 
 // Asked again without the picture (the first call with it failed): plan from the words, don't
 // describe or mention a picture you can't see
 const IMAGE_UNSEEN_NOTE =
   '\n\nThe user attached a picture, but you cannot see it this time. The video model gets it as the first frame. Plan from the words alone: describe the people and things only as the user describes them ("the person in the picture"), with the motion and camera that bring it to life. Never say or imply you cannot see a picture: still answer with the JSON.';
+/** The kind of clip pgvector matched: a hint for "requirements", never more than the user's words. */
+const TYPE_NOTE = (type: MatchedVideoPromptType) =>
+  `\n\nLeo's catalog reads this request as the kind of clip "${type.family}: ${type.name}" (usually ${type.style}). Use it only as a hint for "requirements" (style, priorities); the user's own words always win, and it adds nothing to the prompt.`;
 const CONTEXT_NOTE = (context: string) =>
   `\n\nThe conversation so far, for context only. The video is for the user's LAST message: take names, places, products and details it refers to from here. ` +
   `When it is about Leo's latest picture or video ("same", "isko", "this", "yahi scene", "part 2", "more angles"), keep its subject, people, clothes, setting and style and change only what they ask. ` +
   `When Leo's latest picture is a storyboard, collage or plan, the video films the scenes it describes (the first or most important shot), not the collage itself.\n<conversation>\n${context}\n</conversation>`;
+
+/**
+ * Leo's latest clip can be changed or continued: until Dec 2026 every follow-up made a new clip from
+ * the words alone, so "make the shirt red" came back with another person in another place.
+ */
+const PREVIOUS_VIDEO_NOTE = (uses: ('edit' | 'continue')[], local?: { kind: LocalEditRoute; clip: PreviousVideo }) =>
+  '\n\nPrevious video: Leo\'s latest video in this chat can be used. Add "previous" to the JSON: ' +
+  [...uses.map((u) => `"${u}"`), ...(local ? ['"local"'] : []), '"new"'].join(' or ') +
+  '.' +
+  (local ? LOCAL_NOTE(local.kind, local.clip) : '') +
+  (uses.includes('edit')
+    ? '\n- "edit": the user wants that same clip with something changed, added or removed (a colour, clothes, an object, the background, weather, light, style, camera movement, the language or sound). The clip itself goes to the model, so "prompt" is ONLY the change, as a short instruction of 10 to 40 words, ending with "Keep everything else exactly the same.": "Change the man\'s shirt to red. Keep everything else exactly the same." Do not describe the scene again and say nothing about the sound unless the sound is what changes; words to be spoken go in double quotes. "must_show" lists only the change. The style and camera chosen in the panel count only if the message asks for them.'
+    : '\n- A change to that clip (a colour, an object, the background) is "new": describe the same scene again with that change.') +
+  (uses.includes('continue')
+    ? '\n- "continue": the user wants what happens next ("part 2", "aage badhao", "make it longer"). The new clip starts from the last frame of that one: "prompt" names the same subject and place in a few words and says what happens from that frame on, following what the user asks; when they don\'t say, the same action simply goes on.'
+    : '') +
+  '\n- "new": a different video, another take or version, or the same scene in another length or shape.';
+
+/**
+ * A change ffmpeg makes on the clip itself (video edit types "text", "mute", "trim", "crop"): offered
+ * only when it is the closest kind of change. Words written by the edit model came out misspelt
+ * ("AK Khushboo" as "AKKhubu", Dec 2026); ffmpeg writes them exactly, and removing the sound,
+ * cutting or reshaping costs nothing.
+ */
+const LOCAL_NOTE = (kind: LocalEditRoute, clip: PreviousVideo) =>
+  '\n- "local": ' +
+  {
+    text: 'the user ONLY wants words written on that clip (a title, a name, a caption, a brand name) and nothing else changed: they are written on it exactly, without AI. Add "local_edit": {"text": "<the words exactly as the user gave them, at most 60 characters>", "position": "top", "center" or "bottom" (bottom unless they say)}. Words in Hindi (Devanagari) script are an "edit" instead.',
+    mute: 'the user ONLY wants the sound taken out of that clip (no voice, no music) and nothing else changed. Add "local_edit": {}.',
+    trim: `the user ONLY wants that clip shorter (it is ${clip.seconds} seconds; the start is kept) and nothing else changed. Add "local_edit": {"seconds": <the length they want, fewer than ${clip.seconds}>}.`,
+    crop: `the user ONLY wants that clip in another shape (it is ${clip.aspectRatio}) and nothing else changed: it is cut to that shape around its centre. Add "local_edit": {"aspect_ratio": "1:1", "9:16" or "16:9"}.`,
+  }[kind] +
+  ' Then "prompt" is the change as a short instruction ending with "Keep everything else exactly the same.", and "reply" says in one short line what was done. When they ask for anything more than that, it is not "local".';
+
+/**
+ * A photo sent right after Leo's clip, when the closest kind of change is "a face or person from a
+ * photo": until Dec 2026 the photo always became the first frame of a new clip, so "is face ko
+ * ladki ki jagah lagao" gave a clip that opened on the user's photo, then a stranger in the stadium.
+ */
+/**
+ * Keeps the new face in view and unchanged: the video model only gets it in the first (and last) frame
+ * and drifted to another face in between (Dec 2026 test). Said in the prompt of every face clip.
+ */
+export const FACE_HOLD =
+  "The main person's face stays clearly visible and turned towards the camera, with little head turning, and stays exactly the same face from the first to the last second.";
+
+const FACE_NOTE = (clip: PreviousVideo) =>
+  `\n\nLeo's latest video in this chat${clip.shows ? ` shows: "${clip.shows.replace(/\s+/g, ' ').slice(0, 1200)}"` : ''}. The user may want the face or the person in the attached picture put into THAT video, in place of someone in it ("is face ko video wali ladki ki jagah lagao", "put my face on the man in the video"). Add "previous" to the JSON: "face" or "new".` +
+  '\n- "face": they want that same video with the face or person from the picture. Then ignore the rule above about starting from the picture: Leo first puts the face into the first frame of that video, and the clip starts from that frame. "prompt" describes the scene of that video again (the same people, place, action, camera and sound), with the changed person looking like the person in the picture; never mention a photo, picture or reference. End "prompt" with one sentence that keeps that person\'s face steady, naming them, e.g. "The vendor\'s face stays clearly visible and turned towards the camera, with little head turning, and stays exactly the same face from the first to the last second." Add "frame_edit": one English instruction for an image editor that gets the first frame of that video and then the user\'s picture, naming which person to change and keeping everything else the same, e.g. "Replace the face of the cheering girl in the first image with the face of the man in the second image: same face shape, eyes, skin tone, hair, beard and glasses. Keep the pose, clothes, crowd, background, lighting and framing of the first image exactly the same." "reply" says the face was put into the video.' +
+  '\n- "new": anything else, e.g. a new video of the person in the picture: plan it as usual.';
+
+/** The kind of change pgvector matched: a hint for the planner, never more than the user's words. */
+const EDIT_TYPE_NOTE = (type: MatchedVideoEditType) =>
+  `\n\nLeo's catalog reads this follow-up as the change "${type.name}". Use it only as a hint; the user's own words always win.`;
+
+/** The image editor's instruction when the planner gave none (it could not be asked). */
+export const FACE_FRAME_INSTRUCTION =
+  'Replace the face of the main person in the first image with the face of the person in the second image: same face shape, eyes, nose, skin tone, hair and beard. Keep the pose, expression, clothes, body, background, lighting and framing of the first image exactly the same.';
+
+/** The model id a change made with ffmpeg is logged under (no AI model, nothing paid). */
+export const LOCAL_EDIT_MODEL_ID = 'local/ffmpeg';
+/** What a clip changed with ffmpeg is delivered as: the same path as a generated clip, at no cost. */
+export const LOCAL_EDIT_MODEL: VideoModel = {
+  id: LOCAL_EDIT_MODEL_ID,
+  name: 'ffmpeg (no AI model)',
+  bestFor: 'changes made on the clip itself: words on it, no sound, shorter, another shape',
+  resolution: '720p',
+  usdPerSecond: 0,
+  durations: [],
+  aspectRatios: [...VIDEO_ASPECT_RATIOS],
+  seconds: 5,
+  audio: true,
+  audioParam: false,
+  acceptsImage: false,
+  ratings: { realism: 0, motion: 0, cinematic: 0, animation: 0, detail: 0, adherence: 0, audio: 0 },
+};
+
+// Without a planner, a face or ffmpeg change needs a close match (the planner normally confirms it)
+const RULES_EDIT_MIN_SIMILARITY = 0.45;
+
+// Words in double quotes ("AK Khushboo likh do" written as "AK Khushboo")
+const QUOTED = /["“]([^"“”]{1,60})["”]/;
+
+/** The shape named in the words, if any (guessVideoAspect falls back to wide; this doesn't). */
+function shapeInText(text: string): VideoAspectRatio | undefined {
+  if (/\b(9:16|vertical|reels?|portrait|story|stories|shorts?|status)\b/i.test(text)) return '9:16';
+  if (/\b(1:1|square|chaukor)\b/i.test(text)) return '1:1';
+  if (/\b(16:9|wide|widescreen|landscape|horizontal)\b/i.test(text)) return '16:9';
+  return undefined;
+}
+
+/**
+ * The ffmpeg change from the planner's "local_edit" (or, without a planner, the words): undefined
+ * when it can't be made as asked (no words, Hindi script, not shorter, the same shape), so the change
+ * goes to the edit model instead.
+ */
+export function localEditFrom(kind: LocalEditRoute, raw: unknown, text: string, clip: Pick<PreviousVideo, 'seconds' | 'aspectRatio'>): LocalVideoEdit | undefined {
+  const r = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
+  switch (kind) {
+    case 'mute':
+      return { kind: 'mute' };
+    case 'text': {
+      const words = (typeof r.text === 'string' && r.text.trim() ? r.text : (QUOTED.exec(text)?.[1] ?? '')).trim();
+      if (!canWriteText(words)) return undefined;
+      return { kind: 'text', text: words, position: r.position === 'top' || r.position === 'center' ? r.position : 'bottom' };
+    }
+    case 'trim': {
+      const said = Number(r.seconds);
+      const seconds = Number.isFinite(said) && said > 0 ? Math.round(said) : guessVideoSeconds(text);
+      return seconds && seconds >= 1 && seconds < clip.seconds ? { kind: 'trim', seconds } : undefined;
+    }
+    case 'crop': {
+      const shape = VIDEO_ASPECT_RATIOS.find((a) => a === r.aspect_ratio) ?? shapeInText(text);
+      return shape && shape !== clip.aspectRatio ? { kind: 'crop', aspectRatio: shape } : undefined;
+    }
+  }
+}
+
+/** What an ffmpeg change did, in English: kept with the clip as what it shows, and in the log. */
+export function describeLocalEdit(edit: LocalVideoEdit): string {
+  switch (edit.kind) {
+    case 'text':
+      return `Written on the clip (${edit.position}): "${edit.text}".`;
+    case 'mute':
+      return 'The sound was removed.';
+    case 'trim':
+      return `Cut to its first ${edit.seconds} seconds.`;
+    case 'crop':
+      return `Cut to the ${edit.aspectRatio} shape around its centre.`;
+  }
+}
 
 const GIF_NOTE =
   '\n\nThis clip becomes a looping GIF: "seconds" is 4 unless the user asked for a length; "audio" is false. Describe one simple, smooth, continuous motion with the subject staying in frame, a steady or gently moving camera, no cuts and no text, so it loops well. "reply" calls it a GIF.';
@@ -335,6 +524,8 @@ export class VideoGenerationService {
     @Optional() @Inject(VIDEO_INTELLIGENCE_CONFIG) config?: VideoIntelligenceConfig,
     // Pass rates per model for the router; absent in tests
     @Optional() private readonly analytics?: VideoAnalyticsService,
+    // Kinds of clip and each model's score for them (pgvector); absent in tests
+    @Optional() private readonly promptTypes?: VideoPromptTypeService,
   ) {
     this.config = config ?? loadVideoIntelligenceConfig();
   }
@@ -350,8 +541,12 @@ export class VideoGenerationService {
       exactLength: plan.askedSeconds !== undefined,
       audio: plan.audio,
       fromImage,
+      // A face put into Leo's clip goes as the first and the last frame (see callModel)
+      lastFrame: !!plan.faceSwap,
       aspectRatio: plan.aspectRatio,
       requirements: plan.requirements ?? requirementsFromText(plan.prompt, plan.audio),
+      typeScores: plan.typeScores,
+      typeName: plan.promptType ? `${plan.promptType.name} ${plan.promptType.similarity}` : undefined,
       stats: this.analytics?.modelStats(),
       minPassRate: this.config.minPassRate,
       minSamples: this.config.minSamples,
@@ -379,6 +574,14 @@ export class VideoGenerationService {
     return !!this.settings.apiKey;
   }
 
+  /** The kind of clip (pgvector) and the scores, or null (prompt types off, nothing close, an outage). */
+  private async matchPromptType(text: string, fromImage: boolean, requestId: string, previous?: PreviousVideo): Promise<VideoPromptTypeMatch | null> {
+    if (!this.promptTypes) return null;
+    // "part 2", "isko lamba karo": what the clip showed tells the kind better than the words
+    const input = previous?.shows ? `${text}\n${previous.shows}` : text;
+    return this.promptTypes.match(input, { fromImage }, requestId).catch(() => null);
+  }
+
   async plan(
     text: string,
     fromImage: boolean,
@@ -388,13 +591,22 @@ export class VideoGenerationService {
     context?: string,
     // The picture itself (data URL), so the planner sees what it shows instead of guessing
     image?: string,
+    // Leo's latest clip, when this message may be about it: it can be changed or continued
+    previousVideo?: PreviousVideo,
   ): Promise<VideoPlan> {
     const gif = !!options.gif;
+    const previous = gif || fromImage ? undefined : previousVideo;
+    // A photo sent right after Leo's clip may be a face to put into it (video edit type "face")
+    const faceSource = fromImage && !gif && previousVideo?.data ? previousVideo : undefined;
+    const editModel = previous && editVideoModel(tier, previous.seconds);
+    const uses: ('edit' | 'continue')[] = [...(editModel ? (['edit'] as const) : []), ...(previous?.lastFrame ? (['continue'] as const) : [])];
     // Said in this message, else earlier in the chat ("10 second ka video" … "isme fireworks bhi daalo")
     const said = guessVideoSeconds(text) ?? secondsFromContext(context);
     const seconds = Math.min(said ?? (gif ? GIF_SECONDS : 5), gif ? MAX_GIF_SECONDS : Infinity, maxVideoSeconds(tier));
-    // Videos have sound by default if asked or unspecified; options.audio allows silent mode
-    const audio = !gif && (options.audio !== undefined ? options.audio : !wantsNoSound(text));
+    // Sound unless the user wants none. Their own words ("without voice", "with music") win over the
+    // panel's choice, which is sent with every panel request whether or not they touched it
+    const saidSound = soundInText(text);
+    const audio = !gif && (saidSound ?? options.audio ?? true);
     const fallbackRequirements = requirementsFromText(text, audio);
     if (options.style) fallbackRequirements.style = options.style === 'vintage' ? 'cinematic' : options.style;
     if (options.camera && options.camera !== 'auto') fallbackRequirements.camera = options.camera;
@@ -402,7 +614,7 @@ export class VideoGenerationService {
       aspectRatio: options.aspectRatio ?? guessVideoAspect(text),
       seconds,
       audio,
-      prompt: smartCinematicEnhancer(text.trim(), fallbackRequirements),
+      prompt: fallbackVideoPrompt(text.trim(), fallbackRequirements),
       reply: defaultReply(text, gif),
       blocked: false,
       method: 'rules',
@@ -413,8 +625,60 @@ export class VideoGenerationService {
     fallback.requirements = fallbackRequirements;
     fallback.modelId = this.modelsToTry(fallback, tier, fromImage)[0]?.id;
     // "video banao" with nothing in the chat to go on: ask what to show instead of inventing a scene
-    if (!fromImage && !context?.trim() && lacksVideoSubject(text)) return { ...fallback, prompt: '', ask: true, reply: askSubjectReply(text, gif) };
-    if (!this.client.isConfigured()) return this.applyRouting(fallback, tier, fromImage);
+    if (!fromImage && !previous && !context?.trim() && lacksVideoSubject(text)) return { ...fallback, prompt: '', ask: true, reply: askSubjectReply(text, gif) };
+    // Which kind of clip this is, and so which model scores best for it (pgvector); after Leo's clip,
+    // also which kind of change it asks for (video edit types), at the same time
+    const [typeMatch, editMatch] = await Promise.all([
+      this.matchPromptType(text, fromImage, requestId, previous),
+      previous || faceSource ? this.matchEditType(text, requestId) : Promise.resolve(null),
+    ]);
+    const typed: Pick<VideoPlan, 'promptType' | 'typeScores'> = typeMatch?.types[0]
+      ? { promptType: typeMatch.types[0], typeScores: Object.fromEntries(typeMatch.models.map((m) => [m.modelId, m.score])) }
+      : {};
+    Object.assign(fallback, typed);
+    // The ways a change can go besides the edit model, offered to the planner only when they are the
+    // closest kind of change: the face from the photo, or a change ffmpeg makes on the clip itself
+    const editRoute = editMatch?.type.route;
+    const faceOffer = !!faceSource && !!image && editRoute === 'face';
+    const localOffer = previous?.data && editRoute && isLocalEditRoute(editRoute) && (await this.canEditLocally(editRoute)) ? editRoute : undefined;
+    const editTag = editMatch && (previous || faceOffer) ? ` [edit type: ${editMatch.type.name} ${editMatch.type.similarity}]` : '';
+    // Without a planner: the words, and a face or ffmpeg change only when the match is close
+    const strongEdit = (editMatch?.type.similarity ?? 0) >= RULES_EDIT_MIN_SIMILARITY;
+    const ruleUse = () => (faceOffer && strongEdit ? 'face' : localOffer && strongEdit ? 'local' : previousVideoUse(text));
+    // What to do with the previous clip: the planner's word, or (`byRules`) the message's own words
+    const finish = (planned: VideoPlan, said: unknown, byRules = false, extra: { local?: unknown; frame?: unknown } = {}): VideoPlan => {
+      const plan: VideoPlan = editTag ? { ...planned, editType: editMatch!.type } : planned;
+      let use = said;
+      if (!plan.blocked && !plan.ask) {
+        if (faceOffer && use === 'face') return this.facePlan(plan, faceSource, tier, byRules, extra.frame, editTag);
+        if (localOffer && use === 'local') {
+          const edit = localEditFrom(localOffer, extra.local, text, previous!);
+          if (edit) return this.localPlan(plan, edit, previous!, editTag);
+          // Not possible as asked (Hindi words, not shorter, the same shape): the edit model makes it
+          use = uses.includes('edit') ? 'edit' : byRules ? previousVideoUse(text) : undefined;
+        }
+      }
+      const used = !plan.blocked && !plan.ask && previous ? uses.find((u) => u === use) : undefined;
+      if (!previous || !used) return this.applyRouting(plan, tier, fromImage);
+      // It looks like the clip it comes from, whatever shape the panel says
+      const same: VideoPlan = { ...plan, previous: used, aspectRatio: previous.aspectRatio };
+      if (used === 'continue') {
+        if (byRules) same.prompt = `The scene goes on from this frame. ${text.trim()}. ${previous.shows ?? ''}`.trim().slice(0, 1200);
+        return this.applyRouting(same, tier, true);
+      }
+      if (byRules) same.prompt = `${text.trim().replace(/[.\s]+$/, '')}. Keep everything else exactly the same.`;
+      return {
+        ...same,
+        sourceUrl: previous.url,
+        seconds: previous.seconds,
+        askedSeconds: undefined,
+        // Nothing said about sound: as the clip was
+        audio: (saidSound ?? options.audio ?? previous.hasAudio) && plan.audio,
+        modelId: editModel!.id,
+        routeReason: `edit of the previous clip at ${editModel!.resolution}${editTag}`,
+      };
+    };
+    if (!this.client.isConfigured()) return finish(fallback, ruleUse(), true);
     const choices = affordableVideoModels(tier, seconds, fromImage);
     const primary = mediaPlannerModel(this.routingConfig, process.env.VIDEO_PLANNER_MODEL || process.env.IMAGE_PLANNER_MODEL);
     // A second, different cheap model when the first gives no usable plan (a refusal in prose, an
@@ -441,13 +705,19 @@ export class VideoGenerationService {
               PLANNER_GUIDE +
               modelList(choices, seconds) +
               (fromImage ? (withPicture && image ? IMAGE_NOTE : IMAGE_UNSEEN_NOTE) : '') +
+              (faceOffer ? FACE_NOTE(faceSource) : '') +
               (gif ? GIF_NOTE : '') +
               (options.aspectRatio ? `\n\nThe user chose the shape ${options.aspectRatio}: use exactly that.` : '') +
               (options.style ? `\n\nThe user chose the visual style "${options.style}": make sure the prompt uses this aesthetic.` : '') +
               (options.camera && options.camera !== 'auto' ? `\n\nThe user chose camera movement "${options.camera}": direct the virtual camera using ${options.camera}.` : '') +
-              (options.audio !== undefined ? `\n\nThe user chose audio: ${options.audio ? 'with sound' : 'silent / no audio'}.` : '') +
+              (options.audio !== undefined && saidSound === undefined
+                ? `\n\nThe audio setting is ${options.audio ? '"with sound": "audio" is true unless the message itself asks for a clip without sound' : '"silent": "audio" is false'}.`
+                : '') +
               (audio ? SPEECH_NOTE(spokenLanguage(text)) : '') +
-              (context ? CONTEXT_NOTE(context) : ''),
+              (typed.promptType ? TYPE_NOTE(typed.promptType) : '') +
+              (context ? CONTEXT_NOTE(context) : '') +
+              (uses.length || localOffer ? PREVIOUS_VIDEO_NOTE(uses, localOffer ? { kind: localOffer, clip: previous! } : undefined) : '') +
+              (editTag ? EDIT_TYPE_NOTE(editMatch!.type) : ''),
           },
           {
             role: 'user',
@@ -510,17 +780,79 @@ export class VideoGenerationService {
         ...(fromImage && json.use_picture === false ? { usePicture: false } : {}),
         ...(note ? { note } : {}),
         method: 'llm',
+        ...typed,
       };
       if (written) plan.askedSeconds = written;
       plan.requirements = parseRequirements(json.requirements, text, plan.audio);
       // Only a model this user may use; otherwise the best default for the clip
       const chosen = affordableVideoModels(tier, plan.seconds, fromImage).find((m) => m.id === json.model);
       plan.modelId = chosen?.id ?? this.modelsToTry(plan, tier, fromImage)[0]?.id;
-      return this.applyRouting(plan, tier, fromImage);
+      return finish(plan, json.previous, false, { local: json.local_edit, frame: json.frame_edit });
     } catch (err) {
       this.logger.warn(`[${requestId}] Video planner failed (${(err as Error).message}); using word rules`);
-      return this.applyRouting({ ...fallback, plannerError: (err as Error).message.slice(0, 500) }, tier, fromImage);
+      return finish({ ...fallback, plannerError: (err as Error).message.slice(0, 500) }, ruleUse(), true);
     }
+  }
+
+  /** The kind of change asked for in Leo's clip (pgvector), or null (edit types off, nothing close, an outage). */
+  private async matchEditType(text: string, requestId: string): Promise<VideoEditTypeMatch | null> {
+    if (typeof this.promptTypes?.matchEdit !== 'function') return null;
+    try {
+      return await this.promptTypes.matchEdit(text, requestId);
+    } catch {
+      // As before edit types: the planner decides between the edit model and a new clip
+      return null;
+    }
+  }
+
+  /** Whether ffmpeg can make this change here (words need its drawtext filter and a font). */
+  private async canEditLocally(route: LocalEditRoute): Promise<boolean> {
+    if (!ffmpegPath()) return false;
+    return route === 'text' ? await canDrawText() : true;
+  }
+
+  /**
+   * The face from the user's photo in Leo's clip: a new clip of the same scene, made from the clip's
+   * first frame with that face put in (the image model does that first, see AiService), so it opens
+   * on the scene, not on the photo. Routed like a clip from a picture (models that take real people).
+   */
+  private facePlan(plan: VideoPlan, clip: PreviousVideo | undefined, tier: UserTier, byRules: boolean, frame: unknown, tag: string): VideoPlan {
+    const instruction = typeof frame === 'string' && frame.trim() ? frame.trim().slice(0, 1000) : FACE_FRAME_INSTRUCTION;
+    const routed = this.applyRouting(
+      {
+        ...plan,
+        previous: undefined,
+        faceSwap: { instruction },
+        usePicture: true,
+        aspectRatio: clip?.aspectRatio ?? plan.aspectRatio,
+        seconds: Math.min(clip?.seconds ?? plan.seconds, maxVideoSeconds(tier)),
+        askedSeconds: undefined,
+        // Without a planner the words are only the change: the scene is what the clip showed
+        prompt: byRules && clip?.shows ? `${clip.shows.slice(0, 3000)} ${FACE_HOLD}` : plan.prompt,
+      },
+      tier,
+      true,
+    );
+    return { ...routed, routeReason: `${routed.routeReason ?? 'new clip'} | face from the photo put into the previous clip's first frame${tag}` };
+  }
+
+  /** A change ffmpeg makes on Leo's clip: nothing is generated, so no model and no cost. */
+  private localPlan(plan: VideoPlan, edit: LocalVideoEdit, clip: PreviousVideo, tag: string): VideoPlan {
+    return {
+      ...plan,
+      previous: undefined,
+      localEdit: edit,
+      aspectRatio: edit.kind === 'crop' ? edit.aspectRatio : clip.aspectRatio,
+      seconds: edit.kind === 'trim' ? edit.seconds : clip.seconds,
+      askedSeconds: undefined,
+      audio: edit.kind !== 'mute' && clip.hasAudio,
+      prompt: describeLocalEdit(edit),
+      plannerModelId: plan.modelId,
+      modelId: LOCAL_EDIT_MODEL_ID,
+      route: undefined,
+      routeReason: `${edit.kind} with ffmpeg, no AI model${tag}`,
+      routingMode: 'legacy',
+    };
   }
 
   /**
@@ -528,6 +860,14 @@ export class VideoGenerationService {
    * otherwise the fastest one (all within the plan's budget).
    */
   modelsToTry(plan: VideoPlan, tier: UserTier, fromImage = false): VideoModel[] {
+    // Made with ffmpeg on the clip itself: no video model
+    if (plan.localEdit) return [];
+    // A change to an existing clip: only the edit model takes a video. No backup: another model
+    // would make a new clip out of "make the shirt red"
+    if (plan.previous === 'edit') {
+      const model = editVideoModel(tier, plan.seconds);
+      return model ? [model] : [];
+    }
     // The router's order (smart mode): its first choice, then the next best as the backup
     if (plan.route?.length) {
       const allowed = affordableVideoModels(tier, plan.seconds, fromImage, plan.audio, plan.askedSeconds !== undefined);
@@ -547,7 +887,9 @@ export class VideoGenerationService {
     const wanted = Math.min(plan.seconds, maxVideoSeconds(tier));
     const exact = (m: VideoModel) => m.durations.includes(wanted);
     const byLength = plan.audio ? unique : [...unique.filter(exact), ...unique.filter((m) => !exact(m))];
-    return byLength.slice(0, MAX_ATTEMPTS);
+    // A face put into Leo's clip: models that take it as the last frame too go first
+    const byFrame = plan.faceSwap ? [...byLength.filter((m) => m.lastFrame), ...byLength.filter((m) => !m.lastFrame)] : byLength;
+    return byFrame.slice(0, MAX_ATTEMPTS);
   }
 
   /** Makes the clip with the chosen model, trying one backup when a model fails. */
@@ -569,7 +911,15 @@ export class VideoGenerationService {
       const seconds = clipSeconds(model, plan, tier);
       try {
         const video = await this.callModel(model, plan, seconds, image, onStatus, onSubmitted);
-        return { ...video, model, seconds, latencyMs: Date.now() - startedAt, fallbackCount: i, ...(failures.length ? { failures } : {}) };
+        return {
+          ...video,
+          ...(await this.checkSound(video.data, plan, model)),
+          model,
+          seconds,
+          latencyMs: Date.now() - startedAt,
+          fallbackCount: i,
+          ...(failures.length ? { failures } : {}),
+        };
       } catch (err) {
         if (err instanceof VideoBlockedError) throw err;
         if (err instanceof VideoFailedError && err.billing) throw err;
@@ -581,6 +931,48 @@ export class VideoGenerationService {
     if (lastError instanceof HttpException) throw lastError;
     // The provider's reason goes to the admin log; the user gets a plain message
     throw new VideoFailedError('Could not create the video right now. Please try again.', lastError.message.slice(0, 300));
+  }
+
+  /** Makes an ffmpeg change (plan.localEdit) on Leo's clip: no model is called and nothing is paid. */
+  async editLocally(plan: VideoPlan, clip: Buffer): Promise<GeneratedVideo> {
+    const startedAt = Date.now();
+    if (!plan.localEdit) throw new VideoFailedError('Could not change the video right now. Please try again.', 'no ffmpeg change in the plan');
+    try {
+      const data = await applyLocalEdit(clip, plan.localEdit);
+      const made = (await clipInfo(data)).seconds;
+      return {
+        data,
+        mediaType: 'video/mp4',
+        model: LOCAL_EDIT_MODEL,
+        seconds: made ? Math.round(made) : plan.seconds,
+        costUsd: 0,
+        latencyMs: Date.now() - startedAt,
+        fallbackCount: 0,
+      };
+    } catch (err) {
+      throw new VideoFailedError('Could not change the video right now. Please try again.', `ffmpeg ${plan.localEdit.kind}: ${(err as Error).message}`.slice(0, 300));
+    }
+  }
+
+  /**
+   * Checks the finished file against the sound that was wanted. Missing sound is reported, not made
+   * again: a second clip would be paid for too. A model that always adds sound (the edit model) gets
+   * it removed when the clip should be silent.
+   */
+  private async checkSound(data: Buffer, plan: VideoPlan, model: VideoModel): Promise<{ data?: Buffer; missingSound?: boolean }> {
+    if (plan.audio) {
+      // Only when ffmpeg could read the clip and found no sound track
+      if ((await clipInfo(data)).hasAudio !== false) return {};
+      this.logger.warn(`${model.id} returned a clip without a sound track although sound was asked for`);
+      return { missingSound: true };
+    }
+    if (!model.audio || model.audioParam) return {};
+    try {
+      return { data: await removeAudio(data) };
+    } catch (err) {
+      this.logger.warn(`Could not remove the sound from a ${model.id} clip: ${(err as Error).message}`);
+      return {};
+    }
   }
 
   private headers() {
@@ -662,13 +1054,27 @@ export class VideoGenerationService {
   ) {
     // The prompt and optional fields as this model takes them (negative prompt, generate_audio)
     const adapted = adaptVideoRequest(model, plan.prompt, plan.audio, plan.requirements);
-    const base = {
-      model: model.id,
-      duration: seconds,
-      resolution: model.resolution,
-      aspect_ratio: closestVideoAspect(model, plan.aspectRatio),
-      ...(image && model.acceptsImage ? { frame_images: [{ type: 'image_url', image_url: { url: image }, frame_type: 'first_frame' }] } : {}),
-    };
+    const base =
+      plan.previous === 'edit'
+        ? // OpenRouter "Editing and Extending Videos": task "edit" with the clip as the one video_url
+          // reference. Gemini Omni needs the duration; the shape is the clip's own, so it is not sent
+          { model: model.id, task: 'edit', duration: seconds, resolution: model.resolution, input_references: [{ type: 'video_url', video_url: { url: plan.sourceUrl } }] }
+        : {
+            model: model.id,
+            duration: seconds,
+            resolution: model.resolution,
+            aspect_ratio: closestVideoAspect(model, plan.aspectRatio),
+            ...(image && model.acceptsImage
+              ? {
+                  frame_images: [
+                    { type: 'image_url', image_url: { url: image }, frame_type: 'first_frame' },
+                    // A face put into Leo's clip: the same frame ends the clip too, so the model can't
+                    // drift to another face over the seconds (Veo kept it only at the start, Dec 2026)
+                    ...(plan.faceSwap && model.lastFrame ? [{ type: 'image_url', image_url: { url: image }, frame_type: 'last_frame' }] : []),
+                  ],
+                }
+              : {}),
+          };
     let { submit, job, message } = await this.submitJob({ ...base, prompt: adapted.prompt, ...adapted.optional });
     // A 400 is not billed: when the API rejects an optional field, send the job once more without them
     if (submit.status === 400 && Object.keys(adapted.optional).length && /param|generate_audio|provider|negative|unsupported|not supported|unknown|unrecognized|invalid field/i.test(message)) {

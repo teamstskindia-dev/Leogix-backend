@@ -440,6 +440,113 @@ model ImagePromptTypeModel {
   @@map("image_prompt_type_models")
 }
 
+// Every video model Leo knows, once (src/videos/video-models.ts), kept in step on startup by
+// VideoPromptTypeService
+model VideoModelInfo {
+  id                String                 @id
+  name              String
+  provider          String
+  bestFor           String                 @db.Text
+  resolution        String
+  usdPerSecond      Float
+  usdPerSecondAudio Float?
+  durations         Int[]
+  aspectRatios      String[]
+  seconds           Int
+  audio             Boolean
+  acceptsImage      Boolean
+  // Only changes an existing clip (never routed for a new one)
+  editOnly          Boolean                @default(false)
+  // 0-5 per need (realism, motion, cinematic, animation, detail, adherence, audio)
+  ratings           Json                   @default("{}")
+  // Turned on and listed by OpenRouter at the last check; unavailable models are skipped when routing
+  available         Boolean                @default(true)
+  checkedAt         DateTime?
+  dataHash          String
+  promptTypes       VideoPromptTypeModel[]
+  editTypes         VideoEditTypeModel[]
+  createdAt         DateTime               @default(now())
+  updatedAt         DateTime               @updatedAt
+
+  @@map("video_models")
+}
+
+// Kinds of clip (src/videos/prompt-types/video-prompt-type-catalog.ts), matched to the request with pgvector
+model VideoPromptType {
+  id             Int                          @id
+  family         String
+  name           String
+  // realistic | cinematic | animation | stylised
+  style          String
+  description    String                       @db.Text
+  examples       String[]
+  // What matters for this kind of clip: weight per rating
+  needs          Json                         @default("{}")
+  embedding      Unsupported("vector(1536)")?
+  embeddingModel String?
+  textHash       String
+  dataHash       String
+  models         VideoPromptTypeModel[]
+  createdAt      DateTime                     @default(now())
+  updatedAt      DateTime                     @updatedAt
+
+  @@map("video_prompt_types")
+}
+
+model VideoPromptTypeModel {
+  promptTypeId Int
+  promptType   VideoPromptType @relation(fields: [promptTypeId], references: [id], onDelete: Cascade)
+  modelId      String
+  model        VideoModelInfo  @relation(fields: [modelId], references: [id], onDelete: Cascade)
+  rank         Int
+  // The model's score for this kind of clip (0-10)
+  score        Float
+  createdAt    DateTime        @default(now())
+  updatedAt    DateTime        @updatedAt
+
+  @@id([promptTypeId, modelId])
+  @@index([modelId])
+  @@map("video_prompt_type_models")
+}
+
+// Kinds of change to a clip Leo made (src/videos/prompt-types/video-edit-type-catalog.ts), matched
+// to a follow-up with pgvector; the route says how the change is made
+model VideoEditType {
+  id             Int                          @id
+  name           String
+  // model | face | continue | text | mute | trim | crop
+  route          String
+  description    String                       @db.Text
+  examples       String[]
+  // "model" types: what matters for this change, weight per rating
+  needs          Json                         @default("{}")
+  embedding      Unsupported("vector(1536)")?
+  embeddingModel String?
+  textHash       String
+  dataHash       String
+  models         VideoEditTypeModel[]
+  createdAt      DateTime                     @default(now())
+  updatedAt      DateTime                     @updatedAt
+
+  @@map("video_edit_types")
+}
+
+model VideoEditTypeModel {
+  editTypeId Int
+  editType   VideoEditType  @relation(fields: [editTypeId], references: [id], onDelete: Cascade)
+  modelId    String
+  model      VideoModelInfo @relation(fields: [modelId], references: [id], onDelete: Cascade)
+  rank       Int
+  // The edit model's score for this kind of change (0-10)
+  score      Float
+  createdAt  DateTime       @default(now())
+  updatedAt  DateTime       @updatedAt
+
+  @@id([editTypeId, modelId])
+  @@index([modelId])
+  @@map("video_edit_type_models")
+}
+
 // A video being made by the provider (one per reply). The provider's job id is kept, so a clip
 // still being made when the server restarts or crashes is picked up again and delivered (see
 // VideoRecoveryService) instead of being lost. The owning process touches heartbeatAt every minute.

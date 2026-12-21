@@ -5,8 +5,9 @@ import type { TaskType } from '../llm/llm.types.js';
  * for 10-30 seconds looked stuck (Dec 2026). Short, present tense, no trailing dots (the page adds
  * the animation). Says only what is really happening.
  */
-export function progressLabel(p: { sudoku?: boolean; files?: (string | undefined)[]; taskType?: TaskType }): string {
+export function progressLabel(p: { sudoku?: boolean; slides?: boolean; files?: (string | undefined)[]; taskType?: TaskType }): string {
   if (p.sudoku) return 'Solving your Sudoku';
+  if (p.slides) return 'Making your slides';
   const files = (p.files ?? []).filter(Boolean);
   if (files.includes('image')) return files.length > 1 ? 'Looking at your images' : 'Looking at your image';
   if (files.length) return files.length > 1 ? 'Reading your files' : 'Reading your file';

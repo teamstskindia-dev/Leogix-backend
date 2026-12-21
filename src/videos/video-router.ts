@@ -44,6 +44,9 @@ export interface RouteInput {
   exactLength: boolean;
   audio: boolean;
   fromImage: boolean;
+  // The picture is also sent as the last frame (a face put into Leo's clip): a model that can't
+  // take a last frame is only a backup
+  lastFrame?: boolean;
   aspectRatio: VideoAspectRatio;
   requirements: VideoRequirements;
   stats?: VideoModelStats;
@@ -53,6 +56,11 @@ export interface RouteInput {
   exclude?: string[];
   // Most this clip may cost (default: the plan's per-video budget)
   maxCostUsd?: number;
+  // Each model's score (0-10) for the kind of clip this is (video prompt types, pgvector): among the
+  // models that can make the clip, the higher score goes first
+  typeScores?: Record<string, number>;
+  // The kind of clip, for the reason in the logs
+  typeName?: string;
 }
 
 export interface RouteDecision {
@@ -152,8 +160,9 @@ function fit(model: VideoModel, needs: Partial<Record<VideoNeed, number>>): numb
 
 /**
  * Picks the models to try, best first: among the models this plan can afford that meet every need
- * (and whose checked clips have not been failing), the cheapest; equal prices (within 5%) go to the
- * better fit, then the faster model. When none meets every need, the best fit within budget.
+ * (and whose checked clips have not been failing), the one with the highest score for this kind of
+ * clip (video prompt types) when scores are given, else the cheapest; equal prices (within 5%) go to
+ * the better fit, then the faster model. When none meets every need, the best fit within budget.
  * A length the user wrote is matched exactly when a suitable model can.
  */
 export function routeVideo(input: RouteInput): RouteDecision {
@@ -187,11 +196,19 @@ export function routeVideo(input: RouteInput): RouteDecision {
       soundOk: !audio || m.audio,
       // A user's photo usually shows a real person: a model that refuses those is only a backup
       pictureOk: !fromImage || m.realPeopleInPicture !== false,
+      frameOk: !input.lastFrame || !!m.lastFrame,
       failing: failing(m),
     };
   });
-  const suitable = (x: (typeof info)[number]) => x.fit >= 1 - 1e-9 && x.soundOk && x.pictureOk && !x.failing;
+  const suitable = (x: (typeof info)[number]) => x.fit >= 1 - 1e-9 && x.soundOk && x.pictureOk && x.frameOk && !x.failing;
+  // Scores closer than this count as equal (then price and the other rules decide)
+  const SCORE_TIE = 0.25;
+  const scoreOf = (m: VideoModel) => input.typeScores?.[m.id];
   const byPrice = (a: (typeof info)[number], b: (typeof info)[number]) => {
+    // The best model for this kind of clip (pgvector), when both have a score that differs enough
+    const sa = scoreOf(a.m);
+    const sb = scoreOf(b.m);
+    if (sa !== undefined && sb !== undefined && Math.abs(sa - sb) >= SCORE_TIE) return sb - sa;
     if (requirements.style === 'realistic' || requirements.style === 'cinematic') {
       const realismDiff = (b.m.ratings.realism ?? 0) - (a.m.ratings.realism ?? 0);
       if (realismDiff !== 0) return realismDiff;
@@ -204,6 +221,8 @@ export function routeVideo(input: RouteInput): RouteDecision {
   const ordered = [...info].sort((a, b) => {
     // Sound wanted: models that make it always come first (the others are only a backup)
     if (a.soundOk !== b.soundOk) return a.soundOk ? -1 : 1;
+    // A face put into Leo's clip: models that keep it to the last frame come first
+    if (a.frameOk !== b.frameOk) return a.frameOk ? -1 : 1;
     const sa = suitable(a);
     const sb = suitable(b);
     if (sa !== sb) return sa ? -1 : 1;
@@ -219,7 +238,8 @@ export function routeVideo(input: RouteInput): RouteDecision {
     .join(' ');
   const reason = first
     ? `${suitable(first) ? 'cheapest suitable' : 'best available fit'} for ${requirements.style}/${requirements.complexity} (${needText}): ${first.m.name} ~$${first.cost.toFixed(2)}` +
-      (first.failing ? ' (low recent pass rate)' : '')
+      (first.failing ? ' (low recent pass rate)' : '') +
+      (input.typeName ? ` [type: ${input.typeName}${scoreOf(first.m) !== undefined ? `, score ${scoreOf(first.m)}` : ''}]` : '')
     : 'no affordable model';
   return { ranked: ordered.map((x) => x.m), needs, reason };
 }
