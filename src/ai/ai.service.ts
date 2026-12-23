@@ -51,10 +51,10 @@ import {
   type VideoPlan,
   type SubmittedVideoJob,
 } from '../videos/video-generation.service.js';
-import { asksVideoChange, guessVideoSeconds, isVideoRequest, mentionsVideo, previousVideoUse, wantsGif } from '../videos/video-intent.js';
+import { asksVideoChange, guessVideoSeconds, isVideoRequest, mentionsVideo, namesVideo, previousVideoUse, wantsGif } from '../videos/video-intent.js';
 import { VideoIntelligenceService, type IntelligentVideo } from '../videos/video-intelligence.service.js';
 import { videoToGif } from '../videos/gif.js';
-import { firstFrame } from '../videos/video-frames.js';
+import { firstFrame, withSoundOf } from '../videos/video-frames.js';
 import { IMAGE_MODELS_BY_STYLE } from '../images/image-models.js';
 import { clipSeconds, maxVideoSeconds, videoCostUsd } from '../videos/video-models.js';
 
@@ -136,6 +136,8 @@ export function withPictureNote(context: string, pictures: { extractedText?: str
 
 // A still picture named outright: "video thumbnail banao", "make a poster for my video"
 const STILL_PICTURE = /\b(?:image|images|photo|photos|picture|pictures|pic|pics|poster|thumbnail|wallpaper|logo|banner|tasveer)\b|तस्वीर|फोटो|इमेज|पोस्टर|थंबनेल/i;
+// A photo or picture named as what the message is about (a logo or a print to add is not one)
+const NAMES_PHOTO = /\b(?:image|images|photo|photos|picture|pictures|pic|pics|tasveer)\b|तस्वीर|फोटो|इमेज/i;
 
 /** Adds what Leo's latest video shows, so "same scene", "part 2" or "more angles" keep its subject. */
 export function withVideoNote(context: string, video?: { extractedText?: string | null }): string {
@@ -238,6 +240,7 @@ export function videoStartLabel(fromImage = false, gif = false): string {
 export function videoProgressLabel(plan: Pick<VideoPlan, 'aspectRatio' | 'seconds' | 'previous' | 'localEdit' | 'faceSwap'>, fromImage = false, gif = false): string {
   if (plan.localEdit) return 'Editing your video…';
   if (plan.faceSwap) return 'Putting the face into your video…';
+  if (plan.previous === 'redo') return 'Making your video again…';
   if (plan.previous) return plan.previous === 'edit' ? 'Editing your video…' : 'Continuing your video…';
   if (gif || fromImage) return videoStartLabel(fromImage, gif);
   const shape = { '16:9': 'wide', '9:16': 'vertical', '1:1': 'square' }[plan.aspectRatio];
@@ -1287,15 +1290,22 @@ export class AiService implements BeforeApplicationShutdown {
     // Leo's clip when it is the newest thing to talk about: no file attached now, no newer picture,
     // no picture named. "isko", "this" and a change then mean that clip, not an older picture
     const time = (f?: { createdAt?: Date | string | null }) => (f?.createdAt ? new Date(f.createdAt).getTime() : 0);
+    const newerPicture = !!recentVideo && pictures.some((p) => time(p) > time(recentVideo));
+    // "the video which u have created usmein …", "is video mein …": that clip is meant even when Leo
+    // made a picture after it, unless a photo is named too (22 Dec 2026: the newer picture was changed)
+    const namesClip = namesVideo(text) && !NAMES_PHOTO.test(text);
+    // "dono ki shirt pe T logo add krdo" right after Leo's clip: a logo, text or print put into the clip
+    // is a change to it, not a new picture (22 Dec 2026: it became a still image twice). "ek logo bana
+    // do" stays a picture
+    const addsToClip = !attached.length && previousVideoUse(text) === 'edit' && !isImageRequest(text) && !NAMES_PHOTO.test(text);
     const clip =
-      recentVideo?.mimeType.startsWith('video/') && !attached.length && !STILL_PICTURE.test(text) && !pictures.some((p) => time(p) > time(recentVideo))
+      recentVideo?.mimeType.startsWith('video/') && !attached.length && (!STILL_PICTURE.test(text) || addsToClip) && (!newerPicture || namesClip)
         ? recentVideo
         : undefined;
     // A photo sent right after Leo's clip may be a face to put into it ("is face ko video wali ladki ki
     // jagah lagao"): the clip goes along, and the video planner decides with the edit types (pgvector).
     // Until Dec 2026 the clip was dropped and the photo became the first frame of an unrelated new clip
-    const clipForPicture =
-      recentVideo?.mimeType.startsWith('video/') && attached.length > 0 && !pictures.some((p) => time(p) > time(recentVideo)) ? recentVideo : undefined;
+    const clipForPicture = recentVideo?.mimeType.startsWith('video/') && attached.length > 0 && (!newerPicture || namesClip) ? recentVideo : undefined;
     const newVideo = (gif: boolean): ImageRequest => ({
       kind: 'video',
       gif,
@@ -1371,6 +1381,9 @@ export class AiService implements BeforeApplicationShutdown {
     if (recentVideo && !attached.length && !STILL_PICTURE.test(text) && (intent === 'edit' || (intent === 'create' && mentionsVideo(text)))) {
       intent = recentVideo.mimeType === 'image/gif' ? 'gif' : 'video';
     }
+    // A logo, text or print put into the clip, or a change to a clip named outright ("the video which
+    // u have created usmein …"), is a change to that clip even when the intent model reads a picture
+    if (clip && ((addsToClip && (intent === 'create' || intent === 'edit')) || (namesClip && intent === 'edit'))) intent = 'video';
     // A photo with "… updated video do" right after Leo's clip is about the clip, not a picture edit
     if (clipForPicture && intent === 'edit' && mentionsVideo(text) && !STILL_PICTURE.test(text)) intent = 'video';
     switch (intent) {
@@ -1806,7 +1819,16 @@ export class AiService implements BeforeApplicationShutdown {
     // "Part 2" starts from the last frame of the clip before. A storyboard / collage / floor plan is
     // read for its scenes, not used as the first frame
     // A face from the photo: replaced in the job by the clip's first frame with that face put in
-    let image = plan.previous === 'continue' ? previous?.lastFrame : plan.usePicture === false ? undefined : picture;
+    // "Wahi shot dobara" (redo): the new clip starts from the clip's first frame (its last one if
+    // the first can't be read), so the people, clothes and place stay
+    let image =
+      plan.previous === 'continue'
+        ? previous?.lastFrame
+        : plan.previous === 'redo'
+        ? (previous?.data && (await firstFrame(previous.data).catch(() => undefined))) || previous?.lastFrame
+        : plan.usePicture === false
+        ? undefined
+        : picture;
     // What the clip shows, kept with it for the next follow-up: an edit's prompt is only the change
     const changed = plan.previous === 'edit' || !!plan.localEdit;
     const shows = changed && previous?.shows ? `${previous.shows.slice(0, 2300)} Changed afterwards: ${plan.prompt}` : plan.prompt;
@@ -1875,6 +1897,8 @@ export class AiService implements BeforeApplicationShutdown {
         if (plan.localEdit && !previous?.data) throw new VideoFailedError('Could not change the video right now. Please try again.', 'the previous clip could not be read');
         // The face from the photo goes into the clip's first frame first; the new clip starts from it
         if (plan.faceSwap && previous?.data && image) image = await this.faceFrame(prepared, plan, previous.data, image);
+        // Another camera angle: that first frame is redrawn from the angle first; the clip starts from it
+        if (plan.angleFrame && image) image = await this.angleFrame(prepared, plan, image);
         const video: Partial<IntelligentVideo> & GeneratedVideo = plan.localEdit
           ? await this.videos.editLocally(plan, previous!.data!)
           : this.videoIntelligence
@@ -1891,6 +1915,19 @@ export class AiService implements BeforeApplicationShutdown {
             onSubmitted,
           })
           : await this.videos.generate(plan, track.userTier, image, undefined, onSubmitted);
+        // The face from the photo put into Leo's clip: the clip keeps its own sound (the video model
+        // makes new sound every time, so the background changed with each face, Dec 2026). Free, made
+        // with ffmpeg; when it can't be done the new clip's own sound stays
+        let keptSound = false;
+        if (plan.faceSwap && plan.audio && previous?.data && previous.hasAudio) {
+          try {
+            video.data = await withSoundOf(video.data, previous.data);
+            video.missingSound = undefined;
+            keptSound = true;
+          } catch (err) {
+            this.logger.warn(`[${track.requestId}] Could not keep the clip's own sound after the face change (${(err as Error).message}); the new sound stays`);
+          }
+        }
         const quality = video.quality;
         const retryCount = video.retryCount ?? 0;
         // Billing rule: a clip counts against the daily limit when it delivers the request. When the
@@ -1924,7 +1961,7 @@ export class AiService implements BeforeApplicationShutdown {
           style: `${plan.aspectRatio} ${video.seconds}s`,
           finalModel: video.model.id,
           reason:
-            `${plan.aspectRatio} ${video.seconds}s${plan.localEdit ? ' changed with ffmpeg' : plan.faceSwap ? ' with the face from the photo' : plan.previous === 'edit' ? ' edited clip' : plan.previous === 'continue' ? ' continued clip' : image ? ' from a picture' : ''}${plan.audio ? (video.missingSound ? ' SOUND MISSING' : ' with sound') : ''} (${plan.method}${plan.routingMode ? `, ${plan.routingMode} routing` : ''}): ${video.model.name}` +
+            `${plan.aspectRatio} ${video.seconds}s${plan.localEdit ? ' changed with ffmpeg' : plan.faceSwap ? ' with the face from the photo' : plan.previous === 'edit' ? ' edited clip' : plan.previous === 'continue' ? ' continued clip' : plan.previous === 'redo' ? (plan.angleFrame ? ' made again from another angle' : ' made again from the first frame') : image ? ' from a picture' : ''}${plan.audio ? (video.missingSound ? ' SOUND MISSING' : keptSound ? ' with the sound of the previous clip' : ' with sound') : ''} (${plan.method}${plan.routingMode ? `, ${plan.routingMode} routing` : ''}): ${video.model.name}` +
             `${plan.routeReason ? ` | ${plan.routeReason}` : ''}${video.failures?.length ? ` | failed first: ${video.failures.join('; ')}` : ''}${retryCount ? ' | retried once after the quality check' : ''}`,
           // Every clip paid for in this request (a retry included)
           costUsd: video.totalCostUsd ?? video.costUsd,
@@ -2006,6 +2043,40 @@ export class AiService implements BeforeApplicationShutdown {
       // The clip's own error path then answers the user (blocked: "can't create that"; else try again)
       if (blocked) throw new VideoBlockedError(undefined, `face frame: ${detail}`);
       throw new VideoFailedError('Could not put the face into the video right now. Please try again.', `face frame: ${detail}`);
+    }
+  }
+
+  /**
+   * "Redo" from another camera angle (front, side, above…): the first frame of Leo's clip redrawn
+   * from that angle by the best picture editor, so the new clip starts from it. When the editor
+   * fails, the clip still starts from the first frame as it is. Logged as a picture of its own.
+   */
+  private async angleFrame(prepared: PreparedVideo, plan: VideoPlan, frame: string): Promise<string> {
+    const { track } = prepared;
+    const startedAt = Date.now();
+    const editor = IMAGE_MODELS_BY_STYLE.edit[0];
+    const imagePlan: ImagePlan = { style: 'edit', aspectRatio: plan.aspectRatio, prompt: plan.angleFrame!.instruction, reply: '', blocked: false, method: 'llm', modelId: editor?.id };
+    const frameTrack: TrackContext = { ...track, requestId: `${track.requestId}:angle-frame` };
+    const usage = { style: 'edit: first frame of a video from another angle', method: 'llm' as const, candidates: editor ? [editor.id] : [], estCostUsd: editor?.estCostUsd ?? 0 };
+    try {
+      const made = await this.images.generate(imagePlan, track.userTier, [frame]);
+      this.tracker.recordImage(frameTrack, {
+        ...usage,
+        finalModel: made.model.id,
+        reason: `first frame of the previous clip redrawn from another angle: ${made.model.name}`,
+        costUsd: made.costUsd,
+        latencyMs: Date.now() - startedAt,
+        status: 'success',
+        fallbackCount: made.fallbackCount,
+      });
+      return `data:${made.mediaType};base64,${made.data.toString('base64')}`;
+    } catch (err) {
+      const blocked = err instanceof ImageBlockedError;
+      const detail = ((err as { detail?: string }).detail || (err as Error).message).slice(0, 300);
+      this.tracker.recordImage(frameTrack, { ...usage, reason: detail, latencyMs: Date.now() - startedAt, status: blocked ? 'rejected' : 'failed', errorKind: blocked ? 'blocked' : 'image_failed', fallbackCount: 0 });
+      if (blocked) throw new VideoBlockedError(undefined, `angle frame: ${detail}`);
+      this.logger.warn(`[${track.requestId}] Could not redraw the first frame from another angle (${detail}); the clip starts from the first frame as it is`);
+      return frame;
     }
   }
 
