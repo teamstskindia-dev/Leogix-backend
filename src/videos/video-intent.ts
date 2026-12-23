@@ -210,6 +210,26 @@ const CONTINUE_VIDEO =
 // The clip already in the chat: "isme", "is video mein", "in this video"
 const THAT_VIDEO = /\b(?:isme|ismein|isko|ise|iska|iski|iske|usme|usmein|usko|is video|this video|the video|same video|it)\b|इसमें|इसको|इसका|इसकी/i;
 
+// Leo's clip named outright: "the video which u have created", "is video mein", "pichli wali video"
+const NAMED_VIDEO =
+  /\b(?:the|this|that|same|last|previous|earlier|is|iss|us|uss|isi|usi|wahi|wohi|pichl[iae]|pehl[iae]|purani|purana)\s+(?:wal[iae]\s+)?(?:video|clip|vdo)\b|\b(?:video|clip)\s+(?:which|that|jo|me|mein|mai|mei|main)\b|(?:इस|उस|पिछली|पिछले)\s+वीडियो|वीडियो\s+में/i;
+
+/** The message names a video already in the chat ("the video which u have created", "is video mein"), not a new one. */
+export const namesVideo = (text: string): boolean => NAMED_VIDEO.test(text);
+
+// What an edit model can't do to Leo's clip: another framing or camera angle, or someone saying
+// new words ("face dikhao", "close-up karo", "thoda door se", "angle badlo", "character bole '…'")
+const RESHOOT =
+  /\b(?:close[\s-]?ups?|zoom(?:\s?(?:in|out))?|angles?|closer|farther|further away|wide shot|face (?:dikha\w*|dekha\w*|show\w*|visible)|show (?:his|her|their|the) face|chehr[ae] (?:dikha\w*|dekha\w*)|(?:door|dur|paas|pas) se|dialogues?|dialog|bol(?:e|o|ta|ti|na|ega|egi|enge)|says?|speaks?)\b|चेहरा|क्लोज़|बोले|बोलो/i;
+
+/** The change needs the shot made again ("redo"), not an edit: a close-up, zoom, angle or new spoken words. */
+export function asksReshoot(text: string): boolean {
+  const t = text.trim();
+  if (!t || /\?\s*$/.test(t) || !RESHOOT.test(t)) return false;
+  // "ek ladki ka close-up video banao" is a new video
+  return !(isVideoRequest(t) && !THAT_VIDEO.test(t));
+}
+
 /**
  * What a message right after Leo's video does with that clip, from the words alone (the planner
  * decides when it is available): continue it, change it, or neither (a new video).

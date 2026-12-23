@@ -9,9 +9,11 @@ import {
   clipSeconds,
   closestVideoAspect,
   editVideoModel,
+  editVideoModels,
   findVideoModel,
   maxVideoSeconds,
   VIDEO_ASPECT_RATIOS,
+  VIDEO_EDIT_BACKUP_MODEL,
   VIDEO_MODELS,
   videoCostUsd,
   type VideoAspectRatio,
@@ -19,7 +21,7 @@ import {
 } from './video-models.js';
 import { inUserLanguage } from '../images/image-intent.js';
 import { mediaPlannerModel } from '../images/image-generation.service.js';
-import { guessVideoAspect, guessVideoSeconds, lacksVideoSubject, previousVideoUse, replyWithoutLength, secondsFromContext, soundInText, spokenLanguage } from './video-intent.js';
+import { asksReshoot, guessVideoAspect, guessVideoSeconds, lacksVideoSubject, previousVideoUse, replyWithoutLength, secondsFromContext, soundInText, spokenLanguage } from './video-intent.js';
 import { applyLocalEdit, canDrawText, canWriteText, clipInfo, removeAudio, type LocalVideoEdit } from './video-frames.js';
 import { ffmpegPath } from './gif.js';
 import { parseRequirements, requirementsFromText, routeVideo, type RouteDecision, type VideoRequirements } from './video-router.js';
@@ -70,8 +72,10 @@ export interface VideoPlan {
   // Why no planner answered (the plan then comes from word rules), for the analytics
   plannerError?: string;
   // What is done with Leo's previous clip: changed ("make the shirt red"; `prompt` is only the
-  // change) or continued ("part 2"; the new clip starts from its last frame). Absent: a new video
-  previous?: 'edit' | 'continue';
+  // change), continued ("part 2"; the new clip starts from its last frame) or made again ("redo":
+  // a close-up, zoom, another angle or new spoken words, which an edit can't make; the new clip
+  // starts from its first frame, with Veo). Absent: a new video
+  previous?: 'edit' | 'continue' | 'redo';
   // The clip to change, as a link the provider can download (edit only)
   sourceUrl?: string;
   // The kind of clip this is (video prompt types, pgvector: the closest type) and each available
@@ -86,6 +90,9 @@ export interface VideoPlan {
   // The face or person from the user's photo put into Leo's clip: an image model puts it into the
   // clip's first frame (`instruction`), then a new clip of the same scene starts from that frame
   faceSwap?: { instruction: string };
+  // "redo" from another camera angle: an image model first redraws the clip's first frame from that
+  // angle (`instruction`), then the new clip starts from that picture
+  angleFrame?: { instruction: string };
 }
 
 /** Leo's latest clip in the chat, ready to be changed or continued. */
@@ -250,6 +257,20 @@ export function lostVideoReply(pendingText: string): string {
   );
 }
 
+/**
+ * The planner asks about a change to Leo's clip ("slider remove krdo"), but its question can't be
+ * shown (another language than the user's): this question instead. Until 22 Dec 2026 the reply
+ * became "Here's your video!" with no video.
+ */
+export function askChangeReply(userText: string): string {
+  return pickLanguage(
+    userText,
+    "What should I change in the video? Tell me a little more (what to add, remove or change) and I'll make it.",
+    'Video mein kya badalna hai? Thoda detail mein batao (kya add karna, hatana ya badalna hai), main bana dunga.',
+    'वीडियो में क्या बदलना है? थोड़ा विस्तार से बताइए (क्या जोड़ना, हटाना या बदलना है), मैं बना दूँगा।',
+  );
+}
+
 /** "video banao" with nothing to go on: ask what the clip should show. */
 export function askSubjectReply(userText: string, gif = false): string {
   return gif
@@ -314,7 +335,7 @@ const PLANNER_GUIDE = `You plan a short video clip for an AI video generator. Re
 - Acting: people, animals and characters move and react naturally while they do what the user described: posture, gestures, facial expression, where they look; when they talk, faces and hands are alive, not stiff figures. No plot, no surprise, no new character and no line of dialogue the user did not ask for.
 - requirements: what the finished clip must get right, used to choose the model and to check the clip afterwards. subject: the main subject in a few words; action: what it does; camera: the camera move; setting: where; style: "realistic", "cinematic" (ads, product, travel, drone, film look), "animation" (anime, cartoon, 3D animation) or "stylised" (painting, sketch, pixel art); must_show: up to 5 short, visible things the user explicitly asked for that someone could check in the frames ("a red umbrella", "the girl waves"), never moods or sounds; avoid: the things the user said NOT to show, in a few words each; complexity: "simple" for an everyday clip, "detailed" for an ad, invitation, product or travel shot or a request with many details; priorities: up to 3 of realism, motion, cinematic, animation, detail, adherence, audio, most important first.
 - use_picture: only matters when a picture is attached: true when the clip should start from that picture (bring it to life, a drone shot of that building); false when the picture is a storyboard, collage, comic strip, floor plan, sketch or reference sheet and the user wants a video of what it describes. Otherwise true.
-- reply: one short friendly sentence to the user, in the same language and script they wrote in (Hinglish stays Hinglish in Latin letters; a Hinglish request never gets an English reply), naming only the subject, never the length (the app adds it when needed), e.g. "Here's your video of the kitten playing!" or "Ye raha aapka Diwali video!". The clip doesn't exist yet: never claim text on screen, a song or music, several angles or scenes, a famous style or anything else you can't be sure it will show. No questions.
+- reply: one short friendly sentence to the user, in the same language and script they wrote in (Hinglish stays Hinglish in Latin letters; a Hinglish request never gets an English reply), naming only the subject, never the length (the app adds it when needed), e.g. "Here's your video of the kitten playing!" or "Ye raha aapka Diwali video!". The clip doesn't exist yet: never claim text on screen, a song or music, several angles or scenes, a famous style or anything else you can't be sure it will show. No questions. The reply and the note never name an AI model or provider (Veo, Grok, Wan, Gemini, Omni…) or say which one makes the clip.
 - note: usually "". When the user asks for something a single clip can't do, one or two short sentences in their language saying what you did instead: several scenes, cuts, transitions or editing (one continuous shot with a moving camera instead); a specific real song, singer or film music (real songs can't be used; generic music or sound instead, or none); part two or a change of an earlier clip when no "Previous video" section is given below (a new clip of the same scene instead); more actions or elements than fit in a few seconds (the main one is shown); exact text or a logo on screen (it may not come out accurate); the attached picture being drawn, sketched or built up piece by piece (the clip starts from the finished picture, so it brings that picture to life with motion instead). Never mention the length; the app handles that.
 - "reply" and "note" are shown to the user word for word: talk to them, never about "the user", the request or the prompt.
 - ask: true when neither the message nor the conversation says what the video should show (e.g. just "video banao", "make a video", or asking general video capability). Then "prompt" is "" and "reply" asks, in the user's language, what the video should show, with one or two short example ideas.
@@ -361,18 +382,32 @@ const CONTEXT_NOTE = (context: string) =>
  * Leo's latest clip can be changed or continued: until Dec 2026 every follow-up made a new clip from
  * the words alone, so "make the shirt red" came back with another person in another place.
  */
-const PREVIOUS_VIDEO_NOTE = (uses: ('edit' | 'continue')[], local?: { kind: LocalEditRoute; clip: PreviousVideo }) =>
+type PreviousUse = NonNullable<VideoPlan['previous']>;
+const PREVIOUS_VIDEO_NOTE = (uses: PreviousUse[], local?: { kind: LocalEditRoute; clip: PreviousVideo }, shows?: string) =>
   '\n\nPrevious video: Leo\'s latest video in this chat can be used. Add "previous" to the JSON: ' +
   [...uses.map((u) => `"${u}"`), ...(local ? ['"local"'] : []), '"new"'].join(' or ') +
   '.' +
   (local ? LOCAL_NOTE(local.kind, local.clip) : '') +
   (uses.includes('edit')
-    ? '\n- "edit": the user wants that same clip with something changed, added or removed (a colour, clothes, an object, the background, weather, light, style, camera movement, the language or sound). The clip itself goes to the model, so "prompt" is ONLY the change, as a short instruction of 10 to 40 words, ending with "Keep everything else exactly the same.": "Change the man\'s shirt to red. Keep everything else exactly the same." Do not describe the scene again and say nothing about the sound unless the sound is what changes; words to be spoken go in double quotes. "must_show" lists only the change. The style and camera chosen in the panel count only if the message asks for them.'
+    ? `\n- "edit": the user wants that same clip with something changed, added or removed (a colour, clothes, an object, the background, weather, light, style, ${uses.includes('redo') ? 'music or sound' : 'camera movement, the language or sound'}). A logo, text, a name or a print added on clothes or on anything in the clip ("dono ki shirt pe T logo lagao") is "edit" too, never "new". The clip itself goes to the model, so "prompt" is ONLY the change, as a short instruction of 10 to 40 words, ending with "Keep everything else exactly the same.": "Change the man's shirt to red. Keep everything else exactly the same." Do not describe the scene again and say nothing about the sound unless the sound is what changes; words to be spoken go in double quotes. "must_show" lists only the change. The style and camera chosen in the panel count only if the message asks for them.`
     : '\n- A change to that clip (a colour, an object, the background) is "new": describe the same scene again with that change.') +
   (uses.includes('continue')
     ? '\n- "continue": the user wants what happens next ("part 2", "aage badhao", "make it longer"). The new clip starts from the last frame of that one: "prompt" names the same subject and place in a few words and says what happens from that frame on, following what the user asks; when they don\'t say, the same action simply goes on.'
     : '') +
+  (uses.includes('redo') ? REDO_NOTE(shows) : '') +
   '\n- "new": a different video, another take or version, or the same scene in another length or shape.';
+
+/**
+ * "Wahi shot dobara": what an edit model can't do. Grok kept the framing of the biscuit clip when
+ * asked to show the face, and wrote "have this biscuit" as a subtitle instead of saying it (Dec 2026).
+ */
+const REDO_NOTE = (shows?: string) =>
+  `\n- "redo": the same shot made again with what an edit can't do: the camera closer or farther, a close-up, zoom in or out, the face shown, another camera angle (from the front, the side, above, below), or someone saying new words ("character bole '…'", a dialogue, the lines in another language). An edit keeps the framing and can't make anyone speak (it only writes a subtitle), so these are always "redo", never "edit".` +
+  ' The new clip starts from the first frame of that clip' +
+  (shows ? `, which shows: "${shows.replace(/\s+/g, ' ').slice(0, 1200)}"` : '') +
+  '. "prompt" describes that scene again (the same people, clothes, place, light and style) with the change: the camera ("the camera slowly moves in to a close-up of the man\'s face") or the spoken words in double quotes, saying who speaks. When a person is in the clip, end "prompt" with: "' +
+  SAME_FACE +
+  '" Add "frame_edit" only when the camera must look from another side or height (front, back, side, above, below): one English instruction for an image editor that gets that first frame and redraws it from that angle, keeping everything else, e.g. "Show this same scene from the front at eye level: the same man with the same face, hair and clothes, in the same shop and light." For a close-up, a zoom, closer or farther, or new words, no "frame_edit".';
 
 /**
  * A change ffmpeg makes on the clip itself (video edit types "text", "mute", "trim", "crop"): offered
@@ -399,6 +434,17 @@ const LOCAL_NOTE = (kind: LocalEditRoute, clip: PreviousVideo) =>
  * Keeps the new face in view and unchanged: the video model only gets it in the first (and last) frame
  * and drifted to another face in between (Dec 2026 test). Said in the prompt of every face clip.
  */
+export const SAME_FACE = 'Same person, same face, hair and clothes as in the first frame; the face stays clearly visible in the frame.';
+
+// A person (or a character that has a face) in the clip: the "redo" prompt then keeps the face
+const HAS_PERSON =
+  /\b(?:man|men|woman|women|boy|boys|girl|girls|person|people|child|children|kid|kids|baby|guy|lady|he|she|his|her|him|they|character|characters|actor|father|mother|grandfather|grandmother|aadmi|ladka|ladki|aurat|bacha|bachcha|bachche|bache)\b/i;
+
+/** The "redo" prompt with SAME_FACE at the end when a person is in it and the planner left it out. */
+export function withSameFace(prompt: string): string {
+  return HAS_PERSON.test(prompt) && !prompt.includes(SAME_FACE) ? `${prompt.trim()} ${SAME_FACE}` : prompt;
+}
+
 export const FACE_HOLD =
   "The main person's face stays clearly visible and turned towards the camera, with little head turning, and stays exactly the same face from the first to the last second.";
 
@@ -599,7 +645,7 @@ export class VideoGenerationService {
     // A photo sent right after Leo's clip may be a face to put into it (video edit type "face")
     const faceSource = fromImage && !gif && previousVideo?.data ? previousVideo : undefined;
     const editModel = previous && editVideoModel(tier, previous.seconds);
-    const uses: ('edit' | 'continue')[] = [...(editModel ? (['edit'] as const) : []), ...(previous?.lastFrame ? (['continue'] as const) : [])];
+    const uses: PreviousUse[] = [...(editModel ? (['edit'] as const) : []), ...(previous?.lastFrame ? (['continue'] as const) : []), ...(previous?.data ? (['redo'] as const) : [])];
     // Said in this message, else earlier in the chat ("10 second ka video" … "isme fireworks bhi daalo")
     const said = guessVideoSeconds(text) ?? secondsFromContext(context);
     const seconds = Math.min(said ?? (gif ? GIF_SECONDS : 5), gif ? MAX_GIF_SECONDS : Infinity, maxVideoSeconds(tier));
@@ -657,6 +703,8 @@ export class VideoGenerationService {
           // Not possible as asked (Hindi words, not shorter, the same shape): the edit model makes it
           use = uses.includes('edit') ? 'edit' : byRules ? previousVideoUse(text) : undefined;
         }
+        // Without a planner: a close-up, zoom, angle or new spoken words can't be an edit
+        if (byRules && (use === 'edit' || use === undefined) && uses.includes('redo') && asksReshoot(text)) use = 'redo';
       }
       const used = !plan.blocked && !plan.ask && previous ? uses.find((u) => u === use) : undefined;
       if (!previous || !used) return this.applyRouting(plan, tier, fromImage);
@@ -666,6 +714,7 @@ export class VideoGenerationService {
         if (byRules) same.prompt = `The scene goes on from this frame. ${text.trim()}. ${previous.shows ?? ''}`.trim().slice(0, 1200);
         return this.applyRouting(same, tier, true);
       }
+      if (used === 'redo') return this.redoPlan(same, previous, tier, byRules ? text : undefined, extra.frame, written, editTag);
       if (byRules) same.prompt = `${text.trim().replace(/[.\s]+$/, '')}. Keep everything else exactly the same.`;
       return {
         ...same,
@@ -716,7 +765,7 @@ export class VideoGenerationService {
               (audio ? SPEECH_NOTE(spokenLanguage(text)) : '') +
               (typed.promptType ? TYPE_NOTE(typed.promptType) : '') +
               (context ? CONTEXT_NOTE(context) : '') +
-              (uses.length || localOffer ? PREVIOUS_VIDEO_NOTE(uses, localOffer ? { kind: localOffer, clip: previous! } : undefined) : '') +
+              (uses.length || localOffer ? PREVIOUS_VIDEO_NOTE(uses, localOffer ? { kind: localOffer, clip: previous! } : undefined, previous?.shows) : '') +
               (editTag ? EDIT_TYPE_NOTE(editMatch!.type) : ''),
           },
           {
@@ -765,7 +814,10 @@ export class VideoGenerationService {
       const ask = json.ask === true && !fromImage && typeof json.reply === 'string' && !!json.reply.trim();
       // Shown to the user as is: the same language and no-meta checks as the reply
       const note = typeof json.note === 'string' ? inUserLanguage(text, json.note.trim().slice(0, 400), '') : '';
-      const plannerReply = inUserLanguage(text, typeof json.reply === 'string' ? json.reply.trim().slice(0, 300) : '', fallback.reply);
+      // A question stays a question: never "Here's your video!" when no clip is made
+      const askFallback = previous ? askChangeReply(text) : askSubjectReply(text, gif);
+      const plannerReply = inUserLanguage(text, typeof json.reply === 'string' ? json.reply.trim().slice(0, 300) : '', ask ? askFallback : fallback.reply);
+      if (ask) this.logger.log(`[${requestId}] Video planner asked instead of making a clip: ${String(json.reply).slice(0, 200)}`);
       // A clip's reply never states a length: it may come out shorter, and the length note says so
       const reply = ask || json.blocked === true ? plannerReply : replyWithoutLength(plannerReply, fallback.reply);
       const plan: VideoPlan = {
@@ -836,6 +888,41 @@ export class VideoGenerationService {
     return { ...routed, routeReason: `${routed.routeReason ?? 'new clip'} | face from the photo put into the previous clip's first frame${tag}` };
   }
 
+  /**
+   * "Wahi shot dobara": a new clip of the same scene that starts from the first frame of Leo's clip
+   * (AiService reads it; only that frame, never the last one too, which kept the face clip still),
+   * so the people, clothes and place stay. Veo first: it lip-syncs new words best. Another angle
+   * first redraws that frame (`angleFrame`). `rulesText`: no planner, the message's own words.
+   */
+  private redoPlan(plan: VideoPlan, clip: PreviousVideo, tier: UserTier, rulesText: string | undefined, frame: unknown, written: number | undefined, tag: string): VideoPlan {
+    const instruction = !rulesText && typeof frame === 'string' && frame.trim() ? frame.trim().slice(0, 1000) : undefined;
+    // Without a planner the words are only the change: the scene is what the clip showed
+    const prompt = rulesText ? `${(clip.shows ?? '').slice(0, 2000)} Now: ${rulesText.trim().replace(/[.\s]+$/, '')}.`.trim() : plan.prompt;
+    const routed = this.applyRouting(
+      {
+        ...plan,
+        previous: 'redo',
+        usePicture: true,
+        aspectRatio: clip.aspectRatio,
+        // The clip's own length, unless this message gives one
+        seconds: written ? plan.seconds : Math.min(clip.seconds, maxVideoSeconds(tier)),
+        askedSeconds: undefined,
+        prompt: withSameFace(prompt).slice(0, 3000),
+        ...(instruction ? { angleFrame: { instruction } } : {}),
+      },
+      tier,
+      true,
+    );
+    const veo = VIDEO_MODELS.veoLite;
+    const veoFits = (veo.aspectRatios as string[]).includes(routed.aspectRatio) && affordableVideoModels(tier, routed.seconds, true, routed.audio).some((m) => m.id === veo.id);
+    const reason = `the previous clip's first frame${instruction ? ' redrawn from another angle' : ''}, made again${veoFits ? ' with Veo' : ''}${tag}`;
+    return {
+      ...routed,
+      ...(veoFits ? { modelId: veo.id, ...(routed.route ? { route: [veo.id, ...routed.route.filter((id) => id !== veo.id)] } : {}) } : {}),
+      routeReason: `${routed.routeReason ?? 'new clip'} | ${reason}`,
+    };
+  }
+
   /** A change ffmpeg makes on Leo's clip: nothing is generated, so no model and no cost. */
   private localPlan(plan: VideoPlan, edit: LocalVideoEdit, clip: PreviousVideo, tag: string): VideoPlan {
     return {
@@ -862,12 +949,10 @@ export class VideoGenerationService {
   modelsToTry(plan: VideoPlan, tier: UserTier, fromImage = false): VideoModel[] {
     // Made with ffmpeg on the clip itself: no video model
     if (plan.localEdit) return [];
-    // A change to an existing clip: only the edit model takes a video. No backup: another model
-    // would make a new clip out of "make the shirt red"
-    if (plan.previous === 'edit') {
-      const model = editVideoModel(tier, plan.seconds);
-      return model ? [model] : [];
-    }
+    // A change to an existing clip: only edit models take a video. Gemini Omni, then Grok as the
+    // backup when VIDEO_EDIT_GROK_BACKUP=true; never a normal model, which would make a new clip
+    // out of "make the shirt red"
+    if (plan.previous === 'edit') return editVideoModels(tier, plan.seconds);
     // The router's order (smart mode): its first choice, then the next best as the backup
     if (plan.route?.length) {
       const allowed = affordableVideoModels(tier, plan.seconds, fromImage, plan.audio, plan.askedSeconds !== undefined);
@@ -1057,8 +1142,14 @@ export class VideoGenerationService {
     const base =
       plan.previous === 'edit'
         ? // OpenRouter "Editing and Extending Videos": task "edit" with the clip as the one video_url
-          // reference. Gemini Omni needs the duration; the shape is the clip's own, so it is not sent
-          { model: model.id, task: 'edit', duration: seconds, resolution: model.resolution, input_references: [{ type: 'video_url', video_url: { url: plan.sourceUrl } }] }
+          // reference. Gemini Omni needs the duration; the shape is the clip's own, so it is not sent.
+          // Grok (the backup) takes neither duration nor resolution: it keeps the clip's own
+          {
+            model: model.id,
+            task: 'edit',
+            ...(model.id === VIDEO_EDIT_BACKUP_MODEL.id ? {} : { duration: seconds, resolution: model.resolution }),
+            input_references: [{ type: 'video_url', video_url: { url: plan.sourceUrl } }],
+          }
         : {
             model: model.id,
             duration: seconds,

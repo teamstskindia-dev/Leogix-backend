@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { inUserLanguage, isImageRequest, looksLikeImagePrompt, refusesMedia } from '../images/image-intent.js';
+import { inUserLanguage, isImageRequest, looksLikeImagePrompt, refusesMedia, withoutModelNames } from '../images/image-intent.js';
 import { SYSTEM_PROMPT } from './models.js';
 import { asksVideoChange, wantsSound } from '../videos/video-intent.js';
 import { VideoGenerationService } from '../videos/video-generation.service.js';
@@ -58,6 +58,23 @@ describe('sound and language', () => {
 
   it('existing picture requests still work', () => {
     expect(isImageRequest('logo bana do Bharat Times ka')).toBe(true);
+  });
+
+  it('a reply or note never names the AI model; the useful part stays', () => {
+    // The note a tester saw (22 Dec 2026): the whole sentence goes, nothing is left to show
+    expect(inUserLanguage('isko 480p mein banao', 'Video 480p ke bajaye Veo model se banega, jo lip-sync ke liye behtar hai.', '')).toBe('');
+    expect(inUserLanguage('face bhi dikhao', 'Grok se edit ho gaya!', 'Ye raha aapka video!')).toBe('Ye raha aapka video!');
+    expect(withoutModelNames('Ye raha aapka video! Wan 3.0 cartoon ke liye best hai.')).toBe('Ye raha aapka video!');
+    expect(withoutModelNames("Here's your clip. Made with Gemini Omni and Nano Banana.")).toBe("Here's your clip.");
+    expect(withoutModelNames('This AI model handles motion well.')).toBe('');
+    // The important note stays
+    const brand = 'Brand ka naam screen par exact likha aana mushkil hai, thoda alag dikh sakta hai.';
+    expect(inUserLanguage('Amul ka ad video banao', brand, '')).toBe(brand);
+    // A name the user wrote is what they asked about, not the tool that made it
+    expect(inUserLanguage('Gemini rashi ke log kaise hote hai video banao', 'Ye raha Gemini rashi ka video!', 'x')).toBe('Ye raha Gemini rashi ka video!');
+    expect(withoutModelNames('Ye raha fashion model ka video!', 'fashion model ki ramp walk video')).toBe('Ye raha fashion model ka video!');
+    // A word that only contains a name stays
+    expect(withoutModelNames('A swan wanders by the lake.')).toBe('A swan wanders by the lake.');
   });
 });
 
