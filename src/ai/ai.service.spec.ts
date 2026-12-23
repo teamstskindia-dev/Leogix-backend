@@ -1228,17 +1228,36 @@ describe('AiService image creation', () => {
         expect(videos.plan.mock.calls[0][7]).toEqual(STORED);
       });
 
-      it('the clip’s first frame gets the face (Nano Banana), and the new clip starts from that frame', async () => {
+      // Each frame given to the picture editor comes back as its own picture
+      const editedFrames = (images: { generate: ReturnType<typeof vi.fn> }, fails?: 'last') =>
+        images.generate.mockImplementation(async (_plan: unknown, _tier: unknown, refs: string[]) => {
+          const which = refs[0] === STORED.lastFrame ? 'last' : 'first';
+          if (which === fails) throw new Error('image model down');
+          return { data: Buffer.from(which), mediaType: 'image/png', model: { id: 'google/gemini-nano-banana-2.1', name: 'Nano Banana 2.1' }, costUsd: 0.039, latencyMs: 9000, fallbackCount: 0 };
+        });
+      const png = (text: string) => `data:image/png;base64,${Buffer.from(text).toString('base64')}`;
+      const imageRow = (tracker: { recordImage: ReturnType<typeof vi.fn> }, suffix: RegExp) => tracker.recordImage.mock.calls.find((c: any[]) => suffix.test(c[0].requestId));
+
+      it('the face goes into the clip’s first and last frames at once (Nano Banana); the new clip starts from the first and ends on the last', async () => {
         const { service, images, videos, tracker, attachments, ask } = withPhoto('is face ko video wale aadmi ki jagah laga do');
         videos.plan.mockResolvedValue(planned({ prompt: 'A man in a blue shirt walks', faceSwap: { instruction: INSTRUCTION }, usePicture: true }));
+        editedFrames(images);
         const events = await collect(service.streamVideo((await ask()) as any));
         expect(firstFrame).toHaveBeenCalledWith(STORED.data);
-        expect(images.generate.mock.calls[0][0]).toMatchObject({ style: 'edit', prompt: INSTRUCTION, modelId: IMAGE_MODELS_BY_STYLE.edit[0].id, aspectRatio: '16:9' });
-        expect(images.generate.mock.calls[0][2]).toEqual(['data:image/jpeg;base64,FIRST', 'data:image/jpeg;base64,FACE']);
-        expect(videos.generate.mock.calls[0][2]).toBe(`data:image/png;base64,${Buffer.from('x').toString('base64')}`);
-        expect(tracker.recordImage.mock.calls[0][0].requestId).toMatch(/:face-frame$/);
-        expect(tracker.recordImage.mock.calls[0][1]).toMatchObject({ status: 'success', costUsd: 0.039 });
-        expect(tracker.recordVideo.mock.calls[0][1].reason).toContain('with the face from the photo');
+        expect(images.generate).toHaveBeenCalledTimes(2);
+        for (const call of images.generate.mock.calls) expect(call[0]).toMatchObject({ style: 'edit', prompt: INSTRUCTION, modelId: IMAGE_MODELS_BY_STYLE.edit[0].id, aspectRatio: '16:9' });
+        expect(images.generate.mock.calls.map((c: any[]) => c[2])).toEqual(
+          expect.arrayContaining([
+            ['data:image/jpeg;base64,FIRST', 'data:image/jpeg;base64,FACE'],
+            [STORED.lastFrame, 'data:image/jpeg;base64,FACE'],
+          ]),
+        );
+        // Starts from the first frame with the face, ends on the last one with the face
+        expect(videos.generate.mock.calls[0][2]).toBe(png('first'));
+        expect(videos.generate.mock.calls[0][0].faceSwap).toEqual({ instruction: INSTRUCTION, lastFrame: png('last') });
+        expect(imageRow(tracker, /:face-frame$/)![1]).toMatchObject({ status: 'success', costUsd: 0.039, reason: expect.stringContaining('first frame') });
+        expect(imageRow(tracker, /:face-frame-last$/)![1]).toMatchObject({ status: 'success', costUsd: 0.039, reason: expect.stringContaining('last frame') });
+        expect(tracker.recordVideo.mock.calls[0][1].reason).toContain('with the face from the photo in the first and last frames');
         expect(events.some((e: any) => e.label === 'Putting the face into your video…')).toBe(true);
         // A new clip of the scene, not a change of the old one: saved with its own description
         expect(attachments.createGenerated.mock.calls[0][4]).toBe('A man in a blue shirt walks');
@@ -1251,7 +1270,7 @@ describe('AiService image creation', () => {
         await collect(service.streamVideo((await ask()) as any));
         expect(withSoundOf).toHaveBeenCalledWith(Buffer.from('v'), STORED.data);
         expect(attachments.createGenerated.mock.calls[0][1]).toEqual(Buffer.from('v+old sound'));
-        expect(tracker.recordVideo.mock.calls[0][1].reason).toContain('with the face from the photo with the sound of the previous clip');
+        expect(tracker.recordVideo.mock.calls[0][1].reason).toContain('with the face from the photo in the first and last frames with the sound of the previous clip');
       });
 
       it('the old sound is not used for a silent clip, after a silent clip, or when ffmpeg fails (the new sound stays)', async () => {
@@ -1269,6 +1288,27 @@ describe('AiService image creation', () => {
         const failed = await run({ fails: true });
         expect(failed).toMatchObject({ saved: Buffer.from('v'), called: 1 });
         expect(failed.reason).not.toContain('sound of the previous clip');
+      });
+
+      it('the last frame can’t get the face: the clip is still made, from the first frame only (never the same frame twice)', async () => {
+        const { service, images, videos, tracker, ask } = withPhoto('is face ko video wale aadmi ki jagah laga do');
+        videos.plan.mockResolvedValue(planned({ prompt: 'A man in a blue shirt walks', faceSwap: { instruction: INSTRUCTION }, usePicture: true }));
+        editedFrames(images, 'last');
+        await collect(service.streamVideo((await ask()) as any));
+        expect(videos.generate.mock.calls[0][2]).toBe(png('first'));
+        expect(videos.generate.mock.calls[0][0].faceSwap).toEqual({ instruction: INSTRUCTION });
+        expect(imageRow(tracker, /:face-frame-last$/)![1]).toMatchObject({ status: 'failed', errorKind: 'image_failed' });
+        expect(tracker.recordVideo.mock.calls[0][1]).toMatchObject({ status: 'success', reason: expect.stringContaining('with the face from the photo in the first frame only') });
+      });
+
+      it('a clip whose last frame could not be read: one picture only, the clip starts from the first frame', async () => {
+        const { service, images, videos, attachments, ask } = withPhoto('is face ko video wale aadmi ki jagah laga do');
+        attachments.previousVideo.mockResolvedValue({ ...STORED, lastFrame: undefined });
+        videos.plan.mockResolvedValue(planned({ prompt: 'A man in a blue shirt walks', faceSwap: { instruction: INSTRUCTION }, usePicture: true }));
+        editedFrames(images);
+        await collect(service.streamVideo((await ask()) as any));
+        expect(images.generate).toHaveBeenCalledTimes(1);
+        expect(videos.generate.mock.calls[0][0].faceSwap).toEqual({ instruction: INSTRUCTION });
       });
 
       it('the face can’t be put in: no clip is made, the allowance is given back and the user is told', async () => {

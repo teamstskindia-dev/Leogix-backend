@@ -1895,8 +1895,13 @@ export class AiService implements BeforeApplicationShutdown {
       try {
         // Words on the clip, no sound, shorter, another shape: made on the file itself, no model
         if (plan.localEdit && !previous?.data) throw new VideoFailedError('Could not change the video right now. Please try again.', 'the previous clip could not be read');
-        // The face from the photo goes into the clip's first frame first; the new clip starts from it
-        if (plan.faceSwap && previous?.data && image) image = await this.faceFrame(prepared, plan, previous.data, image);
+        // The face from the photo goes into the clip's first and last frames first (both at once);
+        // the new clip starts from the first and ends on the last
+        if (plan.faceSwap && previous?.data && image) {
+          const frames = await this.faceFrames(prepared, plan, previous, image);
+          image = frames.first;
+          plan.faceSwap = { instruction: plan.faceSwap.instruction, ...(frames.last ? { lastFrame: frames.last } : {}) };
+        }
         // Another camera angle: that first frame is redrawn from the angle first; the clip starts from it
         if (plan.angleFrame && image) image = await this.angleFrame(prepared, plan, image);
         const video: Partial<IntelligentVideo> & GeneratedVideo = plan.localEdit
@@ -1961,7 +1966,7 @@ export class AiService implements BeforeApplicationShutdown {
           style: `${plan.aspectRatio} ${video.seconds}s`,
           finalModel: video.model.id,
           reason:
-            `${plan.aspectRatio} ${video.seconds}s${plan.localEdit ? ' changed with ffmpeg' : plan.faceSwap ? ' with the face from the photo' : plan.previous === 'edit' ? ' edited clip' : plan.previous === 'continue' ? ' continued clip' : plan.previous === 'redo' ? (plan.angleFrame ? ' made again from another angle' : ' made again from the first frame') : image ? ' from a picture' : ''}${plan.audio ? (video.missingSound ? ' SOUND MISSING' : keptSound ? ' with the sound of the previous clip' : ' with sound') : ''} (${plan.method}${plan.routingMode ? `, ${plan.routingMode} routing` : ''}): ${video.model.name}` +
+            `${plan.aspectRatio} ${video.seconds}s${plan.localEdit ? ' changed with ffmpeg' : plan.faceSwap ? ` with the face from the photo in the ${plan.faceSwap.lastFrame ? 'first and last frames' : 'first frame only'}` : plan.previous === 'edit' ? ' edited clip' : plan.previous === 'continue' ? ' continued clip' : plan.previous === 'redo' ? (plan.angleFrame ? ' made again from another angle' : ' made again from the first frame') : image ? ' from a picture' : ''}${plan.audio ? (video.missingSound ? ' SOUND MISSING' : keptSound ? ' with the sound of the previous clip' : ' with sound') : ''} (${plan.method}${plan.routingMode ? `, ${plan.routingMode} routing` : ''}): ${video.model.name}` +
             `${plan.routeReason ? ` | ${plan.routeReason}` : ''}${video.failures?.length ? ` | failed first: ${video.failures.join('; ')}` : ''}${retryCount ? ' | retried once after the quality check' : ''}`,
           // Every clip paid for in this request (a retry included)
           costUsd: video.totalCostUsd ?? video.costUsd,
@@ -2012,24 +2017,44 @@ export class AiService implements BeforeApplicationShutdown {
   }
 
   /**
-   * The first frame of Leo's clip with the face (or person) from the user's photo put in, by the best
-   * picture editor (Nano Banana; its backup when it fails): the clip that follows starts from this
-   * frame, so it opens on the scene with the new face, not on the photo. Logged as a picture of its own.
+   * The first and last frames of Leo's clip with the face (or person) from the user's photo put in,
+   * made at the same time: the clip that follows starts from the first and ends on the last, so it
+   * opens on the scene with the new face (not on the photo), keeps that face and still moves as the
+   * clip did. The same frame at both ends kept the loco pilot on the step for all 4 seconds (Dec
+   * 2026). No clip without the first; without the last (none, or the editor failed) only the first
+   * frame is sent.
    */
-  private async faceFrame(prepared: PreparedVideo, plan: VideoPlan, clip: Buffer, face: string): Promise<string> {
+  private async faceFrames(prepared: PreparedVideo, plan: VideoPlan, clip: PreviousVideo, face: string): Promise<{ first: string; last?: string }> {
+    const [first, last] = await Promise.allSettled([
+      this.faceFrame(prepared, plan, () => firstFrame(clip.data!), face, 'first'),
+      clip.lastFrame ? this.faceFrame(prepared, plan, async () => clip.lastFrame!, face, 'last') : Promise.reject(new Error('the clip has no last frame')),
+    ]);
+    if (first.status === 'rejected') throw first.reason;
+    if (last.status === 'rejected') {
+      const why = ((last.reason as { detail?: string }).detail || (last.reason as Error).message).slice(0, 200);
+      this.logger.warn(`[${prepared.track.requestId}] No face in the clip's last frame (${why}); the new clip starts from the first frame only`);
+    }
+    return { first: first.value, ...(last.status === 'fulfilled' ? { last: last.value } : {}) };
+  }
+
+  /**
+   * One frame of Leo's clip (`which`) with the face (or person) from the user's photo put in, by the
+   * best picture editor (Nano Banana; its backup when it fails). Logged as a picture of its own.
+   */
+  private async faceFrame(prepared: PreparedVideo, plan: VideoPlan, frame: () => Promise<string>, face: string, which: 'first' | 'last'): Promise<string> {
     const { track } = prepared;
     const startedAt = Date.now();
     const editor = IMAGE_MODELS_BY_STYLE.edit[0];
     const imagePlan: ImagePlan = { style: 'edit', aspectRatio: plan.aspectRatio, prompt: plan.faceSwap!.instruction, reply: '', blocked: false, method: 'llm', modelId: editor?.id };
     // Its own row in the usage log, next to the clip's
-    const frameTrack: TrackContext = { ...track, requestId: `${track.requestId}:face-frame` };
-    const usage = { style: 'edit: face into the first frame of a video', method: 'llm' as const, candidates: editor ? [editor.id] : [], estCostUsd: editor?.estCostUsd ?? 0 };
+    const frameTrack: TrackContext = { ...track, requestId: `${track.requestId}:face-frame${which === 'last' ? '-last' : ''}` };
+    const usage = { style: `edit: face into the ${which} frame of a video`, method: 'llm' as const, candidates: editor ? [editor.id] : [], estCostUsd: editor?.estCostUsd ?? 0 };
     try {
-      const made = await this.images.generate(imagePlan, track.userTier, [await firstFrame(clip), face]);
+      const made = await this.images.generate(imagePlan, track.userTier, [await frame(), face]);
       this.tracker.recordImage(frameTrack, {
         ...usage,
         finalModel: made.model.id,
-        reason: `face from the user's photo put into the first frame of the previous clip: ${made.model.name}`,
+        reason: `face from the user's photo put into the ${which} frame of the previous clip: ${made.model.name}`,
         costUsd: made.costUsd,
         latencyMs: Date.now() - startedAt,
         status: 'success',
@@ -2041,8 +2066,9 @@ export class AiService implements BeforeApplicationShutdown {
       const detail = ((err as { detail?: string }).detail || (err as Error).message).slice(0, 300);
       this.tracker.recordImage(frameTrack, { ...usage, reason: detail, latencyMs: Date.now() - startedAt, status: blocked ? 'rejected' : 'failed', errorKind: blocked ? 'blocked' : 'image_failed', fallbackCount: 0 });
       // The clip's own error path then answers the user (blocked: "can't create that"; else try again)
-      if (blocked) throw new VideoBlockedError(undefined, `face frame: ${detail}`);
-      throw new VideoFailedError('Could not put the face into the video right now. Please try again.', `face frame: ${detail}`);
+      const where = which === 'last' ? 'face frame (last)' : 'face frame';
+      if (blocked) throw new VideoBlockedError(undefined, `${where}: ${detail}`);
+      throw new VideoFailedError('Could not put the face into the video right now. Please try again.', `${where}: ${detail}`);
     }
   }
 
