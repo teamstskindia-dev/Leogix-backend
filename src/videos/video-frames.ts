@@ -88,6 +88,25 @@ export async function removeAudio(video: Buffer, timeoutMs = 30_000): Promise<Bu
 }
 
 /**
+ * `video`'s picture with the sound track of `from` (a face put into Leo's clip keeps the clip's own
+ * sound: the video model makes new sound every time). Always `video`'s length: the sound is cut when
+ * `from` is longer, silence follows when it is shorter. The picture is copied, not encoded again.
+ */
+export async function withSoundOf(video: Buffer, from: Buffer, timeoutMs = 30_000): Promise<Buffer> {
+  return await withClip(video, async (binary, input, dir) => {
+    const source = join(dir, 'sound.mp4');
+    const output = join(dir, 'out.mp4');
+    await writeFile(source, from);
+    await run(
+      binary,
+      ['-hide_banner', '-loglevel', 'error', '-y', '-i', input, '-i', source, '-filter_complex', '[1:a:0]apad[a]', '-map', '0:v:0', '-map', '[a]', '-c:v', 'copy', '-c:a', 'aac', '-b:a', '192k', '-shortest', output],
+      timeoutMs,
+    );
+    return await readFile(output);
+  });
+}
+
+/**
  * `count` frames spread evenly over the clip, as small JPEG data URLs for a vision model: the
  * longest side 512 px keeps the check cheap while subjects, text and faces stay readable.
  */

@@ -4,12 +4,14 @@ import { AiService, conversationContext, followUpSubject, isLeoPicture, newestPi
 // GIFs are made from the clip with ffmpeg; the tests decide what the conversion returns
 const gifMock = vi.hoisted(() => ({ videoToGif: vi.fn(async () => Buffer.from('GIF89a')) }));
 vi.mock('../videos/gif.js', () => gifMock);
-// The first frame of Leo's clip (ffmpeg on the real file): a fixed picture in these tests
+// The first frame of Leo's clip (ffmpeg on the real file): a fixed picture in these tests; the
+// clip's own sound put on a new clip: a marked file
 vi.mock('../videos/video-frames.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../videos/video-frames.js')>()),
   firstFrame: vi.fn(async () => 'data:image/jpeg;base64,FIRST'),
+  withSoundOf: vi.fn(async (video: Buffer) => Buffer.concat([video, Buffer.from('+old sound')])),
 }));
-import { firstFrame } from '../videos/video-frames.js';
+import { firstFrame, withSoundOf } from '../videos/video-frames.js';
 import { IMAGE_MODELS_BY_STYLE } from '../images/image-models.js';
 import { CORE_SYSTEM_PROMPT, GREETING_SYSTEM_PROMPT, SYSTEM_PROMPT } from './models.js';
 import { RoutingError } from '../llm/layers/cost-optimizer.service.js';
@@ -1096,6 +1098,28 @@ describe('AiService image creation', () => {
       expect(videos.generate.mock.calls[0][2]).toBe('data:image/jpeg;base64,LAST');
     });
 
+    it('a logo, text or print put into the clip is a video change, even when the intent model reads a picture; "ek logo bana do" stays a picture', async () => {
+      const { service, images } = withClip();
+      images.intent.mockResolvedValue('create');
+      const logo = await service.prepare(bannerChat('ab dono ki shirt mein top right corner mein T company logo ki tarah add krdo'), OWNER as any);
+      expect((logo as any).video).toMatchObject({ previousVideo: PREVIOUS });
+      const newLogo = await service.prepare(bannerChat('ek logo bana do mere cafe ke liye'), OWNER as any);
+      expect('video' in newLogo).toBe(false);
+    });
+
+    it('"the video which u have created usmein …" means the clip even after a newer picture; a named photo still wins', async () => {
+      const { service, attachments, images } = withClip();
+      attachments.imageDataUrls.mockResolvedValue(['data:image/png;base64,PIC']);
+      // Leo made a picture after the clip
+      attachments.latestGeneratedImages.mockResolvedValue([{ id: 'p', kind: 'image', userId: OWNER.id, createdAt: new Date('2026-12-16T11:00:00Z') }]);
+      images.intent.mockResolvedValue('edit');
+      const named = await service.prepare(bannerChat('the video which u have created usmein dono character ke shirts mein t logo add krdo'), OWNER as any);
+      expect((named as any).video).toMatchObject({ previousVideo: PREVIOUS, image: undefined });
+      images.intent.mockResolvedValue('animate');
+      const photo = await service.prepare(bannerChat('is photo ko video mein badlo'), OWNER as any);
+      expect((photo as any).video).toMatchObject({ previousVideo: undefined, image: 'data:image/png;base64,PIC' });
+    });
+
     it('"isko" in video mode means the clip, not an older picture; a newer picture or a GIF wins', async () => {
       const { service, attachments } = withClip();
       const ask = (mode: string) => service.prepare({ ...bannerChat('isko red karo'), mode } as any, OWNER as any);
@@ -1123,6 +1147,60 @@ describe('AiService image creation', () => {
       const events = await collect(service.streamVideo(prepared as any));
       expect(events.find((e: any) => e.type === 'chunk')).toMatchObject({ content: expect.stringContaining('awaaz nahi aa paayi') });
       expect(quota.releaseMedia).toHaveBeenCalled();
+    });
+
+    describe('"redo" (a close-up, another angle, new words): the shot made again from the clip\'s first frame', () => {
+      const STORED = { ...PREVIOUS, data: Buffer.from('clip') };
+      const PROMPT = 'A man in a blue shirt walks; the camera moves in to a close-up of his face.';
+      const redo = async (over: object = {}) => {
+        const made = withClip();
+        made.attachments.previousVideo.mockResolvedValue(STORED);
+        made.videos.plan.mockResolvedValue(planned({ previous: 'redo', usePicture: true, prompt: PROMPT, ...over }));
+        vi.mocked(firstFrame).mockClear();
+        vi.mocked(withSoundOf).mockClear();
+        const prepared = await made.service.prepare(bannerChat('shirt red kar do'), OWNER as any);
+        return { ...made, prepared };
+      };
+
+      it('the new clip starts from the first frame only, keeps its own new sound, and is saved with its own description', async () => {
+        const { service, videos, images, tracker, attachments, prepared } = await redo();
+        const events = await collect(service.streamVideo(prepared as any));
+        expect(firstFrame).toHaveBeenCalledWith(STORED.data);
+        expect(videos.generate.mock.calls[0][2]).toBe('data:image/jpeg;base64,FIRST');
+        expect(images.generate).not.toHaveBeenCalled();
+        expect(withSoundOf).not.toHaveBeenCalled();
+        expect(events.some((e: any) => e.label === 'Making your video again…')).toBe(true);
+        expect(tracker.recordVideo.mock.calls[0][1].reason).toContain('made again from the first frame');
+        expect(attachments.createGenerated.mock.calls[0][4]).toBe(PROMPT);
+      });
+
+      it('the first frame can\'t be read: the clip starts from its last frame instead', async () => {
+        const { service, videos, prepared } = await redo();
+        vi.mocked(firstFrame).mockRejectedValueOnce(new Error('ffmpeg failed'));
+        await collect(service.streamVideo(prepared as any));
+        expect(videos.generate.mock.calls[0][2]).toBe(STORED.lastFrame);
+      });
+
+      it('another angle: the first frame is redrawn from it first (Nano Banana), and the clip starts from that picture', async () => {
+        const { service, videos, images, tracker, prepared } = await redo({ angleFrame: { instruction: 'Show this same scene from the front.' } });
+        await collect(service.streamVideo(prepared as any));
+        expect(images.generate.mock.calls[0][0]).toMatchObject({ style: 'edit', prompt: 'Show this same scene from the front.', modelId: IMAGE_MODELS_BY_STYLE.edit[0].id, aspectRatio: '16:9' });
+        expect(images.generate.mock.calls[0][2]).toEqual(['data:image/jpeg;base64,FIRST']);
+        expect(videos.generate.mock.calls[0][2]).toBe(`data:image/png;base64,${Buffer.from('x').toString('base64')}`);
+        expect(tracker.recordImage.mock.calls[0][0].requestId).toMatch(/:angle-frame$/);
+        expect(tracker.recordImage.mock.calls[0][1]).toMatchObject({ status: 'success' });
+        expect(tracker.recordVideo.mock.calls[0][1].reason).toContain('made again from another angle');
+      });
+
+      it('the picture editor fails: the clip is still made, from the first frame as it is', async () => {
+        const { service, videos, images, tracker, attachments, prepared } = await redo({ angleFrame: { instruction: 'Show this same scene from the front.' } });
+        images.generate.mockRejectedValue(new Error('image model down'));
+        await collect(service.streamVideo(prepared as any));
+        expect(tracker.recordImage.mock.calls[0][1]).toMatchObject({ status: 'failed', errorKind: 'image_failed' });
+        expect(videos.generate.mock.calls[0][2]).toBe('data:image/jpeg;base64,FIRST');
+        expect(attachments.createGenerated).toHaveBeenCalled();
+        expect(tracker.recordVideo.mock.calls[0][1].status).toBe('success');
+      });
     });
 
     describe('a photo sent right after the clip: the face from it put into the clip', () => {
@@ -1164,6 +1242,33 @@ describe('AiService image creation', () => {
         expect(events.some((e: any) => e.label === 'Putting the face into your video…')).toBe(true);
         // A new clip of the scene, not a change of the old one: saved with its own description
         expect(attachments.createGenerated.mock.calls[0][4]).toBe('A man in a blue shirt walks');
+      });
+
+      it('the new clip keeps the old clip’s sound (ffmpeg), so the background does not change with the face', async () => {
+        const { service, videos, tracker, attachments, ask } = withPhoto('is face ko video wale aadmi ki jagah laga do');
+        videos.plan.mockResolvedValue(planned({ prompt: 'A man in a blue shirt walks', faceSwap: { instruction: INSTRUCTION }, usePicture: true }));
+        vi.mocked(withSoundOf).mockClear();
+        await collect(service.streamVideo((await ask()) as any));
+        expect(withSoundOf).toHaveBeenCalledWith(Buffer.from('v'), STORED.data);
+        expect(attachments.createGenerated.mock.calls[0][1]).toEqual(Buffer.from('v+old sound'));
+        expect(tracker.recordVideo.mock.calls[0][1].reason).toContain('with the face from the photo with the sound of the previous clip');
+      });
+
+      it('the old sound is not used for a silent clip, after a silent clip, or when ffmpeg fails (the new sound stays)', async () => {
+        const run = async (over: { audio?: boolean; hasAudio?: boolean; fails?: boolean }) => {
+          const made = withPhoto('is face ko video wale aadmi ki jagah laga do');
+          made.attachments.previousVideo.mockResolvedValue({ ...STORED, hasAudio: over.hasAudio ?? true });
+          made.videos.plan.mockResolvedValue(planned({ faceSwap: { instruction: INSTRUCTION }, usePicture: true, audio: over.audio ?? true }));
+          vi.mocked(withSoundOf).mockClear();
+          if (over.fails) vi.mocked(withSoundOf).mockRejectedValueOnce(new Error('ffmpeg failed'));
+          await collect(made.service.streamVideo((await made.ask()) as any));
+          return { saved: made.attachments.createGenerated.mock.calls[0][1], reason: made.tracker.recordVideo.mock.calls[0][1].reason as string, called: vi.mocked(withSoundOf).mock.calls.length };
+        };
+        expect(await run({ audio: false })).toMatchObject({ saved: Buffer.from('v'), called: 0 });
+        expect(await run({ hasAudio: false })).toMatchObject({ saved: Buffer.from('v'), called: 0 });
+        const failed = await run({ fails: true });
+        expect(failed).toMatchObject({ saved: Buffer.from('v'), called: 1 });
+        expect(failed.reason).not.toContain('sound of the previous clip');
       });
 
       it('the face can’t be put in: no clip is made, the allowance is given back and the user is told', async () => {

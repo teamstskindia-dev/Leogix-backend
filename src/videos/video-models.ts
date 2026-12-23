@@ -184,6 +184,34 @@ export const VIDEO_EDIT_MODEL: VideoModel & { lowRes: Pick<VideoModel, 'resoluti
   ratings: { realism: 4, motion: 4, cinematic: 4, animation: 4, detail: 4, adherence: 4, audio: 4 },
 };
 
+/**
+ * Backup for VIDEO_EDIT_MODEL, tried only when it fails and VIDEO_EDIT_GROK_BACKUP=true (Gemini Omni
+ * failed every edit with "Storage is off for this project" from 21 Dec 2026). Same OpenRouter
+ * request, task "edit" with the clip as the video_url. xAI docs (Dec 2026): the clip may be up to
+ * 8.7 seconds; the result has the clip's own length, shape and resolution (at most 720p), so
+ * duration, aspect_ratio and resolution are not sent. Price: OpenRouter /videos/models, 7 cents per
+ * second at 720p. No generate_audio either: a silent clip gets its sound track removed afterwards.
+ */
+export const VIDEO_EDIT_BACKUP_MODEL: VideoModel = {
+  id: 'x-ai/grok-imagine-video',
+  name: 'Grok Imagine Video',
+  bestFor: 'changing an existing clip when Gemini Omni fails',
+  resolution: '720p',
+  usdPerSecond: 0.07,
+  durations: range(1, 8),
+  aspectRatios: ['16:9', '9:16', '1:1'],
+  seconds: 60,
+  audio: true,
+  audioParam: false,
+  acceptsImage: true,
+  ratings: { realism: 3, motion: 3, cinematic: 3, animation: 3, detail: 3, adherence: 3, audio: 3 },
+};
+// Longest clip the backup can change (xAI: "Source length up to 8.7 seconds")
+const EDIT_BACKUP_MAX_SECONDS = 8.7;
+
+/** VIDEO_EDIT_GROK_BACKUP=true: Grok changes the clip when Gemini Omni fails. false or unset: Gemini Omni only. */
+export const editBackupEnabled = (env: Record<string, string | undefined> = process.env) => /^(true|1|yes|on)$/i.test((env.VIDEO_EDIT_GROK_BACKUP ?? '').trim());
+
 /** One model's settings from VIDEO_MODEL_OVERRIDES; `enabled: false` takes it out of use. */
 export type VideoModelOverride = Partial<Pick<VideoModel, 'usdPerSecond' | 'usdPerSecondAudio' | 'seconds' | 'audio' | 'bestFor'>> & {
   ratings?: Partial<VideoRatings>;
@@ -282,7 +310,7 @@ export function closestDuration(model: VideoModel, wanted: number, max: number, 
  * How long this model makes the clip for this plan: a length the user wrote rounds up on a tie.
  * An edit keeps the length of the clip it changes, whatever the plan's limit for new clips.
  */
-export const clipSeconds = (model: VideoModel, plan: { seconds: number; askedSeconds?: number; previous?: 'edit' | 'continue' }, tier: UserTier) =>
+export const clipSeconds = (model: VideoModel, plan: { seconds: number; askedSeconds?: number; previous?: 'edit' | 'continue' | 'redo' }, tier: UserTier) =>
   plan.previous === 'edit'
     ? closestDuration(model, plan.seconds, Infinity)
     : closestDuration(model, plan.seconds, maxVideoSeconds(tier), plan.askedSeconds !== undefined);
@@ -318,6 +346,19 @@ export function editVideoModel(tier: UserTier, seconds: number): VideoModel | un
   const { lowRes, ...model } = VIDEO_EDIT_MODEL;
   const length = closestDuration(model, seconds, Infinity);
   return [model, { ...model, ...lowRes, usdPerSecondAudio: undefined }].find((m) => videoCostUsd(m, length) <= budget + 1e-9);
+}
+
+/**
+ * The models to try for a change to a clip of `seconds`, in order: Gemini Omni (editVideoModel),
+ * then Grok when VIDEO_EDIT_GROK_BACKUP=true, the clip is short enough for it and the plan's
+ * budget covers it. Empty when editing is turned off.
+ */
+export function editVideoModels(tier: UserTier, seconds: number, env: Record<string, string | undefined> = process.env): VideoModel[] {
+  const first = editVideoModel(tier, seconds);
+  if (!first) return [];
+  const backup = VIDEO_EDIT_BACKUP_MODEL;
+  const fits = editBackupEnabled(env) && seconds <= EDIT_BACKUP_MAX_SECONDS && videoCostUsd(backup, closestDuration(backup, seconds, Infinity)) <= videoBudgetUsd(tier) + 1e-9;
+  return fits ? [first, backup] : [first];
 }
 
 export const findVideoModel = (id: string) => VIDEO_MODEL_LIST.find((m) => m.id === id);

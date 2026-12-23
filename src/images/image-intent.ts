@@ -89,12 +89,31 @@ export function stripPlannerMeta(text: string): string {
     .trim();
 }
 
+// The AI models and providers behind a picture or a clip, and "model" itself: never named to the user
+// ("Video 480p ke bajaye Veo model se banega", 22 Dec 2026)
+const MODEL_NAME =
+  /\b(?:veo|grok|happy\s?wan|wan|omni|gemini|seedance|seedream|kling|hailuo|minimax|sora|luma|pika|nano\s?banana|gpt(?:[-\s]?image)?|dall[-\s]?e|imagen|flux|midjourney|stable\s+diffusion|ideogram|recraft|qwen|openrouter|openai|anthropic|claude|x-?ai|models?)\b/gi;
+
 /**
- * A planner's line for the user (reply or note), without sentences about the request or the prompt;
- * if what's left answers a Hindi / Hinglish request in English, the fallback (in the user's language).
+ * The line without its sentences that name an AI model or provider. A name the user wrote stays
+ * ("Gemini rashi ka video", "fashion model ka video"): it is what they asked about, not Leo's tools.
+ */
+export function withoutModelNames(text: string, userText = ''): string {
+  const theirs = (name: string) => new RegExp(String.raw`\b${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\b`, 'i').test(userText);
+  return text
+    .split(/(?<=[.!?।])\s+/)
+    .filter((sentence) => ![...sentence.matchAll(MODEL_NAME)].some((m) => !theirs(m[0])))
+    .join(' ')
+    .trim();
+}
+
+/**
+ * A planner's line for the user (reply or note), without sentences about the request or the prompt
+ * or naming a model; if what's left answers a Hindi / Hinglish request in English, the fallback (in
+ * the user's language).
  */
 export function inUserLanguage(userText: string, reply: string, fallback: string): string {
-  const clean = stripPlannerMeta(reply);
+  const clean = withoutModelNames(stripPlannerMeta(reply), userText);
   if (!clean) return fallback;
   if (isHindiOrHinglish(userText)) return isHindiOrHinglish(clean) ? clean : fallback;
   // An English request gets no Hindi / Hinglish reply ("Ye raha aapka jungle video" for an English
