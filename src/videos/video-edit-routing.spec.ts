@@ -201,7 +201,7 @@ describe('a face from the user’s photo put into Leo’s clip', () => {
     // Routed like a clip from a picture of a real person: Seedance refuses those, so it is only a backup
     expect(plan.modelId).toBe(VIDEO_MODELS.veoLite.id);
     expect(plan.route!.indexOf(VIDEO_MODELS.seedanceMini.id)).toBeGreaterThan(plan.route!.indexOf(VIDEO_MODELS.veoLite.id));
-    expect(plan.routeReason).toContain("face from the photo put into the previous clip's first frame [edit type: Face or person from a photo 0.57]");
+    expect(plan.routeReason).toContain("face from the photo put into the previous clip's first and last frames [edit type: Face or person from a photo 0.57]");
   });
 
   it('the planner says it is a new video of the person: the photo starts the clip, as before', async () => {
@@ -233,8 +233,9 @@ describe('a face from the user’s photo put into Leo’s clip', () => {
   });
 });
 
-describe('the face stays to the last second: the face frame also ends the clip', () => {
+describe('the face stays to the last second: the clip\'s own last frame with the face ends the clip', () => {
   const FRAME = 'data:image/png;base64,FRAME';
+  const LAST = 'data:image/png;base64,LAST';
   const facePlan = (over: Partial<VideoPlan> = {}): VideoPlan => ({
     aspectRatio: '16:9', seconds: 8, audio: true, prompt: 'A vendor shouts on an Indian road.', reply: 'ok', blocked: false, method: 'llm',
     faceSwap: { instruction: FACE_FRAME_INSTRUCTION }, usePicture: true, ...over,
@@ -256,17 +257,22 @@ describe('the face stays to the last second: the face frame also ends the clip',
     return bodies[0];
   };
 
-  it('Veo gets the face frame as the first AND the last frame', async () => {
-    const body = await sent(facePlan({ modelId: VIDEO_MODELS.veoLite.id, route: [VIDEO_MODELS.veoLite.id] }), FRAME);
+  it('Veo gets the first frame with the face to start and the clip\'s last frame with the face to end: two different frames', async () => {
+    const body = await sent(facePlan({ faceSwap: { instruction: FACE_FRAME_INSTRUCTION, lastFrame: LAST }, modelId: VIDEO_MODELS.veoLite.id, route: [VIDEO_MODELS.veoLite.id] }), FRAME);
     expect(body.model).toBe(VIDEO_MODELS.veoLite.id);
     expect(body.frame_images).toEqual([
       { type: 'image_url', image_url: { url: FRAME }, frame_type: 'first_frame' },
-      { type: 'image_url', image_url: { url: FRAME }, frame_type: 'last_frame' },
+      { type: 'image_url', image_url: { url: LAST }, frame_type: 'last_frame' },
     ]);
   });
 
+  it('no last frame with the face (it could not be made): only the first frame, never the same frame twice, which kept the clip still', async () => {
+    const body = await sent(facePlan({ modelId: VIDEO_MODELS.veoLite.id, route: [VIDEO_MODELS.veoLite.id] }), FRAME);
+    expect(body.frame_images).toEqual([{ type: 'image_url', image_url: { url: FRAME }, frame_type: 'first_frame' }]);
+  });
+
   it('a model without a last frame (Grok Lite), or a clip that is not a face change: only the first frame, as before', async () => {
-    const grok = await sent(facePlan({ modelId: VIDEO_MODELS.grokLite.id, route: [VIDEO_MODELS.grokLite.id] }), FRAME);
+    const grok = await sent(facePlan({ faceSwap: { instruction: FACE_FRAME_INSTRUCTION, lastFrame: LAST }, modelId: VIDEO_MODELS.grokLite.id, route: [VIDEO_MODELS.grokLite.id] }), FRAME);
     expect(grok.frame_images).toEqual([{ type: 'image_url', image_url: { url: FRAME }, frame_type: 'first_frame' }]);
     const animate = await sent(facePlan({ faceSwap: undefined, modelId: VIDEO_MODELS.veoLite.id, route: [VIDEO_MODELS.veoLite.id] }), FRAME);
     expect(animate.frame_images).toEqual([{ type: 'image_url', image_url: { url: FRAME }, frame_type: 'first_frame' }]);

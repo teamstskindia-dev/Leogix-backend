@@ -88,8 +88,10 @@ export interface VideoPlan {
   // model, nothing paid. `prompt` then says what was changed
   localEdit?: LocalVideoEdit;
   // The face or person from the user's photo put into Leo's clip: an image model puts it into the
-  // clip's first frame (`instruction`), then a new clip of the same scene starts from that frame
-  faceSwap?: { instruction: string };
+  // clip's first and last frames (`instruction`), then a new clip of the same scene starts from the
+  // first and ends on the last. `lastFrame`: that last frame (data URL), set by AiService; absent
+  // when it could not be made, then only the first frame is sent
+  faceSwap?: { instruction: string; lastFrame?: string };
   // "redo" from another camera angle: an image model first redraws the clip's first frame from that
   // angle (`instruction`), then the new clip starts from that picture
   angleFrame?: { instruction: string };
@@ -450,7 +452,7 @@ export const FACE_HOLD =
 
 const FACE_NOTE = (clip: PreviousVideo) =>
   `\n\nLeo's latest video in this chat${clip.shows ? ` shows: "${clip.shows.replace(/\s+/g, ' ').slice(0, 1200)}"` : ''}. The user may want the face or the person in the attached picture put into THAT video, in place of someone in it ("is face ko video wali ladki ki jagah lagao", "put my face on the man in the video"). Add "previous" to the JSON: "face" or "new".` +
-  '\n- "face": they want that same video with the face or person from the picture. Then ignore the rule above about starting from the picture: Leo first puts the face into the first frame of that video, and the clip starts from that frame. "prompt" describes the scene of that video again (the same people, place, action, camera and sound), with the changed person looking like the person in the picture; never mention a photo, picture or reference. End "prompt" with one sentence that keeps that person\'s face steady, naming them, e.g. "The vendor\'s face stays clearly visible and turned towards the camera, with little head turning, and stays exactly the same face from the first to the last second." Add "frame_edit": one English instruction for an image editor that gets the first frame of that video and then the user\'s picture, naming which person to change and keeping everything else the same, e.g. "Replace the face of the cheering girl in the first image with the face of the man in the second image: same face shape, eyes, skin tone, hair, beard and glasses. Keep the pose, clothes, crowd, background, lighting and framing of the first image exactly the same." "reply" says the face was put into the video.' +
+  '\n- "face": they want that same video with the face or person from the picture. Then ignore the rule above about starting from the picture: Leo first puts the face into the first and the last frame of that video, and the clip starts from the first and ends on the last, so it moves as that video did. "prompt" describes the scene of that video again (the same people, place, action, camera and sound), with the changed person looking like the person in the picture; never mention a photo, picture or reference. End "prompt" with one sentence that keeps that person\'s face steady, naming them, e.g. "The vendor\'s face stays clearly visible and turned towards the camera, with little head turning, and stays exactly the same face from the first to the last second." Add "frame_edit": one English instruction for an image editor that gets a frame of that video (the first, then the last) and then the user\'s picture, naming which person to change and keeping everything else the same, e.g. "Replace the face of the cheering girl in the first image with the face of the man in the second image: same face shape, eyes, skin tone, hair, beard and glasses. Keep the pose, clothes, crowd, background, lighting and framing of the first image exactly the same." "reply" says the face was put into the video.' +
   '\n- "new": anything else, e.g. a new video of the person in the picture: plan it as usual.';
 
 /** The kind of change pgvector matched: a hint for the planner, never more than the user's words. */
@@ -587,7 +589,7 @@ export class VideoGenerationService {
       exactLength: plan.askedSeconds !== undefined,
       audio: plan.audio,
       fromImage,
-      // A face put into Leo's clip goes as the first and the last frame (see callModel)
+      // A face put into Leo's clip goes in its first and last frames (see callModel)
       lastFrame: !!plan.faceSwap,
       aspectRatio: plan.aspectRatio,
       requirements: plan.requirements ?? requirementsFromText(plan.prompt, plan.audio),
@@ -885,7 +887,7 @@ export class VideoGenerationService {
       tier,
       true,
     );
-    return { ...routed, routeReason: `${routed.routeReason ?? 'new clip'} | face from the photo put into the previous clip's first frame${tag}` };
+    return { ...routed, routeReason: `${routed.routeReason ?? 'new clip'} | face from the photo put into the previous clip's first and last frames${tag}` };
   }
 
   /**
@@ -1159,9 +1161,11 @@ export class VideoGenerationService {
               ? {
                   frame_images: [
                     { type: 'image_url', image_url: { url: image }, frame_type: 'first_frame' },
-                    // A face put into Leo's clip: the same frame ends the clip too, so the model can't
-                    // drift to another face over the seconds (Veo kept it only at the start, Dec 2026)
-                    ...(plan.faceSwap && model.lastFrame ? [{ type: 'image_url', image_url: { url: image }, frame_type: 'last_frame' }] : []),
+                    // A face put into Leo's clip: the clip's own last frame with that face ends it, so
+                    // the face can't drift over the seconds (Veo kept it only at the start) and the
+                    // person still moves as in the clip (the same frame at both ends kept the loco
+                    // pilot standing on the step for all 4 seconds, Dec 2026)
+                    ...(plan.faceSwap?.lastFrame && model.lastFrame ? [{ type: 'image_url', image_url: { url: plan.faceSwap.lastFrame }, frame_type: 'last_frame' }] : []),
                   ],
                 }
               : {}),
