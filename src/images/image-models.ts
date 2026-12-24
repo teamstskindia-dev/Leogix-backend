@@ -29,6 +29,9 @@ export interface ImageModel {
   aspectRatios: string[];
   // Extra request fields (resolution tier, quality)
   params: Record<string, string>;
+  // Bigger sizes, biggest first, for a picture that must be big to look sharp (a group photo, a
+  // crowd, an "HD / 4K" request): the largest one the plan's budget covers is used
+  largerResolutions?: { resolution: string; estCostUsd: number }[];
   // Can return a transparent background (logos, stickers)
   transparent?: boolean;
   // Price and time estimated from OpenRouter's per-token price, not yet measured (7 Dec 2026)
@@ -51,7 +54,11 @@ const MODELS = {
   gptFlare: { id: 'openai/gpt-image-2.5-flare', name: 'GPT Image 2.5 Flare', bestFor: 'fast everyday pictures of good quality, clear text, simple edits', estCostUsd: 0.014, seconds: 17, acceptsImages: true, aspectRatios: [...COMMON, '21:9'], params: { quality: 'medium' }, transparent: true },
   gptImage2: { id: 'openai/gpt-image-2', name: 'GPT Image 2', bestFor: 'high-fidelity pictures and edits with accurate text and fine detail', estCostUsd: 0.053, seconds: 45, acceptsImages: true, aspectRatios: [...COMMON, '21:9'], params: { quality: 'medium' } },
   gptMini: { id: 'openai/gpt-image-1-mini', name: 'GPT Image 1 Mini', bestFor: 'cheap, quick pictures with decent text; square or classic photo shapes only', estCostUsd: 0.009, seconds: 14, acceptsImages: true, aspectRatios: ['1:1', '3:2', '2:3'], params: { quality: 'medium' }, transparent: true, retired: true },
-  nanoBanana: { id: 'google/gemini-nano-banana-2.1', name: 'Nano Banana 2.1', bestFor: 'realistic photos and people; the best at editing a user’s photo while keeping faces and details the same', estCostUsd: 0.037, seconds: 17, acceptsImages: true, aspectRatios: [...COMMON, '21:9'], params: { resolution: '1K' } },
+  nanoBanana: { id: 'google/gemini-nano-banana-2.1', name: 'Nano Banana 2.1', bestFor: 'realistic photos and people; the best at editing a user’s photo while keeping faces and details the same', estCostUsd: 0.037, seconds: 17, acceptsImages: true, aspectRatios: [...COMMON, '21:9'], params: { resolution: '1K' },
+    // OpenRouter lists 1K, 2K and 4K for it (24 Dec 2026). Prices estimated from its $0.00003 per
+    // picture token and Google's tokens per size (2K 1,680, 4K 3,780 vs 1,120 at 1K), scaled to the
+    // $0.0498 one 1K picture really cost
+    largerResolutions: [{ resolution: '4K', estCostUsd: 0.17 }, { resolution: '2K', estCostUsd: 0.075 }] },
   geminiFlashImage: { id: 'google/gemini-3.1-flash-image', name: 'Nano Banana 2', bestFor: 'top-quality photos and edits with strong world knowledge (places, food, products)', estCostUsd: 0.067, seconds: 11, acceptsImages: true, aspectRatios: [...COMMON, '21:9'], params: { resolution: '1K' } },
   geminiLite: { id: 'google/gemini-3.1-flash-lite-image', name: 'Nano Banana 2 Lite', bestFor: 'the fastest pictures (about 4 seconds); quick drafts and simple scenes', estCostUsd: 0.034, seconds: 4, acceptsImages: true, aspectRatios: [...COMMON, '21:9'], params: { resolution: '1K' } },
   grokQuality: { id: 'x-ai/grok-imagine-image-quality', name: 'Grok Imagine Quality', bestFor: 'fast photorealistic pictures (about 7 seconds), dramatic lighting, people and places', estCostUsd: 0.05, seconds: 7, acceptsImages: true, aspectRatios: COMMON, params: { resolution: '1K' }, retired: true },
@@ -125,6 +132,11 @@ export function pickImageModels(style: ImageStyle, tier: UserTier, budgetUsd = i
 }
 
 export const findImageModel = (id: string) => IMAGE_MODELS.find((m) => m.id === id);
+
+/** The biggest size of this model the budget covers, for a picture that must be big; undefined: its usual size. */
+export function largestResolution(model: ImageModel, budgetUsd: number): string | undefined {
+  return model.largerResolutions?.find((r) => r.estCostUsd <= budgetUsd + 1e-9)?.resolution;
+}
 
 /** The supported shape closest to the one asked for (e.g. 16:9 → 3:2 on a model without 16:9). */
 export function closestAspect(model: ImageModel, wanted: string): string {
