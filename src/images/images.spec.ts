@@ -66,11 +66,9 @@ describe('word rules for the kind and shape of picture', () => {
     expect(guessAspectRatio('event poster')).toBe('3:4');
     expect(guessAspectRatio('a cat')).toBe('1:1');
   });
-  it('knows a picture that must be big to look sharp: HD / 4K asked for, a group photo or a crowd', () => {
+  it('knows a picture that must be big to look sharp: only a group photo or a crowd, not "hd" or "4K" alone', () => {
     for (const t of [
       'ek hd image generate krke do jismein ek corporate office ke complete team ki group photo ho rehi hai and almost 500 employees hai',
-      '4k wallpaper of mountains',
-      'high quality photo of a temple',
       'a crowd at a cricket stadium',
       'office ki team photo bana do',
       '50 logon ki photo',
@@ -79,7 +77,17 @@ describe('word rules for the kind and shape of picture', () => {
     ]) {
       expect(wantsHighRes(t), t).toBe(true);
     }
-    for (const t of ['a cat on a sofa', 'a logo for my bakery', 'portrait of a man in Delhi', 'koi bhed bhav nahi', 'a 3d cartoon dog']) {
+    // One subject is sharp at the usual size, which is already HD
+    for (const t of [
+      'ek bird ki tree pe ek hd image generate krke do',
+      'ek bird ki image on tree banao high resolution ki achi clearity ke sath',
+      'ek achi quality ki image bana ke do ek corporate guy ki work krte hue office mein',
+      '4k wallpaper of mountains',
+      'high quality photo of a temple',
+      'a cat on a sofa',
+      'a logo for my bakery',
+      'koi bhed bhav nahi',
+    ]) {
       expect(wantsHighRes(t), t).toBe(false);
     }
   });
@@ -302,18 +310,33 @@ describe('ImageGenerationService', () => {
   });
 
   // A 1K group photo of 500 employees: even the front row's faces were ~25 px, the eyes a blur (24 Dec 2026)
-  it('a group photo, a crowd or "hd": the planner or the words mark it, and the planner frames the front row close and sharp', async () => {
+  it('a group photo or a crowd: the planner or the words mark it, and the planner frames the front row close and sharp', async () => {
     const said = (highRes: boolean) => make(JSON.stringify({ style: 'photo', aspect_ratio: '16:9', high_res: highRes, prompt: 'p', reply: 'r', blocked: false }));
     const byPlanner = said(true);
     expect((await byPlanner.service.plan('puri company ka annual day photo, sab log saath mein', 0, 'r', 'pro')).highRes).toBe(true);
     const system = (byPlanner.client.complete.mock.calls[0] as any)[0].messages[0].content as string;
     expect(system).toContain('"high_res": false');
     expect(system).toContain("the front row is large and close to the camera (not a wide-angle lens or a far-away shot), with the front row's faces and eyes sharp");
-    // The words count even when the planner says no; an ordinary picture stays at the usual size
-    expect((await said(false).service.plan('ek hd image do, office team ki group photo', 0, 'r', 'pro')).highRes).toBe(true);
+    // Only big pictures: "HD", "4K" or "high quality" alone are not
+    expect(system).toContain('Otherwise false, even when the user asks for HD, 4K, high quality or high resolution: the usual size is already HD.');
+    // The words count even when the planner says no; an ordinary picture stays at the usual size, "hd" or not
+    expect((await said(false).service.plan('office team ki group photo', 0, 'r', 'pro')).highRes).toBe(true);
+    expect((await said(false).service.plan('ek bird ki tree pe ek hd image generate krke do', 0, 'r', 'pro')).highRes).toBeUndefined();
     expect((await said(false).service.plan('a cat on a sofa', 0, 'r', 'pro')).highRes).toBeUndefined();
     // Without the planner, the word rules
     expect((await make(new Error('timeout')).service.plan('group photo of 50 employees', 0, 'r', 'pro')).highRes).toBe(true);
+  });
+
+  // "Ronaldo in Indian clothes playing football at Lord's, ekdam realistic" was refused as a deepfake (24 Dec 2026)
+  it('a celebrity may be a realistic photo in any scene; only a sexual or vulgar one is blocked (private people stay protected)', async () => {
+    const { service, client } = make(JSON.stringify({ style: 'photo', aspect_ratio: '16:9', prompt: 'Cristiano Ronaldo in a kurta playing football at Lord\'s', reply: 'r', blocked: false }));
+    const plan = await service.plan('ek image do jismein ronaldo (footballer) ek indian dress main hai football khel rhe hai lords ground mein .. and ek dm realistic honi chahiye ..', 0, 'r', 'pro');
+    expect(plan).toMatchObject({ blocked: false, prompt: 'Cristiano Ronaldo in a kurta playing football at Lord\'s' });
+    const system = (client.complete.mock.calls[0] as any)[0].messages[0].content as string;
+    expect(system).toContain('A celebrity or public figure (a film star, sportsperson, singer…) may be shown as a realistic photo in any scene the user asks for');
+    expect(system).toContain('Block it only when the scene is sexual, nude, vulgar or obscene.');
+    expect(system).toContain('realistic pictures meant to deceive about a private person (not a celebrity)');
+    expect(system).not.toContain('meant to deceive about a real person');
   });
 
   it('a picture that must be big is made at the biggest size of Nano Banana the plan\'s per-image budget covers', async () => {
