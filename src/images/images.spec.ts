@@ -1,6 +1,6 @@
 import { blockedImageReply, ImageBlockedError, ImageGenerationService, mediaPlannerModel } from './image-generation.service.js';
-import { asksForCode, guessAspectRatio, guessImageStyle, isImageEditRequest, isImageRequest, wantsIllustration } from './image-intent.js';
-import { affordableImageModels, ALL_IMAGE_MODELS, closestAspect, findImageModel, imageBudgetUsd, IMAGE_MODELS, IMAGE_MODELS_BY_STYLE, IMAGE_STYLES, pickImageModels } from './image-models.js';
+import { asksForCode, guessAspectRatio, guessImageStyle, isImageEditRequest, isImageRequest, wantsHighRes, wantsIllustration } from './image-intent.js';
+import { affordableImageModels, ALL_IMAGE_MODELS, closestAspect, findImageModel, imageBudgetUsd, IMAGE_MODELS, IMAGE_MODELS_BY_STYLE, IMAGE_STYLES, largestResolution, pickImageModels } from './image-models.js';
 import { imageProgressLabel } from '../ai/ai.service.js';
 import { loadRoutingConfig } from '../llm/config/routing.config.js';
 import { loadOpenRouterSettings } from '../llm/openrouter.settings.js';
@@ -65,6 +65,23 @@ describe('word rules for the kind and shape of picture', () => {
     expect(guessAspectRatio('instagram story background')).toBe('9:16');
     expect(guessAspectRatio('event poster')).toBe('3:4');
     expect(guessAspectRatio('a cat')).toBe('1:1');
+  });
+  it('knows a picture that must be big to look sharp: HD / 4K asked for, a group photo or a crowd', () => {
+    for (const t of [
+      'ek hd image generate krke do jismein ek corporate office ke complete team ki group photo ho rehi hai and almost 500 employees hai',
+      '4k wallpaper of mountains',
+      'high quality photo of a temple',
+      'a crowd at a cricket stadium',
+      'office ki team photo bana do',
+      '50 logon ki photo',
+      'shaadi mein bheed wali photo',
+      'भीड़ वाली फोटो बनाओ',
+    ]) {
+      expect(wantsHighRes(t), t).toBe(true);
+    }
+    for (const t of ['a cat on a sofa', 'a logo for my bakery', 'portrait of a man in Delhi', 'koi bhed bhav nahi', 'a 3d cartoon dog']) {
+      expect(wantsHighRes(t), t).toBe(false);
+    }
   });
 });
 
@@ -282,6 +299,46 @@ describe('ImageGenerationService', () => {
     expect(body).toMatchObject({ model: 'bytedance-seed/seedream-5-0-flash', prompt: 'a cat', aspect_ratio: '9:16', resolution: '1K' });
     expect(image).toMatchObject({ mediaType: 'image/jpeg', costUsd: 0.018, fallbackCount: 0 });
     expect(image.data.toString()).toBe('img');
+  });
+
+  // A 1K group photo of 500 employees: even the front row's faces were ~25 px, the eyes a blur (24 Dec 2026)
+  it('a group photo, a crowd or "hd": the planner or the words mark it, and the planner frames the front row close and sharp', async () => {
+    const said = (highRes: boolean) => make(JSON.stringify({ style: 'photo', aspect_ratio: '16:9', high_res: highRes, prompt: 'p', reply: 'r', blocked: false }));
+    const byPlanner = said(true);
+    expect((await byPlanner.service.plan('puri company ka annual day photo, sab log saath mein', 0, 'r', 'pro')).highRes).toBe(true);
+    const system = (byPlanner.client.complete.mock.calls[0] as any)[0].messages[0].content as string;
+    expect(system).toContain('"high_res": false');
+    expect(system).toContain("the front row is large and close to the camera (not a wide-angle lens or a far-away shot), with the front row's faces and eyes sharp");
+    // The words count even when the planner says no; an ordinary picture stays at the usual size
+    expect((await said(false).service.plan('ek hd image do, office team ki group photo', 0, 'r', 'pro')).highRes).toBe(true);
+    expect((await said(false).service.plan('a cat on a sofa', 0, 'r', 'pro')).highRes).toBeUndefined();
+    // Without the planner, the word rules
+    expect((await make(new Error('timeout')).service.plan('group photo of 50 employees', 0, 'r', 'pro')).highRes).toBe(true);
+  });
+
+  it('a picture that must be big is made at the biggest size of Nano Banana the plan\'s per-image budget covers', async () => {
+    const nano = findImageModel('google/gemini-nano-banana-2.1')!;
+    expect([largestResolution(nano, 0.2), largestResolution(nano, 0.1), largestResolution(nano, 0.04)]).toEqual(['4K', '2K', undefined]);
+    const group = { style: 'photo' as const, aspectRatio: '16:9' as const, prompt: 'group photo', reply: '', blocked: false, method: 'llm' as const, modelId: nano.id, rankedModelIds: [nano.id] };
+    const sent = async (plan: typeof group & { highRes?: boolean }, tier: 'pro' | 'free') => {
+      const { service, fetchImpl } = make();
+      fetchImpl.mockResolvedValue(ok());
+      const image = await service.generate(plan, tier);
+      return { resolution: JSON.parse(fetchImpl.mock.calls[0][1].body).resolution, made: image.resolution };
+    };
+    // Pro ($0.10 a picture): 2K; free photos ($0.04): the usual 1K; not a big picture: 1K
+    expect(await sent({ ...group, highRes: true }, 'pro')).toEqual({ resolution: '2K', made: '2K' });
+    expect(await sent({ ...group, highRes: true }, 'free')).toEqual({ resolution: '1K', made: undefined });
+    expect(await sent(group, 'pro')).toEqual({ resolution: '1K', made: undefined });
+    // A bigger budget in .env: 4K
+    vi.stubEnv('IMAGE_MAX_COST_PRO_USD', '0.2');
+    try {
+      expect(await sent({ ...group, highRes: true }, 'pro')).toEqual({ resolution: '4K', made: '4K' });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+    // A model without bigger sizes keeps its own
+    expect(await sent({ ...group, highRes: true, modelId: 'bytedance-seed/seedream-5-0-flash', rankedModelIds: ['bytedance-seed/seedream-5-0-flash'] }, 'pro')).toEqual({ resolution: '1K', made: undefined });
   });
 
   // A follow-up fix to Leo's picture: a prompt repeating every earlier change brought back the same picture

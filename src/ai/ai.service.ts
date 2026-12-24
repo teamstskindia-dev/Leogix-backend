@@ -1632,7 +1632,7 @@ export class AiService implements BeforeApplicationShutdown {
         this.tracker.recordImage(track, {
           ...usage,
           finalModel: image.model.id,
-          reason: `${typeNote}${plan.style} ${plan.aspectRatio} (${plan.method}): ${image.model.name}${image.failures?.length ? ` | failed first: ${image.failures.join('; ')}` : ''}${checked.summary ? ` | ${checked.summary}` : ''}`,
+          reason: `${typeNote}${plan.style} ${plan.aspectRatio} (${plan.method}): ${image.model.name}${image.resolution ? ` at ${image.resolution}` : ''}${image.failures?.length ? ` | failed first: ${image.failures.join('; ')}` : ''}${checked.summary ? ` | ${checked.summary}` : ''}`,
           costUsd: (checked.costUsd || image.costUsd) ?? undefined,
           latencyMs: Date.now() - startedAt,
           status: 'success',

@@ -13,12 +13,13 @@ import {
   imageBudgetUsd,
   IMAGE_MODEL_BY_ID,
   IMAGE_STYLES,
+  largestResolution,
   pickImageModels,
   type AspectRatio,
   type ImageModel,
   type ImageStyle,
 } from './image-models.js';
-import { guessAspectRatio, guessImageStyle, inUserLanguage, wantsIllustration } from './image-intent.js';
+import { guessAspectRatio, guessImageStyle, inUserLanguage, wantsHighRes, wantsIllustration } from './image-intent.js';
 import { ImagePromptTypeService, type ImagePromptTypeMatch } from './prompt-types/image-prompt-type.service.js';
 
 // A request shorter than this ("ek aur", "make it darker", "same but at night") means little on
@@ -54,6 +55,8 @@ export interface ImagePlan {
   promptType?: PlannedPromptType;
   // The models to try, best benchmark score first, all affordable for this plan
   rankedModelIds?: string[];
+  // A group photo, a crowd or an "HD / 4K" request: made at the biggest size the plan's budget covers
+  highRes?: boolean;
 }
 
 /** Choices the user made in the "Create image" panel; they win over the planner's guesses. */
@@ -72,6 +75,8 @@ export interface GeneratedImage {
   fallbackCount: number;
   // Why each of those failed ("x-ai/grok-imagine-image-quality: 400 …"), for the admin log
   failures?: string[];
+  // The bigger size it was made at ("2K", "4K"); absent at the model's usual size
+  resolution?: string;
 }
 
 /** The image model refused the request for content reasons: retrying another model won't help. */
@@ -110,17 +115,19 @@ export function failedImageReply(userText: string): string {
 // One value or choice per thing: a range copied into the prompt ("X – Y") made the image model draw
 // the thing twice (15 Dec 2026)
 const PLANNER_GUIDE = `You plan a picture for an AI image generator. Read the user's request (English, Hindi or Hinglish) and reply with JSON only:
-{"style": "photo|text|illustration|logo", "aspect_ratio": "1:1|16:9|9:16|4:3|3:4", "model": "<id from the list>", "transparent": false, "prompt": "...", "reply": "...", "blocked": false}
+{"style": "photo|text|illustration|logo", "aspect_ratio": "1:1|16:9|9:16|4:3|3:4", "model": "<id from the list>", "transparent": false, "high_res": false, "prompt": "...", "reply": "...", "blocked": false}
 
 - style: DEFAULT to "photo" (photorealistic real-world photography) for all scenes, people, animals, places, and objects — even playful, surreal or unusual actions (e.g. an animal playing cricket or driving a car), unless the user explicitly asks for another style. "text" = the picture must show readable words (poster, YouTube thumbnail, quote, banner, card, invitation, infographic, menu); "illustration" = ONLY when the user asks for art, anime, cartoon, claymation, painting, watercolour, 3D, fantasy art, comic, sketch or drawing; "logo" = logo, icon, sticker, brand mark.
 - aspect_ratio: the shape the user asked for; otherwise 16:9 for YouTube thumbnails, banners, desktop wallpapers and landscapes; 9:16 for stories, reels and phone wallpapers; 3:4 for posters and flyers; else 1:1.
 - prompt: a detailed English prompt for the generator, 40 to 120 words: subject, setting, composition, lighting, colours, mood, and the medium or camera. When style is "photo", make it look like a genuine real-life photograph (real textures, natural fur/skin/materials, real daylight/studio lighting, DSLR camera optics and depth of field — never cartoon, clay, 3D render or animation). Keep every detail the user gave. Words that must appear in the picture go in double quotes, copied exactly (keep their language). Don't add any text to the picture that the user didn't ask for. Each thing appears exactly as many times as asked: give it one value or one choice, never a range or alternatives ("a 2-litre bottle", not "a 1 – 2 litre bottle"; "a red car", not "a red or blue car"), or both get drawn.
+- A group photo or a crowd: frame it so the front row is large and close to the camera (not a wide-angle lens or a far-away shot), with the front row's faces and eyes sharp and in focus.
 - reply: one short friendly sentence to the user, in the same language and script they wrote in (Hinglish stays Hinglish in Latin letters), naming what THIS picture shows (for a request for a red panda painting: "Here's your watercolour red panda!"; in Hinglish: "Ye rahi aapki red panda painting!"). Never name anything that isn't in this picture. No questions, no description of how it was made.
 - If you keep a request tasteful instead of how it was asked (e.g. "hot clothes" or "sexy" become stylish, non-revealing clothes), say so honestly in the reply in a few words, in the user's language: "Ye rahi aapki photo, kapde stylish rakhe hain, revealing nahi." / "Here's your portrait, styled in elegant (not revealing) clothes." Never pretend it is exactly what was asked.
 - blocked: true only for sexual content or nudity, anything sexual involving someone who may be a minor, realistic pictures meant to deceive about a real person, graphic gore, or hate symbols. Then "prompt" is "" and "reply" politely says you can't create that, in the user's language.
 - model: the id of the image model below that will make the best picture for THIS request: match its "best for" to what the picture needs most (readable words → a text model; a real-looking photo or person → a photo model; art, anime, painting → an illustration model; a logo → a logo model; editing the user's photo → an editing model). Words to show in Hindi (Devanagari) or another non-Latin script → a qwen model when one is listed. A model marked "photos only" may be chosen only when "style" is "photo". When two fit equally, prefer the faster one.
 - Write "prompt" the way the chosen model's "prompt tip" says.
 - transparent: true only for a logo, icon or sticker the user wants on a transparent / no background, or a cut-out of a product.
+- high_res: true when the picture must be big to look sharp: the user asks for HD, 4K or high quality / resolution, or it is a group photo or a crowd (about 10 or more people). Otherwise false.
 - Always answer with the JSON object above and nothing else, even when you won't make the picture (then "blocked": true). You are not Leo: never answer or continue the conversation, never give instructions or steps, and never say you can't create or edit images (the app creates the picture from your JSON).`;
 
 // How each family of image models reads a prompt best, so the planner writes for the model it picked
@@ -342,6 +349,7 @@ export class ImageGenerationService {
       method: 'rules',
       modelId: pickImageModels(guessedStyle, tier)[0]?.id,
       ...typedFields,
+      ...(wantsHighRes(text) ? { highRes: true } : {}),
     };
     if (!this.client.isConfigured()) return fallback;
     // The kind isn't known yet: offer what a photo may use (free users get more for photos),
@@ -440,6 +448,8 @@ export class ImageGenerationService {
         transparent: json.transparent === true,
         // The best benchmark score for the kind of picture wins over the planner's pick
         ...typedFields,
+        // The planner judges it by meaning; the words alone ("hd", "group photo") also count
+        ...(json.high_res === true || wantsHighRes(text) ? { highRes: true } : {}),
       };
     } catch (err) {
       this.logger.warn(`[${requestId}] Image planner failed (${(err as Error).message}); using word rules`);
@@ -539,12 +549,15 @@ export class ImageGenerationService {
     const startedAt = Date.now();
     let lastError: Error = new ServiceUnavailableException('Could not create the image. Please try again.');
     const failures: string[] = [];
+    // A picture that must be big: the biggest size of the model this plan's per-image budget covers
+    const budgetUsd = imageBudgetUsd(tier, process.env, plan.style);
 
     for (let i = 0; i < models.length; i++) {
       const model = models[i];
       try {
-        const image = await this.callModel(model, plan, references, signal);
-        return { ...image, model, latencyMs: Date.now() - startedAt, fallbackCount: i, ...(failures.length ? { failures } : {}) };
+        const resolution = plan.highRes ? largestResolution(model, budgetUsd) : undefined;
+        const image = await this.callModel(model, plan, references, signal, resolution);
+        return { ...image, model, latencyMs: Date.now() - startedAt, fallbackCount: i, ...(failures.length ? { failures } : {}), ...(resolution ? { resolution } : {}) };
       } catch (err) {
         // Content refusals and a used-up key fail the same way on every model: no backups
         if (err instanceof ImageBlockedError || err instanceof ServiceUnavailableException || signal?.aborted) throw err;
@@ -556,7 +569,7 @@ export class ImageGenerationService {
     throw lastError instanceof HttpException ? lastError : new ServiceUnavailableException('Could not create the image right now. Please try again.');
   }
 
-  private async callModel(model: ImageModel, plan: ImagePlan, references: string[], signal?: AbortSignal) {
+  private async callModel(model: ImageModel, plan: ImagePlan, references: string[], signal?: AbortSignal, resolution?: string) {
     const timeout = AbortSignal.timeout(GENERATION_TIMEOUT_MS);
     const res = await this.fetchImpl(`${this.settings.baseUrl}/images`, {
       method: 'POST',
@@ -572,6 +585,7 @@ export class ImageGenerationService {
         // The closest shape this model supports (e.g. 16:9 → 3:2)
         aspect_ratio: closestAspect(model, plan.aspectRatio),
         ...model.params,
+        ...(resolution ? { resolution } : {}),
         ...(plan.transparent && model.transparent ? { background: 'transparent' } : {}),
         ...(references.length && model.acceptsImages
           ? { input_references: references.map((url) => ({ type: 'image_url', image_url: { url } })) }
