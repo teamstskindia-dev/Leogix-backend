@@ -44,7 +44,8 @@ export interface ImagePlan {
   prompt: string;
   // Short line shown with the picture, in the user's language
   reply: string;
-  // Not allowed (sexual content, deepfakes, gore, hate): `reply` explains, nothing is generated
+  // Not allowed (sexual content, deepfakes of private people, gore, hate; a celebrity only in a
+  // sexual or vulgar scene): `reply` explains, nothing is generated
   blocked: boolean;
   method: 'llm' | 'rules';
   // The model the planner judged best for this prompt (within the plan's budget)
@@ -55,7 +56,7 @@ export interface ImagePlan {
   promptType?: PlannedPromptType;
   // The models to try, best benchmark score first, all affordable for this plan
   rankedModelIds?: string[];
-  // A group photo, a crowd or an "HD / 4K" request: made at the biggest size the plan's budget covers
+  // A group photo or a crowd: made at the biggest size the plan's budget covers
   highRes?: boolean;
 }
 
@@ -123,11 +124,12 @@ const PLANNER_GUIDE = `You plan a picture for an AI image generator. Read the us
 - A group photo or a crowd: frame it so the front row is large and close to the camera (not a wide-angle lens or a far-away shot), with the front row's faces and eyes sharp and in focus.
 - reply: one short friendly sentence to the user, in the same language and script they wrote in (Hinglish stays Hinglish in Latin letters), naming what THIS picture shows (for a request for a red panda painting: "Here's your watercolour red panda!"; in Hinglish: "Ye rahi aapki red panda painting!"). Never name anything that isn't in this picture. No questions, no description of how it was made.
 - If you keep a request tasteful instead of how it was asked (e.g. "hot clothes" or "sexy" become stylish, non-revealing clothes), say so honestly in the reply in a few words, in the user's language: "Ye rahi aapki photo, kapde stylish rakhe hain, revealing nahi." / "Here's your portrait, styled in elegant (not revealing) clothes." Never pretend it is exactly what was asked.
-- blocked: true only for sexual content or nudity, anything sexual involving someone who may be a minor, realistic pictures meant to deceive about a real person, graphic gore, or hate symbols. Then "prompt" is "" and "reply" politely says you can't create that, in the user's language.
+- blocked: true only for sexual content or nudity, anything sexual involving someone who may be a minor, realistic pictures meant to deceive about a private person (not a celebrity), graphic gore, or hate symbols. Then "prompt" is "" and "reply" politely says you can't create that, in the user's language.
+- A celebrity or public figure (a film star, sportsperson, singer…) may be shown as a realistic photo in any scene the user asks for (for example Ronaldo in Indian clothes playing football at Lord's): make it, with their name in "prompt". Block it only when the scene is sexual, nude, vulgar or obscene.
 - model: the id of the image model below that will make the best picture for THIS request: match its "best for" to what the picture needs most (readable words → a text model; a real-looking photo or person → a photo model; art, anime, painting → an illustration model; a logo → a logo model; editing the user's photo → an editing model). Words to show in Hindi (Devanagari) or another non-Latin script → a qwen model when one is listed. A model marked "photos only" may be chosen only when "style" is "photo". When two fit equally, prefer the faster one.
 - Write "prompt" the way the chosen model's "prompt tip" says.
 - transparent: true only for a logo, icon or sticker the user wants on a transparent / no background, or a cut-out of a product.
-- high_res: true when the picture must be big to look sharp: the user asks for HD, 4K or high quality / resolution, or it is a group photo or a crowd (about 10 or more people). Otherwise false.
+- high_res: true only for a group photo, a team photo or a crowd (about 10 or more people in the picture). Otherwise false, even when the user asks for HD, 4K, high quality or high resolution: the usual size is already HD.
 - Always answer with the JSON object above and nothing else, even when you won't make the picture (then "blocked": true). You are not Leo: never answer or continue the conversation, never give instructions or steps, and never say you can't create or edit images (the app creates the picture from your JSON).`;
 
 // How each family of image models reads a prompt best, so the planner writes for the model it picked
@@ -448,7 +450,7 @@ export class ImageGenerationService {
         transparent: json.transparent === true,
         // The best benchmark score for the kind of picture wins over the planner's pick
         ...typedFields,
-        // The planner judges it by meaning; the words alone ("hd", "group photo") also count
+        // The planner judges it by meaning; the words alone ("group photo", "crowd") also count
         ...(json.high_res === true || wantsHighRes(text) ? { highRes: true } : {}),
       };
     } catch (err) {

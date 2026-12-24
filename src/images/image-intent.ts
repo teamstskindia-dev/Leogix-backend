@@ -203,11 +203,12 @@ export function wantsIllustration(text: string): boolean {
 }
 
 // At the usual size (1376x768) a group photo of 500 employees had even the front row's faces at
-// about 25 px, the eyes a blur (24 Dec 2026)
+// about 25 px, the eyes a blur (24 Dec 2026). Only many people need it: one bird or one person is
+// sharp at the usual size, which is already HD, so "hd", "high quality" or "4K" alone don't count
 const HIGH_RES_REQUEST =
-  /\b(?:hd|full[- ]?hd|ultra[- ]?hd|uhd|[48]k|high[- ]?(?:res(?:olution)?|quality|definition)|group (?:photo|pic|picture|selfie|shot|image)s?|team (?:photo|pic|picture)s?|class photos?|crowds?|crowded|bh(?:ee|i)dh?|\d{2,}\s*\+?\s*(?:people|persons|employees|staff|students|members|guests|log|logon)|hundreds of people)\b|ग्रुप फ|भी[ड\u095C]/i;
+  /\b(?:group (?:photo|pic|picture|selfie|shot|image)s?|team (?:photo|pic|picture)s?|class photos?|crowds?|crowded|bh(?:ee|i)dh?|\d{2,}\s*\+?\s*(?:people|persons|employees|staff|students|members|guests|log|logon)|hundreds of people)\b|ग्रुप फ|भी[ड\u095C]/i;
 
-/** The picture must be big to look sharp: the user asks for HD / 4K / high quality, or it is a group photo or a crowd. */
+/** The picture must be big to look sharp: a group photo or a crowd (many small faces). */
 export function wantsHighRes(text: string): boolean {
   return HIGH_RES_REQUEST.test(text);
 }

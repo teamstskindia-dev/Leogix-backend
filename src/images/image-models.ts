@@ -29,8 +29,8 @@ export interface ImageModel {
   aspectRatios: string[];
   // Extra request fields (resolution tier, quality)
   params: Record<string, string>;
-  // Bigger sizes, biggest first, for a picture that must be big to look sharp (a group photo, a
-  // crowd, an "HD / 4K" request): the largest one the plan's budget covers is used
+  // Bigger sizes, biggest first, for a picture that must be big to look sharp (a group photo or a
+  // crowd): the largest one the plan's budget covers is used
   largerResolutions?: { resolution: string; estCostUsd: number }[];
   // Can return a transparent background (logos, stickers)
   transparent?: boolean;
