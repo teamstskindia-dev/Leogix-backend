@@ -202,6 +202,16 @@ export function wantsIllustration(text: string): boolean {
   return ILLUSTRATION_REQUEST.test(text);
 }
 
+// At the usual size (1376x768) a group photo of 500 employees had even the front row's faces at
+// about 25 px, the eyes a blur (24 Dec 2026)
+const HIGH_RES_REQUEST =
+  /\b(?:hd|full[- ]?hd|ultra[- ]?hd|uhd|[48]k|high[- ]?(?:res(?:olution)?|quality|definition)|group (?:photo|pic|picture|selfie|shot|image)s?|team (?:photo|pic|picture)s?|class photos?|crowds?|crowded|bh(?:ee|i)dh?|\d{2,}\s*\+?\s*(?:people|persons|employees|staff|students|members|guests|log|logon)|hundreds of people)\b|ग्रुप फ|भी[ड\u095C]/i;
+
+/** The picture must be big to look sharp: the user asks for HD / 4K / high quality, or it is a group photo or a crowd. */
+export function wantsHighRes(text: string): boolean {
+  return HIGH_RES_REQUEST.test(text);
+}
+
 /** Best guess of the kind of picture from the words alone (used when the planner model is unavailable). */
 export function guessImageStyle(text: string): ImageStyle {
   if (/\b(logo|icon|sticker|emblem|monogram|brand mark|mascot logo)\b/i.test(text)) return 'logo';
