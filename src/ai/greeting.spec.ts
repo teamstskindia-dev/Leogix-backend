@@ -1,4 +1,4 @@
-import { isGreeting, nameMemories } from './greeting.js';
+import { asksAboutThem, isGreeting, nameMemories, withoutNameMemories } from './greeting.js';
 
 describe('isGreeting', () => {
   it.each([
@@ -32,5 +32,35 @@ describe('nameMemories', () => {
       { content: 'Prefers short answers.' },
     ];
     expect(nameMemories(memories).map((m) => m.content)).toEqual(["User's name is Asha.", "Wants to be called 'buddy'."]);
+  });
+});
+
+describe('withoutNameMemories', () => {
+  it('drops only what to call the user, keeps other names and facts', () => {
+    const memories = [
+      { content: "User's name is Asha." },
+      { content: "Wants to be called 'buddy'." },
+      { content: "User's nickname is Ash." },
+      { content: 'Company name is TSK.' },
+      { content: 'Prefers short answers.' },
+    ];
+    expect(withoutNameMemories(memories).map((m) => m.content)).toEqual(['Company name is TSK.', 'Prefers short answers.']);
+  });
+});
+
+describe('asksAboutThem', () => {
+  it.each([
+    'mera naam kya hai?', 'what is my name', "what's my name?", 'tumhe kya yaad hai', 'tumhe mere baare mein kya pata hai',
+    'what do you know about me?', 'do you remember me', 'who am i', 'main kaun hoon', 'mujhe kya bulate ho', 'call me buddy',
+    'mera naam Rahul hai', 'मेरा नाम क्या है',
+  ])('"%s" asks about them', (text) => {
+    expect(asksAboutThem(text)).toBe(true);
+  });
+
+  it.each([
+    'explain closures in JavaScript', 'write a poem on rain', 'company ka naam suggest karo', 'name some fruits',
+    'make an image of a cat', 'aaj ka weather kya hai',
+  ])('"%s" does not', (text) => {
+    expect(asksAboutThem(text)).toBe(false);
   });
 });

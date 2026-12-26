@@ -820,8 +820,10 @@ export class VideoGenerationService {
       const askFallback = previous ? askChangeReply(text) : askSubjectReply(text, gif);
       const plannerReply = inUserLanguage(text, typeof json.reply === 'string' ? json.reply.trim().slice(0, 300) : '', ask ? askFallback : fallback.reply);
       if (ask) this.logger.log(`[${requestId}] Video planner asked instead of making a clip: ${String(json.reply).slice(0, 200)}`);
-      // A clip's reply never states a length: it may come out shorter, and the length note says so
-      const reply = ask || json.blocked === true ? plannerReply : replyWithoutLength(plannerReply, fallback.reply);
+      // A clip's reply never states a length: it may come out shorter, and the length note says so.
+      // A blocked request always gets the fixed refusal: the planner once blocked a clip and still
+      // wrote "Ye raha aapka … video!", with no video (26 Dec 2026)
+      const reply = json.blocked === true ? blockedVideoReply(text) : ask ? plannerReply : replyWithoutLength(plannerReply, fallback.reply);
       const plan: VideoPlan = {
         aspectRatio: options.aspectRatio ?? VIDEO_ASPECT_RATIOS.find((r) => r === json.aspect_ratio) ?? fallback.aspectRatio,
         seconds: wanted ? Math.min(wanted, gif ? MAX_GIF_SECONDS : Infinity, maxVideoSeconds(tier)) : seconds,

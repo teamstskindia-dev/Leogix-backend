@@ -45,3 +45,30 @@ export function isGreeting(text: string): boolean {
 export function nameMemories<T extends { content: string }>(memories: T[]): T[] {
   return memories.filter((m) => /\b(name|called)\b/i.test(m.content));
 }
+
+// What Leo calls the user, the way the memory writes it ("User's name is Asha.", "Wants to be called 'buddy'."),
+// not other names ("Company name is TSK.")
+const NAME_MEMORY = /\buser'?s (?:first |full |nick)?name\b|\bto be called\b/i;
+
+/** Everything Leo remembers except what to call the user: mid-chat Leo said the name in almost every reply (26 Dec 2026). */
+export function withoutNameMemories<T extends { content: string }>(memories: T[]): T[] {
+  return memories.filter((m) => !NAME_MEMORY.test(m.content));
+}
+
+// The user asks about their name or what Leo remembers about them: "mera naam kya hai", "what's my name",
+// "tumhe kya yaad hai", "what do you know about me", "main kaun hoon"
+const ABOUT_THEM = new RegExp(
+  [
+    String.raw`\bmy (?:nick ?)?name\b|\bcall me\b|\bwho am i\b|\bremember me\b`,
+    String.raw`\b(?:do|did|can) (?:you|u) (?:know|remember) (?:me|my|who i am)\b|\bwhat (?:do|did) (?:you|u) (?:know|remember) about me\b`,
+    String.raw`\bmera (?:naam|name)\b|\bmujhe (?:kya|kis naam se) (?:bulate|bulaoge|bulaogi|kehte|bolte)\b|\bmain kaun (?:hoon|hu|hun)\b`,
+    String.raw`\b(?:kya|kuch) yaad (?:hai|h|he)\b|\byaad hai (?:kya|na)\b|\bmere (?:baare|bare) (?:mein|me|mai) (?:kya|kuch)\b|\bmujhe (?:jaante|jante|pehchante|pehchaante) (?:ho|hai)\b`,
+    'मेरा नाम|याद है|मैं कौन',
+  ].join('|'),
+  'i',
+);
+
+/** True when the message asks about the user's own name or what Leo remembers about them. */
+export function asksAboutThem(text: string): boolean {
+  return ABOUT_THEM.test(text);
+}

@@ -272,6 +272,16 @@ describe('VideoGenerationService.plan', () => {
     expect((await en.svc.plan('a club video with a famous song', false, 'r', 'pro')).note).toMatch(/generic music/);
   });
 
+  // 26 Dec 2026: the planner blocked a celebrity clip and still wrote "Ye raha aapka … video!", with no video
+  it('a clip the planner blocks always gets the fixed refusal, never its "here\'s your video"', async () => {
+    const hinglish = planner({ prompt: '', reply: 'Ye raha aapka Salman Khan ka TSK Meerut speech wala video!', blocked: true });
+    const plan = await hinglish.svc.plan('ek video generate krke do 4 sec ki jismein yehi scenario ho', false, 'r', 'pro');
+    expect(plan.blocked).toBe(true);
+    expect(plan.reply).toMatch(/^Ye video nahi ban paaya/);
+    const english = planner({ prompt: '', reply: "Here's your video!", blocked: true });
+    expect((await english.svc.plan('make a video of this scene', false, 'r', 'pro')).reply).toMatch(/^I couldn't create that video/);
+  });
+
   it('tells the planner to keep prompts focused, explain a sketch reveal, and pick quality for detailed requests', async () => {
     const { svc, complete } = planner({ prompt: 'p', reply: 'Ye raha aapka video!' });
     await svc.plan(SKETCH_REQUEST, true, 'r', 'pro');

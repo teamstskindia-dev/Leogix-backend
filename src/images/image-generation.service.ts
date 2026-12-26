@@ -14,6 +14,7 @@ import {
   IMAGE_MODEL_BY_ID,
   IMAGE_STYLES,
   largestResolution,
+  photoModelsFirst,
   pickImageModels,
   type AspectRatio,
   type ImageModel,
@@ -120,12 +121,15 @@ const PLANNER_GUIDE = `You plan a picture for an AI image generator. Read the us
 
 - style: DEFAULT to "photo" (photorealistic real-world photography) for all scenes, people, animals, places, and objects — even playful, surreal or unusual actions (e.g. an animal playing cricket or driving a car), unless the user explicitly asks for another style. "text" = the picture must show readable words (poster, YouTube thumbnail, quote, banner, card, invitation, infographic, menu); "illustration" = ONLY when the user asks for art, anime, cartoon, claymation, painting, watercolour, 3D, fantasy art, comic, sketch or drawing; "logo" = logo, icon, sticker, brand mark.
 - aspect_ratio: the shape the user asked for; otherwise 16:9 for YouTube thumbnails, banners, desktop wallpapers and landscapes; 9:16 for stories, reels and phone wallpapers; 3:4 for posters and flyers; else 1:1.
-- prompt: a detailed English prompt for the generator, 40 to 120 words: subject, setting, composition, lighting, colours, mood, and the medium or camera. When style is "photo", make it look like a genuine real-life photograph (real textures, natural fur/skin/materials, real daylight/studio lighting, DSLR camera optics and depth of field — never cartoon, clay, 3D render or animation). Keep every detail the user gave. Words that must appear in the picture go in double quotes, copied exactly (keep their language). Don't add any text to the picture that the user didn't ask for. Each thing appears exactly as many times as asked: give it one value or one choice, never a range or alternatives ("a 2-litre bottle", not "a 1 – 2 litre bottle"; "a red car", not "a red or blue car"), or both get drawn.
+- prompt: a detailed English prompt for the generator, 40 to 120 words: subject, setting, composition, lighting, colours, mood, and the medium or camera. When style is "photo", make it look like a genuine real-life photograph (real textures, natural fur/skin/materials, real daylight/studio lighting, DSLR camera optics and depth of field — never cartoon, clay, 3D render or animation). Keep every detail the user gave. Words that must appear in the picture go in double quotes, copied exactly (keep their language). Don't add any text to the picture that the user didn't ask for, except the name of a real place the user named, on a sign or banner where one would really be (e.g. "WANKHEDE STADIUM" on a stadium banner). Show that place's atmosphere too, e.g. at a stadium the home team's colours and kit (Mumbai Indians blue at Wankhede), but no brand or sponsor logos the user didn't ask for. Each thing appears exactly as many times as asked: give it one value or one choice, never a range or alternatives ("a 2-litre bottle", not "a 1 – 2 litre bottle"; "a red car", not "a red or blue car"), or both get drawn.
 - A group photo or a crowd: frame it so the front row is large and close to the camera (not a wide-angle lens or a far-away shot), with the front row's faces and eyes sharp and in focus.
+- A sport: when the user only names someone playing it (e.g. "Ronaldo playing cricket in Wankhede"), make a hero shot of that person: a medium close-up in a real playing pose (a batsman in his stance in front of the stumps), without other players. Show the whole match (bowler, wicketkeeper, fielders) only when the user asks for a match scene, a moment of play or those players.
+- Any scene with several people: put each person where they really stand and facing the way they really face, and write their positions in "prompt". For a cricket match: the batsman at the crease in front of his stumps, side-on and facing the bowler; the bowler running in from the far end of the pitch, straight towards the batsman; the wicketkeeper crouched behind the batsman's stumps; the camera at the side of the pitch so the batsman and the bowler are both in view.
 - reply: one short friendly sentence to the user, in the same language and script they wrote in (Hinglish stays Hinglish in Latin letters), naming what THIS picture shows (for a request for a red panda painting: "Here's your watercolour red panda!"; in Hinglish: "Ye rahi aapki red panda painting!"). Never name anything that isn't in this picture. No questions, no description of how it was made.
 - If you keep a request tasteful instead of how it was asked (e.g. "hot clothes" or "sexy" become stylish, non-revealing clothes), say so honestly in the reply in a few words, in the user's language: "Ye rahi aapki photo, kapde stylish rakhe hain, revealing nahi." / "Here's your portrait, styled in elegant (not revealing) clothes." Never pretend it is exactly what was asked.
 - blocked: true only for sexual content or nudity, anything sexual involving someone who may be a minor, realistic pictures meant to deceive about a private person (not a celebrity), graphic gore, or hate symbols. Then "prompt" is "" and "reply" politely says you can't create that, in the user's language.
 - A celebrity or public figure (a film star, sportsperson, singer…) may be shown as a realistic photo in any scene the user asks for (for example Ronaldo in Indian clothes playing football at Lord's): make it, with their name in "prompt". Block it only when the scene is sexual, nude, vulgar or obscene.
+- A celebrity or public figure is the hero of the picture: a medium close-up with their face large, clear and fully visible, so they are recognisable at once. Nothing covers the face (no helmet, cap, sunglasses or mask) unless the user asks for it.
 - model: the id of the image model below that will make the best picture for THIS request: match its "best for" to what the picture needs most (readable words → a text model; a real-looking photo or person → a photo model; art, anime, painting → an illustration model; a logo → a logo model; editing the user's photo → an editing model). Words to show in Hindi (Devanagari) or another non-Latin script → a qwen model when one is listed. A model marked "photos only" may be chosen only when "style" is "photo". When two fit equally, prefer the faster one.
 - Write "prompt" the way the chosen model's "prompt tip" says.
 - transparent: true only for a logo, icon or sticker the user wants on a transparent / no background, or a cut-out of a product.
@@ -294,6 +298,16 @@ export class ImageGenerationService {
       .sort((a, b) => b.score - a.score || a.model.estCostUsd - b.model.estCostUsd || a.model.seconds - b.model.seconds);
   }
 
+  /**
+   * A photo or an edit in the chat: Nano Banana first, GPT Image 2.6 Sunburst its backup, then the
+   * others (all within the plan's budget). Other kinds: nothing, the usual choice stands.
+   */
+  photoOrder(style: ImageStyle, tier: UserTier): Partial<ImagePlan> {
+    if (style !== 'photo' && style !== 'edit') return {};
+    const ranked = photoModelsFirst(style, pickImageModels(style, tier), (m) => m.id);
+    return ranked.length ? { modelId: ranked[0].id, rankedModelIds: ranked.map((m) => m.id) } : {};
+  }
+
   isConfigured() {
     return !!this.settings.apiKey;
   }
@@ -332,16 +346,19 @@ export class ImageGenerationService {
     // An editing kind ("sketch to realistic") without a picture to change is a new photo
     const typedStyle: ImageStyle | undefined = topType ? (topType.style === 'edit' ? 'photo' : topType.style) : undefined;
     const guessedStyle: ImageStyle = editing ? 'edit' : (options.style ?? typedStyle ?? guessImageStyle(text));
-    const typed = typeMatch ? this.rankByPromptType(typeMatch, tier, guessedStyle) : [];
+    const typedByScore = typeMatch ? this.rankByPromptType(typeMatch, tier, guessedStyle) : [];
+    // Photos and edits: Nano Banana first, GPT Image 2.6 Sunburst its backup
+    const typed = photoModelsFirst(guessedStyle, typedByScore, (m) => m.model.id);
     const best = typed[0];
-    const typedFields: Partial<ImagePlan> =
-      best && topType
+    const typedFieldsOf = (list: typeof typed): Partial<ImagePlan> =>
+      list[0] && topType
         ? {
-            modelId: best.model.id,
-            rankedModelIds: typed.map((m) => m.model.id),
-            promptType: { id: topType.id, family: topType.family, name: topType.name, similarity: topType.similarity, score: best.score },
+            modelId: list[0].model.id,
+            rankedModelIds: list.map((m) => m.model.id),
+            promptType: { id: topType.id, family: topType.family, name: topType.name, similarity: topType.similarity, score: list[0].score },
           }
         : {};
+    const typedFields = typedFieldsOf(typed);
     const fallback: ImagePlan = {
       style: guessedStyle,
       aspectRatio: options.aspectRatio ?? guessAspectRatio(text),
@@ -350,6 +367,7 @@ export class ImageGenerationService {
       blocked: false,
       method: 'rules',
       modelId: pickImageModels(guessedStyle, tier)[0]?.id,
+      ...this.photoOrder(guessedStyle, tier),
       ...typedFields,
       ...(wantsHighRes(text) ? { highRes: true } : {}),
     };
@@ -448,8 +466,11 @@ export class ImageGenerationService {
         method: 'llm',
         modelId: chosen?.id ?? pickImageModels(style, tier)[0]?.id,
         transparent: json.transparent === true,
+        // A photo or an edit: Nano Banana first, GPT Image 2.6 Sunburst its backup, over the planner's
+        // pick. A see-through background (only GPT models make one) keeps the order as it was
+        ...(json.transparent === true ? {} : this.photoOrder(style, tier)),
         // The best benchmark score for the kind of picture wins over the planner's pick
-        ...typedFields,
+        ...(json.transparent === true ? typedFieldsOf(typedByScore) : typedFields),
         // The planner judges it by meaning; the words alone ("group photo", "crowd") also count
         ...(json.high_res === true || wantsHighRes(text) ? { highRes: true } : {}),
       };

@@ -131,6 +131,22 @@ export function pickImageModels(style: ImageStyle, tier: UserTier, budgetUsd = i
   return ranked.length ? ranked : affordableImageModels(tier, style === 'edit', budgetUsd);
 }
 
+// Photos and edits in the chat: Nano Banana 2.1 first, GPT Image 2.6 Sunburst its backup (25 Dec 2026).
+// The benchmark put GPT first for 44 of 46 kinds of photo, most of them ties won on its listed price
+// ($0.014), though both cost about $0.04 a picture
+const PHOTO_MODEL_ORDER = [MODELS.nanoBanana.id, MODELS.gpt26Sunburst.id];
+
+/** For a photo or an edit: Nano Banana 2.1 first, then GPT Image 2.6 Sunburst, the others in their order. Other kinds unchanged. */
+export function photoModelsFirst<T>(style: ImageStyle, items: T[], idOf: (item: T) => string): T[] {
+  if (!PHOTO_STYLES.has(style)) return items;
+  const rank = (item: T) => {
+    const i = PHOTO_MODEL_ORDER.indexOf(idOf(item));
+    return i === -1 ? PHOTO_MODEL_ORDER.length : i;
+  };
+  // A stable sort: the other models keep their order
+  return [...items].sort((a, b) => rank(a) - rank(b));
+}
+
 export const findImageModel = (id: string) => IMAGE_MODELS.find((m) => m.id === id);
 
 /** The biggest size of this model the budget covers, for a picture that must be big; undefined: its usual size. */

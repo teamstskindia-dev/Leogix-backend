@@ -45,6 +45,7 @@ Check:
 - Edits: the requested change happened, and everything that should stay is unchanged compared with the original (people and faces, text, layout, objects, connections). A change that was asked for but not made is critical.
 - Technical, factual or instructional pictures (diagrams, wiring, circuits, maps, charts, labelled drawings, steps): every connection, label, number and value is correct and consistent with the request and with what Leo explained in the conversation. A picture that looks right but would be wrong if someone followed it is critical.
 - Severe defects: distorted faces, hands or bodies, melted or merged objects, unreadable required text.
+- The scene could really happen: who stands where and which way each person faces (in a sport, each player where they really stand: in cricket the bowler runs in from the far end of the pitch towards the batsman, never from behind him). A scene that could not happen is critical, unless the user asked for something impossible or fantastical.
 - Judge only what the request asks for: reasonable creative choices the user did not rule out are fine.
 
 Reply with JSON only:

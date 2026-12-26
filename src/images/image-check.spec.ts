@@ -37,6 +37,16 @@ describe('ImageCheckService', () => {
     expect(call.messages[0].content).toContain('in English');
   });
 
+  // Ronaldo at Wankhede: the bowler ran in from behind the batsman, and the picture was delivered (24 Dec 2026)
+  it('a scene that could not really happen is critical (a bowler running in from behind the batsman), unless the user asked for it', async () => {
+    const { service, client } = make(JSON.stringify({ problems: [], prompt: '', note: '' }));
+    await service.check(PICTURE, INPUT);
+    const guide = (client.complete.mock.calls[0] as any)[0].messages[0].content as string;
+    expect(guide).toContain('- The scene could really happen: who stands where and which way each person faces');
+    expect(guide).toContain('in cricket the bowler runs in from the far end of the pitch towards the batsman, never from behind him');
+    expect(guide).toContain('A scene that could not happen is critical, unless the user asked for something impossible or fantastical.');
+  });
+
   it('a critical problem fails the picture, with a corrected instruction and a note for the user', () => {
     const report = readReport(
       JSON.stringify({
