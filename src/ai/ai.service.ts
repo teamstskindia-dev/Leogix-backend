@@ -17,7 +17,7 @@ import { randomUUID } from 'node:crypto';
 import { ChatRequestDto, ChatMessage } from './dto/chat.dto.js';
 import { PrismaService } from '../prisma/prisma.service.js';
 import { AUTO_MODEL, GREETING_SYSTEM_PROMPT, SYSTEM_PROMPT } from './models.js';
-import { isGreeting, nameMemories } from './greeting.js';
+import { asksAboutThem, isGreeting, nameMemories, withoutNameMemories } from './greeting.js';
 import type { AuthUser } from '../auth/authenticated-request.js';
 
 import { LlmRouterService } from '../llm/llm-router.service.js';
@@ -765,8 +765,13 @@ export class AiService implements BeforeApplicationShutdown {
 
     // Long-term memory (all chats): what Leo knows about this user, e.g. the name they want to be called
     if (user) {
-      // A greeting only needs what to call the user ("Hi Asha!"), not everything Leo remembers
-      const remembered = this.userMemory.contextMessage(greeting ? nameMemories(memories) : memories);
+      // A greeting only needs what to call the user ("Hi Asha!"), not everything Leo remembers.
+      // The name only where it's wanted: a greeting, the first reply of a new chat, or a question about
+      // their name or what Leo remembers. Mid-chat Leo said it in almost every reply (26 Dec 2026)
+      const firstReply = !sent.some((t) => t.role === 'assistant');
+      const remembered = this.userMemory.contextMessage(
+        greeting ? nameMemories(memories) : firstReply || asksAboutThem(lastMessage.content) ? memories : withoutNameMemories(memories),
+      );
       if (remembered) context.push(remembered);
       // "Call me buddy", "I'm a teacher", "forget that": update the memory in the background
       if (lastMessage.content.trim()) this.userMemory.learnInBackground(user.id, lastMessage.content);

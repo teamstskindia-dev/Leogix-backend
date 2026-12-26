@@ -1,6 +1,6 @@
 import { blockedImageReply, ImageBlockedError, ImageGenerationService, mediaPlannerModel } from './image-generation.service.js';
 import { asksForCode, guessAspectRatio, guessImageStyle, isImageEditRequest, isImageRequest, wantsHighRes, wantsIllustration } from './image-intent.js';
-import { affordableImageModels, ALL_IMAGE_MODELS, closestAspect, findImageModel, imageBudgetUsd, IMAGE_MODELS, IMAGE_MODELS_BY_STYLE, IMAGE_STYLES, largestResolution, pickImageModels } from './image-models.js';
+import { affordableImageModels, ALL_IMAGE_MODELS, closestAspect, findImageModel, imageBudgetUsd, IMAGE_MODELS, IMAGE_MODELS_BY_STYLE, IMAGE_STYLES, largestResolution, photoModelsFirst, pickImageModels } from './image-models.js';
 import { imageProgressLabel } from '../ai/ai.service.js';
 import { loadRoutingConfig } from '../llm/config/routing.config.js';
 import { loadOpenRouterSettings } from '../llm/openrouter.settings.js';
@@ -154,6 +154,14 @@ describe('pickImageModels', () => {
   });
   it('only uses models that accept pictures for edits', () => {
     for (const tier of ['free', 'pro'] as const) for (const m of pickImageModels('edit', tier)) expect(m.acceptsImages).toBe(true);
+  });
+
+  it('photos and edits put Nano Banana, then GPT Image 2.6 Sunburst, first; other kinds stay as they are', () => {
+    const ids = ['openai/gpt-image-2.6-sunburst', 'microsoft/mai-image-2.7', 'google/gemini-nano-banana-2.1', 'bytedance-seed/seedream-5-5'];
+    const order = (style: Parameters<typeof photoModelsFirst>[0]) => photoModelsFirst(style, ids, (id) => id);
+    expect(order('photo')).toEqual(['google/gemini-nano-banana-2.1', 'openai/gpt-image-2.6-sunburst', 'microsoft/mai-image-2.7', 'bytedance-seed/seedream-5-5']);
+    expect(order('edit')).toEqual(order('photo'));
+    for (const style of ['text', 'logo', 'illustration'] as const) expect(order(style)).toEqual(ids);
   });
 });
 
@@ -337,6 +345,35 @@ describe('ImageGenerationService', () => {
     expect(system).toContain('Block it only when the scene is sexual, nude, vulgar or obscene.');
     expect(system).toContain('realistic pictures meant to deceive about a private person (not a celebrity)');
     expect(system).not.toContain('meant to deceive about a real person');
+  });
+
+  // Ronaldo at Wankhede: the bowler ran in from behind the batsman and there was no wicketkeeper (24 Dec 2026)
+  // The next try (25 Dec 2026): the full match made Ronaldo small, in a helmet; a hero shot looked far better
+  it('a sport: a hero shot of the person named; the whole match, each player where they really stand, only when asked for', async () => {
+    const { service, client } = make(JSON.stringify({ style: 'photo', aspect_ratio: '16:9', prompt: 'p', reply: 'r', blocked: false }));
+    await service.plan('genrate a image of ronaldo playing cricket in wankhade stadium', 0, 'r', 'pro');
+    const system = (client.complete.mock.calls[0] as any)[0].messages[0].content as string;
+    expect(system).toContain(
+      '- A sport: when the user only names someone playing it (e.g. "Ronaldo playing cricket in Wankhede"), make a hero shot of that person: a medium close-up in a real playing pose (a batsman in his stance in front of the stumps), without other players.',
+    );
+    expect(system).toContain('Show the whole match (bowler, wicketkeeper, fielders) only when the user asks for a match scene, a moment of play or those players.');
+    expect(system).toContain('- Any scene with several people: put each person where they really stand and facing the way they really face, and write their positions in "prompt".');
+    expect(system).toContain(
+      "For a cricket match: the batsman at the crease in front of his stumps, side-on and facing the bowler; the bowler running in from the far end of the pitch, straight towards the batsman; the wicketkeeper crouched behind the batsman's stumps; the camera at the side of the pitch",
+    );
+  });
+
+  // ChatGPT's Ronaldo at Wankhede was recognisable at once: a close-up, no helmet, a "WANKHEDE STADIUM" banner (25 Dec 2026)
+  it('a celebrity is the hero with the face clear and uncovered; a place the user named may be on a sign, with its atmosphere but no brand logos', async () => {
+    const { service, client } = make(JSON.stringify({ style: 'photo', aspect_ratio: '16:9', prompt: 'p', reply: 'r', blocked: false }));
+    await service.plan('genrate a image of ronaldo playing cricket in wankhade stadium', 0, 'r', 'pro');
+    const system = (client.complete.mock.calls[0] as any)[0].messages[0].content as string;
+    expect(system).toContain('- A celebrity or public figure is the hero of the picture: a medium close-up with their face large, clear and fully visible, so they are recognisable at once.');
+    expect(system).toContain('Nothing covers the face (no helmet, cap, sunglasses or mask) unless the user asks for it.');
+    expect(system).toContain(
+      'Don\'t add any text to the picture that the user didn\'t ask for, except the name of a real place the user named, on a sign or banner where one would really be (e.g. "WANKHEDE STADIUM" on a stadium banner).',
+    );
+    expect(system).toContain("the home team's colours and kit (Mumbai Indians blue at Wankhede), but no brand or sponsor logos the user didn't ask for.");
   });
 
   it('a picture that must be big is made at the biggest size of Nano Banana the plan\'s per-image budget covers', async () => {
@@ -557,7 +594,55 @@ describe('ImageGenerationService with image prompt types (pgvector)', () => {
     const { service, promptTypes } = make(PLANNER, match);
     const plan = await service.plan('remove the background', 1, 'r', 'free', {}, '', ['data:image/png;base64,AAA']);
     expect(promptTypes.match.mock.calls[0][1]).toEqual({ editing: true });
-    expect(plan).toMatchObject({ style: 'edit', modelId: 'bytedance-seed/seedream-5-5' });
+    // Edits: GPT Image 2.6 Sunburst is Nano Banana's backup, so it leads when Nano isn't listed (25 Dec 2026)
+    expect(plan).toMatchObject({ style: 'edit', modelId: 'openai/gpt-image-2.6-sunburst', rankedModelIds: ['openai/gpt-image-2.6-sunburst', 'bytedance-seed/seedream-5-5'] });
+  });
+
+  // Ronaldo at Wankhede went to GPT Image 2.6 Sunburst: it led 44 of 46 kinds of photo, most of them
+  // ties won on its listed price (25 Dec 2026)
+  const STREET_MATCH = {
+    types: [{ id: 82, family: 'Realistic Images', name: 'Street photography', style: 'photo' as const, similarity: 0.5 }],
+    models: [
+      { modelId: 'openai/gpt-image-2.6-sunburst', score: 9.4 },
+      { modelId: 'google/gemini-nano-banana-2.1', score: 9.2 },
+      { modelId: 'microsoft/mai-image-2.7', score: 9.1 },
+    ],
+  };
+  const NANO_THEN_GPT = ['google/gemini-nano-banana-2.1', 'openai/gpt-image-2.6-sunburst'];
+
+  it('photos: Nano Banana first and GPT Image 2.6 Sunburst its backup, whatever the scores; the planner writes for Nano Banana', async () => {
+    const { service, client } = make(PLANNER, STREET_MATCH);
+    const plan = await service.plan('genrate a image of ronaldo playing cricket in wankhade stadium', 0, 'r', 'pro');
+    expect(plan).toMatchObject({ style: 'photo', modelId: 'google/gemini-nano-banana-2.1', promptType: { name: 'Street photography', score: 9.2 } });
+    expect(service.modelsToTry(plan, 'pro').map((m) => m.id)).toEqual(NANO_THEN_GPT);
+    expect((client.complete.mock.calls[0] as any)[0].messages[0].content).toContain('set "model" to "google/gemini-nano-banana-2.1"');
+    // Free users too: Nano Banana is within their $0.04 for photos, also without the best model mode
+    const free = await make(PLANNER, STREET_MATCH, { ROUTER_PROMPT_TYPES_BEST_MODEL: 'false' }).service.plan('street vendor in mumbai rain', 0, 'r', 'free');
+    expect(service.modelsToTry(free, 'free').map((m) => m.id)).toEqual(NANO_THEN_GPT);
+  });
+
+  it('a photo with no matched kind: Nano Banana first and GPT Image 2.6 Sunburst its backup, over the planner’s pick and in the word rules', async () => {
+    const planner = JSON.stringify({ style: 'photo', aspect_ratio: '16:9', model: 'bytedance-seed/seedream-5-5', prompt: 'p', reply: 'r', blocked: false });
+    const { service } = make(planner, null);
+    const plan = await service.plan('ronaldo playing cricket in a stadium', 0, 'r', 'pro');
+    expect(plan.modelId).toBe('google/gemini-nano-banana-2.1');
+    expect(service.modelsToTry(plan, 'pro').map((m) => m.id)).toEqual(NANO_THEN_GPT);
+    const rules = await make(new Error('timeout'), null).service.plan('ronaldo playing cricket in a stadium', 0, 'r', 'pro');
+    expect(service.modelsToTry(rules, 'pro').map((m) => m.id)).toEqual(NANO_THEN_GPT);
+  });
+
+  it('a see-through background keeps the benchmark order (only GPT models make one)', async () => {
+    const planner = JSON.stringify({ style: 'photo', aspect_ratio: '1:1', transparent: true, prompt: 'p', reply: 'r', blocked: false });
+    const plan = await make(planner, STREET_MATCH).service.plan('product cut-out of a shoe with no background', 0, 'r', 'pro');
+    expect(plan).toMatchObject({ transparent: true, modelId: 'openai/gpt-image-2.6-sunburst', promptType: { score: 9.4 } });
+  });
+
+  it('a model the caller fixed (slide photos, a face put into a video) is not changed', () => {
+    const { service } = make(PLANNER);
+    const fixed = { style: 'photo' as const, aspectRatio: '3:4' as const, prompt: 'p', reply: '', blocked: false, method: 'rules' as const, modelId: 'bytedance-seed/seedream-5-5', rankedModelIds: ['bytedance-seed/seedream-5-5'] };
+    expect(service.modelsToTry(fixed, 'pro')[0].id).toBe('bytedance-seed/seedream-5-5');
+    const faceEdit = { ...fixed, style: 'edit' as const, method: 'llm' as const, modelId: 'microsoft/mai-image-2.7', rankedModelIds: undefined };
+    expect(service.modelsToTry(faceEdit, 'pro')[0].id).toBe('microsoft/mai-image-2.7');
   });
 
   it('an editing kind without a picture to change ("sketch to realistic") is a new photo', async () => {
