@@ -362,6 +362,25 @@ describe('AiService greetings ("hi", "kese ho")', () => {
     expect(prepared.messages.map((m) => m.role)).toEqual(['system', 'user', 'assistant', 'user']);
   });
 
+  // Leo said the user's name in almost every reply (26 Dec 2026): mid-chat it isn't sent
+  it('mid-chat: sends the other memories but not the name', async () => {
+    const { service, userMemory } = makeService(makePrisma(OWNER.id));
+    userMemory.list.mockResolvedValue(memories);
+    const system = systemOf(await service.prepareChat(chat('now explain promises'), OWNER as any));
+    expect(system).toContain('React dashboard');
+    expect(system).not.toContain('Asha');
+  });
+
+  it('sends the name in the first reply of a new chat and when asked about it mid-chat', async () => {
+    const { service, userMemory } = makeService(makePrisma(OWNER.id));
+    userMemory.list.mockResolvedValue(memories);
+    const first = await service.prepareChat({ conversationId: CONV_ID, messages: [{ role: 'user', content: 'explain promises' }] }, OWNER as any);
+    expect(systemOf(first)).toContain("User's name is Asha.");
+    expect(systemOf(first)).toContain('React dashboard');
+    const asked = await service.prepareChat(chat('mera naam kya hai?'), OWNER as any);
+    expect(systemOf(asked)).toContain("User's name is Asha.");
+  });
+
   it('treats a greeting with a file as a normal message', async () => {
     const { service, attachments } = makeService();
     attachments.findOwned.mockResolvedValue(new Map([['f1', { id: 'f1', name: 'notes.txt', kind: 'document' }]]));
